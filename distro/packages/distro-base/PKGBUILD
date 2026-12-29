@@ -1,0 +1,59 @@
+# Maintainer: distro maintainers
+#
+# System integration layer built from distro/system/. Built by
+# distro/ci/build-repo.sh, which stages:
+#
+#   distro-base-${pkgver}.tar.gz
+#     distro-base-${pkgver}/system/      copy of distro/system/
+#     distro-base-${pkgver}/packaging/   sibling files of this PKGBUILD
+#
+# Neutral by design: no machine names, no per-model packages, no keyd or
+# keyboard-specific udev rules. Apple quirks are static data
+# (modprobe.d/hid_apple.conf).
+
+pkgname=distro-base
+pkgver=${DISTRO_PKGVER:-0.1.0}
+pkgrel=${DISTRO_PKGREL:-1}
+pkgdesc="System integration for the distro layer: a@.service, brightness/LED/volume helpers, update and doctor tools"
+arch=('any')
+url="https://example.invalid/distro"
+license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
+depends=('a' 'systemd' 'pacman' 'bash' 'sh')
+optdepends=(
+  'sudo: distro-update when not running as root'
+  'pacman-contrib: distro-update --check (checkupdates)'
+  'wireplumber: distro-volume via wpctl (PipeWire)'
+  'libpulse: distro-volume via pactl'
+  'alsa-utils: distro-volume via amixer'
+)
+source=("distro-base-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+install=distro-base.install
+
+package() {
+  cd "${srcdir}/distro-base-${pkgver}" || return 1
+
+  install -Dm644 system/a@.service \
+    "${pkgdir}/usr/lib/systemd/system/a@.service"
+  install -Dm755 system/a-session-guard \
+    "${pkgdir}/usr/lib/a/a-session-guard"
+  install -Dm644 system/distro.preset \
+    "${pkgdir}/usr/lib/systemd/system-preset/90-distro.preset"
+  install -Dm644 system/modprobe.d/hid_apple.conf \
+    "${pkgdir}/usr/lib/modprobe.d/hid_apple.conf"
+
+  # Shared logind SetBrightness helpers and CLI entrypoints.
+  install -Dm644 system/distro-logind.sh \
+    "${pkgdir}/usr/lib/distro/logind.sh"
+  local bin
+  for bin in distro-brightness distro-led distro-volume distro-update distro-doctor; do
+    install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
+  done
+
+  install -Dm644 system/README.md \
+    "${pkgdir}/usr/share/doc/distro-base/README.md"
+  # Custom license reference documentation (final license text is a TODO for
+  # the distro layer; see distro/README.md "Licensing").
+  install -Dm644 system/README.md \
+    "${pkgdir}/usr/share/licenses/distro-base/README.md"
+}

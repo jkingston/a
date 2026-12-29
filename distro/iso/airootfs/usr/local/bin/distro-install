@@ -1,0 +1,1101 @@
+#!/usr/bin/env bash
+# distro-install — offline installer for the distro layer (runs in the live ISO).
+#
+# Installs an installed system from the signed offline repository baked into
+# this image. No network access is required or attempted:
+#   - partitions the chosen whole disk (GPT: ESP + ext4 root, UEFI only)
+#   - probes DMI/PCI/CPU for microcode, firmware vendor packages and optional
+#     non-free drivers (e.g. broadcom-wl-dkms)
+#   - pacstraps the target from file://$OFFLINE_REPO via a temporary offline
+#     pacman config
+#   - installs a, distro-base, distro-themes, kernel, firmware, microcode,
+#     bootloader, base userland and NetworkManager/iwd
+#   - creates the user, enables a@tty1 (with the unprivileged User= drop-in),
+#     installs systemd-boot and writes the online [distro] repo config
+#
+# Safety: --dry-run prints every action without touching disks; --probe-only
+# prints hardware detection and the package plan only; real runs require root
+# and refuse non-disk targets, mounted disks, the live medium itself, or a
+# non-empty target directory. Pass --yes for non-interactive operation.
+
+set -Eeuo pipefail
+
+prog=${0##*/}
+
+# ---------------------------------------------------------------------------
+# Defaults / test hooks
+# ---------------------------------------------------------------------------
+ARCH=${DISTRO_ARCH:-$(uname -m)}
+SYSFS=${DISTRO_SYSFS_ROOT:-/sys}
+PROC_ROOT=${DISTRO_PROC_ROOT:-/proc}
+RELEASE_CONF=${DISTRO_RELEASE_CONF:-/etc/distro/release.conf}
+OFFLINE_REPO=${DISTRO_OFFLINE_REPO:-}
+ONLINE_REPO_URL=${DISTRO_ONLINE_REPO_URL:-}
+TARGET=/mnt
+DISK=
+HOST_NAME=distro
+USER_NAME=
+USER_PASSWORD=${DISTRO_USER_PASSWORD:-}
+ROOT_PASSWORD=${DISTRO_ROOT_PASSWORD:-}
+LOCALE=en_US.UTF-8
+TIMEZONE=UTC
+KEYMAP=us
+FIRMWARE_MODE=auto
+EXTRA_DRIVERS=()
+ESP_SIZE_MIB=1024
+DRY_RUN=0
+ASSUME_YES=0
+ALLOW_INSECURE=0
+NO_BOOTLOADER=0
+PROBE_ONLY=0
+
+# Runtime state
+REPO_AVAILABLE=0
+USE_KEYRING=1
+MOUNTED=0
+ROOT_UUID=00000000-0000-0000-0000-000000000000
+ESP_PART=
+ROOT_PART=
+CPU_VENDOR=
+DMI_VENDOR=
+DMI_PRODUCT=
+BOARD_VENDOR=
+GPU_VENDORS=()
+NET_VENDORS=()
+PCI_LIST=()
+PLAN_PKGS=()
+PLAN_FIRMWARE=()
+PLAN_DRIVERS=()
+PLAN_MICROCODE=()
+MISSING_OPTIONAL=()
+MISSING_ESSENTIAL=()
+declare -A _PLAN_SEEN=()
+
+# ---------------------------------------------------------------------------
+# Logging / execution helpers
+# ---------------------------------------------------------------------------
+log() { printf '==> %s\n' "$*" >&2; }
+info() { printf '    %s\n' "$*" >&2; }
+warn() { printf '%s: warning: %s\n' "$prog" "$*" >&2; }
+die() {
+	printf '%s: error: %s\n' "$prog" "$*" >&2
+	exit 1
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+	cat <<'EOF'
+Usage: distro-install [options]
+
+Offline installation from the live ISO's signed repository. Interactive when
+run without options; non-interactive with --yes plus --disk/--user/--password.
+
+Disk:
+  --disk DEV            whole disk to erase and install to (e.g. /dev/sda, /dev/nvme0n1)
+  --target DIR          mount point for the new system (default: /mnt)
+  --esp-size MiB        EFI system partition size (default: 1024)
+  --no-bootloader       skip systemd-boot installation (UEFI installs only)
+
+System:
+  --hostname NAME       hostname (default: distro)
+  --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
+  --password PASS       password for that user ($DISTRO_USER_PASSWORD)
+  --root-password PASS  set a root password; default keeps root locked ($DISTRO_ROOT_PASSWORD)
+  --locale LOCALE       locale to generate (default: en_US.UTF-8)
+  --timezone TZ         IANA timezone, e.g. Europe/Berlin (default: UTC)
+  --keymap MAP          console keymap (default: us)
+
+Packages:
+  --firmware auto|all|none   vendor firmware selection (default: auto)
+                             auto: only vendors found on this machine + linux-firmware-other
+                             all:  linux-firmware meta package
+  --driver PKG[,PKG...]      additional driver package(s) from the offline repo
+                             (dkms + linux-headers are added when needed);
+                             "--driver none" disables automatic driver detection
+  --offline-repo DIR         offline repository dir (default: distro-offline-repo path,
+                             i.e. /run/distro-repo/$arch)
+  --online-repo URL          online [distro] URL written to the target
+                             (default: /etc/distro/release.conf or DISTRO_ONLINE_REPO_URL)
+
+Modes:
+  --probe-only          detect hardware, print the package plan, exit (no disk needed)
+  --dry-run             print all actions (disk, pacstrap, chroot) without changing anything
+  --yes                 non-interactive; do not prompt or ask for confirmation
+  --allow-insecure      permit an unsigned offline repo / TrustAll (development ISOs only)
+  -h, --help            show this help
+
+Notes:
+  - UEFI only: the target uses GPT + a FAT32 ESP mounted at /boot and systemd-boot.
+  - The whole disk is erased. Without --yes you must type "ERASE <disk>" to confirm.
+  - a@tty1.service is enabled with a User= drop-in for the created user; getty@tty1
+    is disabled. Root stays locked unless --root-password is given; use sudo.
+  - The target gets an *online* /etc/pacman.d/distro.conf and standard Arch
+    core/extra repos; the offline repo is only used during installation.
+EOF
+}
+
+run() {
+	if ((DRY_RUN)); then
+		{
+			printf '[dry-run]'
+			printf ' %q' "$@"
+			printf '\n'
+		} >&2
+		return 0
+	fi
+	"$@"
+}
+
+# write_file PATH MODE <<'EOF' ... EOF  (mode is octal string, e.g. 644)
+write_file() {
+	local path=$1 mode=${2:-644} content
+	content=$(cat)
+	if ((DRY_RUN)); then
+		printf '[dry-run] write %s (mode %s):\n%s\n' "$path" "$mode" "$content" >&2
+		return 0
+	fi
+	install -Dm"$mode" /dev/null "$path"
+	printf '%s\n' "$content" >"$path"
+}
+
+# twrite REL_PATH MODE  -> write inside $TARGET
+twrite() {
+	local rel=$1 mode=${2:-644}
+	write_file "${TARGET%/}$rel" "$mode"
+}
+
+chroot_run() {
+	run arch-chroot "$TARGET" "$@"
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--disk)
+		(($# >= 2)) || die "--disk requires a value"
+		DISK=$2
+		shift 2
+		;;
+	--target)
+		(($# >= 2)) || die "--target requires a value"
+		TARGET=$2
+		shift 2
+		;;
+	--esp-size)
+		(($# >= 2)) || die "--esp-size requires a value"
+		ESP_SIZE_MIB=$2
+		shift 2
+		;;
+	--hostname)
+		(($# >= 2)) || die "--hostname requires a value"
+		HOST_NAME=$2
+		shift 2
+		;;
+	--user)
+		(($# >= 2)) || die "--user requires a value"
+		USER_NAME=$2
+		shift 2
+		;;
+	--password)
+		(($# >= 2)) || die "--password requires a value"
+		USER_PASSWORD=$2
+		shift 2
+		;;
+	--root-password)
+		(($# >= 2)) || die "--root-password requires a value"
+		ROOT_PASSWORD=$2
+		shift 2
+		;;
+	--locale)
+		(($# >= 2)) || die "--locale requires a value"
+		LOCALE=$2
+		shift 2
+		;;
+	--timezone)
+		(($# >= 2)) || die "--timezone requires a value"
+		TIMEZONE=$2
+		shift 2
+		;;
+	--keymap)
+		(($# >= 2)) || die "--keymap requires a value"
+		KEYMAP=$2
+		shift 2
+		;;
+	--firmware)
+		(($# >= 2)) || die "--firmware requires a value"
+		FIRMWARE_MODE=$2
+		shift 2
+		;;
+	--driver)
+		(($# >= 2)) || die "--driver requires a value"
+		IFS=',' read -r -a _drv <<<"$2"
+		for _d in "${_drv[@]}"; do
+			[[ -n $_d ]] && EXTRA_DRIVERS+=("$_d")
+		done
+		shift 2
+		;;
+	--offline-repo)
+		(($# >= 2)) || die "--offline-repo requires a value"
+		OFFLINE_REPO=$2
+		shift 2
+		;;
+	--online-repo)
+		(($# >= 2)) || die "--online-repo requires a value"
+		ONLINE_REPO_URL=$2
+		shift 2
+		;;
+	--probe-only)
+		PROBE_ONLY=1
+		shift
+		;;
+	--dry-run)
+		DRY_RUN=1
+		shift
+		;;
+	--yes)
+		ASSUME_YES=1
+		shift
+		;;
+	--allow-insecure)
+		ALLOW_INSECURE=1
+		shift
+		;;
+	--no-bootloader)
+		NO_BOOTLOADER=1
+		shift
+		;;
+	*)
+		die "unknown argument: $1 (try --help)"
+		;;
+	esac
+done
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+[[ $ESP_SIZE_MIB =~ ^[0-9]+$ ]] && ((ESP_SIZE_MIB >= 260)) ||
+	die "invalid --esp-size '$ESP_SIZE_MIB' (integer MiB >= 260 for FAT32)"
+[[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ||
+	die "invalid hostname '$HOST_NAME'"
+[[ $LOCALE =~ ^[A-Za-z0-9_.@-]+$ ]] || die "invalid locale '$LOCALE'"
+[[ $TIMEZONE =~ ^[A-Za-z0-9_+./-]+$ && $TIMEZONE != /* && $TIMEZONE != *..* ]] ||
+	die "invalid timezone '$TIMEZONE'"
+[[ $KEYMAP =~ ^[A-Za-z0-9_-]+$ ]] || die "invalid keymap '$KEYMAP'"
+case $FIRMWARE_MODE in
+auto | all | none) ;;
+*) die "invalid --firmware '$FIRMWARE_MODE' (auto, all or none)" ;;
+esac
+[[ $TARGET == /* && $TARGET != "/" ]] || die "--target must be an absolute path other than / (got '$TARGET')"
+
+# ---------------------------------------------------------------------------
+# Offline repository discovery
+# ---------------------------------------------------------------------------
+if [[ -z $OFFLINE_REPO ]]; then
+	if have distro-offline-repo; then
+		OFFLINE_REPO=$(distro-offline-repo path 2>/dev/null || true)
+	fi
+	[[ -n $OFFLINE_REPO ]] || OFFLINE_REPO="/run/distro-repo/$ARCH"
+fi
+if [[ ! -d $OFFLINE_REPO && -d "/usr/share/distro/repo/$ARCH" ]]; then
+	# distro-live-init may not have linked /run/distro-repo yet.
+	OFFLINE_REPO="/usr/share/distro/repo/$ARCH"
+fi
+if [[ -d $OFFLINE_REPO ]] && compgen -G "$OFFLINE_REPO/distro.db*" >/dev/null; then
+	REPO_AVAILABLE=1
+fi
+
+# ---------------------------------------------------------------------------
+# Hardware probe (DMI + PCI sysfs + CPU info)
+# ---------------------------------------------------------------------------
+probe_hardware() {
+	local pair attr var val dev vendor device class class_main
+	local -A seen_gpu=() seen_net=()
+
+	if [[ -r "$PROC_ROOT/cpuinfo" ]]; then
+		CPU_VENDOR=$(awk -F: '/^vendor_id/ { gsub(/^[ \t]+|[ \t]+$/, "", $2); print $2; exit }' "$PROC_ROOT/cpuinfo" 2>/dev/null || true)
+	fi
+
+	for pair in "sys_vendor:DMI_VENDOR" "product_name:DMI_PRODUCT" "board_vendor:BOARD_VENDOR"; do
+		attr=${pair%%:*}
+		var=${pair##*:}
+		val=
+		if [[ -r "$SYSFS/class/dmi/id/$attr" ]]; then
+			val=$(tr -d '\n' <"$SYSFS/class/dmi/id/$attr" 2>/dev/null || true)
+		fi
+		printf -v "$var" '%s' "$val"
+	done
+
+	if [[ -d "$SYSFS/bus/pci/devices" ]]; then
+		for dev in "$SYSFS"/bus/pci/devices/*; do
+			[[ -d $dev && -r $dev/vendor && -r $dev/class ]] || continue
+			vendor=$(tr '[:upper:]' '[:lower:]' <"$dev/vendor" 2>/dev/null | tr -d '[:space:]' || true)
+			device=$(tr '[:upper:]' '[:lower:]' <"$dev/device" 2>/dev/null | tr -d '[:space:]' || true)
+			class=$(tr '[:upper:]' '[:lower:]' <"$dev/class" 2>/dev/null | tr -d '[:space:]' || true)
+			[[ -n $vendor ]] || continue
+			[[ -n $device ]] || device=0000
+			[[ -n $class ]] || class=000000
+			# sysfs reports e.g. 0x030000 (VGA) or 0x028000 (network); drop
+			# the 0x prefix and classify by the 4-digit base class.
+			class=${class#0x}
+			class=${class#0X}
+			class_main=${class:0:4}
+			PCI_LIST+=("${dev##*/} ${vendor}:${device} class 0x${class_main}")
+			case $class_main in
+			03*)
+				if [[ -z ${seen_gpu[$vendor]:-} ]]; then
+					seen_gpu[$vendor]=1
+					GPU_VENDORS+=("$vendor")
+				fi
+				;;
+			02*)
+				if [[ -z ${seen_net[$vendor]:-} ]]; then
+					seen_net[$vendor]=1
+					NET_VENDORS+=("$vendor")
+				fi
+				;;
+			esac
+		done
+	fi
+
+	if ((${#GPU_VENDORS[@]} > 1)); then
+		mapfile -t GPU_VENDORS < <(printf '%s\n' "${GPU_VENDORS[@]}" | LC_ALL=C sort -u)
+	fi
+	if ((${#NET_VENDORS[@]} > 1)); then
+		mapfile -t NET_VENDORS < <(printf '%s\n' "${NET_VENDORS[@]}" | LC_ALL=C sort -u)
+	fi
+}
+
+vendor_label() {
+	case $1 in
+	0x1002) echo "AMD/ATI" ;;
+	0x10de) echo "NVIDIA" ;;
+	0x8086) echo "Intel" ;;
+	0x10ec) echo "Realtek" ;;
+	0x14e4) echo "Broadcom" ;;
+	0x168c) echo "Qualcomm Atheros" ;;
+	0x14c3) echo "MediaTek" ;;
+	0x11ab) echo "Marvell" ;;
+	0x1af4) echo "Red Hat (virtio)" ;;
+	*) echo "vendor $1" ;;
+	esac
+}
+
+repo_has_pkg() {
+	local p=$1
+	[[ $REPO_AVAILABLE == 1 ]] || return 1
+	compgen -G "$OFFLINE_REPO/${p}-[0-9]*.pkg.tar.*" >/dev/null
+}
+
+# add_plan_pkg PKG [optional|required]
+add_plan_pkg() {
+	local pkg=$1 kind=${2:-optional}
+	[[ -n ${_PLAN_SEEN[$pkg]:-} ]] && return 0
+	if [[ $kind == required || $REPO_AVAILABLE == 0 ]]; then
+		_PLAN_SEEN[$pkg]=1
+		PLAN_PKGS+=("$pkg")
+		return 0
+	fi
+	if repo_has_pkg "$pkg"; then
+		_PLAN_SEEN[$pkg]=1
+		PLAN_PKGS+=("$pkg")
+	else
+		MISSING_OPTIONAL+=("$pkg")
+	fi
+}
+
+# Add extra firmware package (deduplicated, optional).
+add_fw() {
+	local pkg=$1
+	[[ -n ${_FW_SEEN[$pkg]:-} ]] && return 0
+	_FW_SEEN[$pkg]=1
+	PLAN_FIRMWARE+=("$pkg")
+	add_plan_pkg "$pkg" optional
+}
+
+add_driver() {
+	local pkg=$1
+	[[ -n ${_DRV_SEEN[$pkg]:-} ]] && return 0
+	_DRV_SEEN[$pkg]=1
+	PLAN_DRIVERS+=("$pkg")
+	add_plan_pkg "$pkg" optional
+	case $pkg in
+	*-dkms)
+		add_plan_pkg dkms optional
+		add_plan_pkg linux-headers optional
+		;;
+	esac
+}
+
+# Build the target package plan from the probed hardware.
+select_packages() {
+	local v pkg
+	local -A _FW_SEEN=() _DRV_SEEN=()
+
+	# Core target system. Keep this list in sync with the closure list in
+	# distro/ci/build-iso.sh (which must contain a superset of these packages).
+	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd distro-keyring a distro-base distro-themes)
+	for pkg in "${required_pkgs[@]}"; do
+		_PLAN_SEEN[$pkg]=1
+		PLAN_PKGS+=("$pkg")
+		if [[ $REPO_AVAILABLE == 1 ]] && ! repo_has_pkg "$pkg"; then
+			MISSING_ESSENTIAL+=("$pkg")
+		fi
+	done
+
+	# CPU microcode.
+	case $CPU_VENDOR in
+	GenuineIntel)
+		PLAN_MICROCODE+=(intel-ucode)
+		add_plan_pkg intel-ucode optional
+		;;
+	AuthenticAMD)
+		PLAN_MICROCODE+=(amd-ucode)
+		add_plan_pkg amd-ucode optional
+		;;
+	esac
+
+	# Firmware selection.
+	case $FIRMWARE_MODE in
+	none)
+		info "firmware: skipped (--firmware none)"
+		;;
+	all)
+		add_fw linux-firmware
+		;;
+	auto)
+		# Miscellaneous firmware (audio codecs, keys, etc.) is always useful
+		# in auto mode, even when no discrete vendor GPU/NIC was recognised.
+		add_fw linux-firmware-other
+		for v in "${GPU_VENDORS[@]}"; do
+			case $v in
+			0x1002)
+				add_fw linux-firmware-amdgpu
+				add_fw linux-firmware-radeon
+				add_fw linux-firmware-amd
+				;;
+			0x10de) add_fw linux-firmware-nvidia ;;
+			0x8086) add_fw linux-firmware-intel ;;
+			esac
+		done
+		for v in "${NET_VENDORS[@]}"; do
+			case $v in
+			0x8086) add_fw linux-firmware-intel ;;
+			0x10ec) add_fw linux-firmware-realtek ;;
+			0x14e4) add_fw linux-firmware-broadcom ;;
+			0x168c) add_fw linux-firmware-atheros ;;
+			0x14c3) add_fw linux-firmware-mediatek ;;
+			0x11ab) add_fw linux-firmware-marvell ;;
+			esac
+		done
+		;;
+	esac
+
+	# Driver selection: auto rule for Broadcom Wi-Fi (wl) + explicit --driver.
+	# "--driver none" disables the automatic rule (e.g. to force brcmfmac).
+	local d skip_auto_drivers=0
+	for d in "${EXTRA_DRIVERS[@]}"; do
+		[[ $d == none ]] && skip_auto_drivers=1
+	done
+	if ((skip_auto_drivers == 0)); then
+		for v in "${NET_VENDORS[@]}"; do
+			if [[ $v == 0x14e4 ]]; then
+				add_driver broadcom-wl-dkms
+			fi
+		done
+	fi
+	for d in "${EXTRA_DRIVERS[@]}"; do
+		[[ $d == none ]] && continue
+		if [[ $REPO_AVAILABLE == 1 ]] && ! repo_has_pkg "$d"; then
+			MISSING_OPTIONAL+=("$d")
+			continue
+		fi
+		add_driver "$d"
+	done
+}
+
+print_plan() {
+	local x
+	echo
+	echo "Hardware:"
+	printf '  CPU vendor:    %s\n' "${CPU_VENDOR:-unknown}"
+	printf '  DMI vendor:    %s\n' "${DMI_VENDOR:-unknown}"
+	printf '  DMI product:   %s\n' "${DMI_PRODUCT:-unknown}"
+	printf '  Board vendor:  %s\n' "${BOARD_VENDOR:-unknown}"
+	if ((${#GPU_VENDORS[@]} > 0)); then
+		printf '  GPU vendors:  '
+		for x in "${GPU_VENDORS[@]}"; do printf ' %s (%s)' "$x" "$(vendor_label "$x")"; done
+		printf '\n'
+	else
+		printf '  GPU vendors:   none detected\n'
+	fi
+	if ((${#NET_VENDORS[@]} > 0)); then
+		printf '  NIC vendors:  '
+		for x in "${NET_VENDORS[@]}"; do printf ' %s (%s)' "$x" "$(vendor_label "$x")"; done
+		printf '\n'
+	else
+		printf '  NIC vendors:   none detected\n'
+	fi
+	if ((${#PCI_LIST[@]} > 0)); then
+		printf '  PCI devices:   %d (see sysfs /sys/bus/pci/devices)\n' "${#PCI_LIST[@]}"
+	fi
+	echo
+	echo "Offline repository: ${OFFLINE_REPO}$( ((REPO_AVAILABLE)) && echo '' || echo ' (not present: dry-run/plan only)')"
+	echo "Install target:     ${TARGET} on ${DISK:-<disk not selected>}"
+	echo "Microcode:          ${PLAN_MICROCODE[*]:-none}"
+	echo "Firmware packages:  ${PLAN_FIRMWARE[*]:-none}"
+	echo "Driver packages:    ${PLAN_DRIVERS[*]:-none}"
+	echo "Target packages (${#PLAN_PKGS[@]}): ${PLAN_PKGS[*]}"
+	if ((${#MISSING_OPTIONAL[@]} > 0)); then
+		echo "Optional packages not in offline repo (skipped): ${MISSING_OPTIONAL[*]}"
+	fi
+	if ((${#MISSING_ESSENTIAL[@]} > 0)); then
+		echo "ESSENTIAL packages missing from offline repo: ${MISSING_ESSENTIAL[*]}"
+	fi
+	echo
+}
+
+# ---------------------------------------------------------------------------
+# Preflight (real runs)
+# ---------------------------------------------------------------------------
+preflight() {
+	local tools=(sgdisk wipefs mkfs.fat mkfs.ext4 mount umount blkid lsblk findmnt pacstrap genfstab arch-chroot pacman-key udevadm)
+	local t missing=()
+
+	if ((!DRY_RUN)); then
+		((EUID == 0)) || die "must run as root (the live ISO logs in as root on tty1)"
+		for t in "${tools[@]}"; do
+			have "$t" || missing+=("$t")
+		done
+		((${#missing[@]} == 0)) || die "missing tools in live environment: ${missing[*]}"
+		if ! have partprobe && ! have partx; then
+			die "missing partition re-read tool (partprobe or partx)"
+		fi
+	fi
+
+	if ((!REPO_AVAILABLE)); then
+		if ((DRY_RUN)); then
+			warn "offline repository not found at $OFFLINE_REPO; continuing dry-run without package presence checks"
+			return 0
+		fi
+		die "offline repository not found at $OFFLINE_REPO (run 'distro-offline-repo setup' and check 'distro-offline-repo check')"
+	fi
+
+	# Signature / keyring policy.
+	local signed=0 keyring=0
+	if [[ -f "$OFFLINE_REPO/distro.db.tar.gz.sig" || -f "$OFFLINE_REPO/distro.db.sig" ]]; then
+		signed=1
+	fi
+	if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
+		keyring=1
+	fi
+	if ((ALLOW_INSECURE)); then
+		warn "--allow-insecure: package signatures will NOT be verified (development only)"
+		USE_KEYRING=0
+	elif ((signed == 0)); then
+		die "offline repository at $OFFLINE_REPO is UNSIGNED; use a signed ISO build or pass --allow-insecure for development builds"
+	elif ((keyring == 0)); then
+		die "offline repository is signed but no distro keyring is installed (/usr/share/pacman/keyrings/distro.gpg); rebuild the ISO with a real distro-keyring or pass --allow-insecure"
+	else
+		USE_KEYRING=1
+	fi
+
+	# Timezone must exist in the live environment's zoneinfo database.
+	if [[ ! -e "/usr/share/zoneinfo/$TIMEZONE" ]]; then
+		die "unknown timezone '$TIMEZONE' (not in /usr/share/zoneinfo)"
+	fi
+	if [[ -n ${MISSING_ESSENTIAL[*]:-} ]]; then
+		die "offline repo is incomplete; missing essential packages: ${MISSING_ESSENTIAL[*]}"
+	fi
+
+	# Target directory must be usable (warn only in dry-run).
+	if mountpoint -q "$TARGET" 2>/dev/null; then
+		if ((DRY_RUN)); then
+			warn "dry-run: $TARGET is currently a mountpoint"
+		else
+			die "$TARGET is already a mountpoint; unmount it or choose another --target"
+		fi
+	fi
+	if [[ -e $TARGET && ! -d $TARGET ]]; then
+		die "$TARGET exists and is not a directory"
+	fi
+	if [[ -d $TARGET ]] && [[ -n $(ls -A -- "$TARGET" 2>/dev/null || true) ]]; then
+		if ((DRY_RUN)); then
+			warn "dry-run: $TARGET is not empty"
+		else
+			die "$TARGET is not empty; choose an empty directory or another --target"
+		fi
+	fi
+}
+
+# Resolve DMI / online URL defaults (no side effects).
+resolve_defaults() {
+	if [[ -z $ONLINE_REPO_URL && -r $RELEASE_CONF ]]; then
+		local line
+		line=$(sed -n 's/^[[:space:]]*DISTRO_ONLINE_REPO_URL=["'\'']\{0,1\}\([^"'\''[:space:]]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$RELEASE_CONF" | tail -n1 || true)
+		[[ -n $line ]] && ONLINE_REPO_URL=$line
+	fi
+	[[ -n $ONLINE_REPO_URL ]] || ONLINE_REPO_URL="https://repo.example.invalid/distro"
+	ONLINE_REPO_URL=${ONLINE_REPO_URL%/}
+}
+
+# ---------------------------------------------------------------------------
+# Interactive prompts and confirmation
+# ---------------------------------------------------------------------------
+check_disk_safety() {
+	[[ -b $DISK ]] || die "$DISK is not a block device"
+	local dtype
+	dtype=$(lsblk -ndo TYPE -- "$DISK" 2>/dev/null | tr -d '[:space:]' || true)
+	[[ $dtype == disk ]] || die "$DISK is not a whole disk (lsblk TYPE='${dtype:-unknown}'); pass the whole disk, not a partition"
+	if [[ -n $(lsblk -nrpo MOUNTPOINT -- "$DISK" 2>/dev/null | sed '/^[[:space:]]*$/d' || true) ]]; then
+		die "$DISK or one of its partitions is mounted; unmount it first"
+	fi
+	# Never allow wiping the medium we booted from.
+	local boot_src boot_disk
+	boot_src=$(findmnt -n -o SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+	if [[ -n $boot_src && -b $boot_src ]]; then
+		boot_disk="/dev/$(lsblk -ndo PKNAME -- "$boot_src" 2>/dev/null | head -n1 || true)"
+		if [[ $boot_src == "$DISK" || $boot_disk == "$DISK" ]]; then
+			die "refusing to erase $DISK: it is the live boot medium"
+		fi
+	fi
+}
+
+prompt_configuration() {
+	if ((!DRY_RUN)); then
+		if [[ -z $DISK ]]; then
+			if ((ASSUME_YES)); then
+				die "--disk is required with --yes"
+			fi
+			echo "Available disks:" >&2
+			lsblk -dpno NAME,SIZE,MODEL,TYPE 2>/dev/null | awk '$NF == "disk"' >&2 || true
+			read -r -p "Disk to erase and install to (e.g. /dev/sda): " DISK || die "no disk given"
+		fi
+		check_disk_safety
+	fi
+
+	if [[ -z $DISK ]]; then
+		warn "dry-run: no --disk given; using /dev/vda for illustration only"
+		DISK=/dev/vda
+	fi
+
+	if [[ -z $USER_NAME ]]; then
+		if ((ASSUME_YES)); then
+			die "--user is required with --yes"
+		fi
+		local uname
+		read -r -p "Username [distro]: " uname || die "no username given"
+		USER_NAME=${uname:-distro}
+	fi
+	[[ $USER_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username '$USER_NAME'"
+	[[ $USER_NAME != root ]] || die "refusing to create the unprivileged user as 'root'"
+
+	if [[ -z $USER_PASSWORD ]]; then
+		if ((ASSUME_YES)); then
+			if ((!DRY_RUN)); then
+				die "--password (or DISTRO_USER_PASSWORD) is required with --yes"
+			fi
+			USER_PASSWORD="<dry-run-unset>"
+		else
+			local p1 p2
+			read -r -s -p "Password for $USER_NAME: " p1 || die "no password given"
+			printf '\n' >&2
+			read -r -s -p "Repeat password: " p2 || die "no password given"
+			printf '\n' >&2
+			[[ -n $p1 ]] || die "password must not be empty"
+			[[ $p1 == "$p2" ]] || die "passwords do not match"
+			USER_PASSWORD=$p1
+		fi
+	fi
+
+	if ((!ASSUME_YES && !DRY_RUN)); then
+		cat >&2 <<EOF
+
+Installation summary:
+  disk:      $DISK (ALL DATA WILL BE ERASED)
+  target:    $TARGET
+  hostname:  $HOST_NAME
+  user:      $USER_NAME
+  locale:    $LOCALE
+  timezone:  $TIMEZONE
+  keymap:    $KEYMAP
+  bootloader: $( ((NO_BOOTLOADER)) && echo "skipped" || echo "systemd-boot (UEFI)" )
+  packages:  ${#PLAN_PKGS[@]} (see plan above)
+
+EOF
+		local reply
+		read -r -p "Type ERASE $DISK to proceed: " reply || die "aborted"
+		[[ $reply == "ERASE $DISK" ]] || die "confirmation did not match; nothing was changed"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Disk setup and mounting
+# ---------------------------------------------------------------------------
+partition_and_mount() {
+	log "partitioning $DISK (GPT: ${ESP_SIZE_MIB} MiB ESP + ext4 root)"
+	run wipefs -af -- "$DISK"
+	run sgdisk --zap-all -- "$DISK"
+	run sgdisk \
+		-n "1:0:+${ESP_SIZE_MIB}M" -t 1:ef00 -c 1:"ESP" \
+		-n "2:0:0" -t 2:8300 -c 2:"distro-root" \
+		-- "$DISK"
+	if have partprobe; then
+		run partprobe "$DISK"
+	else
+		run partx -u -- "$DISK"
+	fi
+	run udevadm settle
+
+	if [[ $DISK =~ [0-9]$ ]]; then
+		ESP_PART="${DISK}p1"
+		ROOT_PART="${DISK}p2"
+	else
+		ESP_PART="${DISK}1"
+		ROOT_PART="${DISK}2"
+	fi
+
+	if ((!DRY_RUN)); then
+		local i
+		for ((i = 0; i < 15; i++)); do
+			[[ -b $ESP_PART && -b $ROOT_PART ]] && break
+			sleep 1
+		done
+		[[ -b $ESP_PART && -b $ROOT_PART ]] || die "partitions $ESP_PART / $ROOT_PART did not appear"
+	fi
+
+	run mkfs.fat -F 32 -n ESP -- "$ESP_PART"
+	run mkfs.ext4 -F -L distro-root -- "$ROOT_PART"
+	run mkdir -p -- "$TARGET"
+	run mount -- "$ROOT_PART" "$TARGET"
+	run mkdir -p -- "$TARGET/boot"
+	run mount -- "$ESP_PART" "$TARGET/boot"
+
+	if ((!DRY_RUN)); then
+		MOUNTED=1
+		ROOT_UUID=$(blkid -s UUID -o value -- "$ROOT_PART" 2>/dev/null || true)
+		[[ -n $ROOT_UUID ]] || die "could not read UUID of $ROOT_PART"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Target keyring / pacstrap
+# ---------------------------------------------------------------------------
+prepare_target_keyring() {
+	local gpgdir="$TARGET/etc/pacman.d/gnupg"
+	log "initializing target pacman keyring (archlinux + distro keys)"
+	if ((DRY_RUN)); then
+		printf '[dry-run] pacman-key --gpgdir %q --init; pacman-key --gpgdir %q --populate archlinux; pacman-key --gpgdir %q --populate distro\n' \
+			"$gpgdir" "$gpgdir" "$gpgdir" >&2
+		return 0
+	fi
+	mkdir -p -- "$gpgdir"
+	chmod 700 -- "$gpgdir"
+	pacman-key --gpgdir "$gpgdir" --init
+	if [[ -f /usr/share/pacman/keyrings/archlinux.gpg ]]; then
+		pacman-key --gpgdir "$gpgdir" --populate archlinux ||
+			warn "could not populate archlinux keyring in target (not required for offline install)"
+	fi
+	if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
+		if ! pacman-key --gpgdir "$gpgdir" --populate distro; then
+			if ((USE_KEYRING)); then
+				die "could not populate distro keyring in target"
+			fi
+			warn "could not populate distro keyring in target (continuing: --allow-insecure)"
+		fi
+	elif ((USE_KEYRING)); then
+		die "missing /usr/share/pacman/keyrings/distro.gpg (cannot verify the offline repository)"
+	else
+		warn "no distro keyring in the live environment; target keyring has only archlinux keys"
+	fi
+}
+
+pacstrap_target() {
+	local conf="$STAGE_DIR/pacman-offline.conf" siglevel
+	if ((USE_KEYRING)); then
+		siglevel="Required DatabaseOptional"
+	else
+		siglevel="Optional TrustAll"
+	fi
+	write_file "$conf" 644 <<EOF
+[options]
+Architecture = auto
+SigLevel = $siglevel
+
+[distro]
+SigLevel = $siglevel
+Server = file://$OFFLINE_REPO
+EOF
+	log "installing ${#PLAN_PKGS[@]} packages offline from file://$OFFLINE_REPO"
+	run pacstrap -C "$conf" -M "$TARGET" "${PLAN_PKGS[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# Target configuration
+# ---------------------------------------------------------------------------
+write_base_config() {
+	log "writing base configuration into $TARGET"
+	twrite /etc/hostname 644 <<<"$HOST_NAME"
+	twrite /etc/hosts 644 <<EOF
+127.0.0.1 localhost
+::1 localhost
+127.0.1.1 ${HOST_NAME}.localdomain ${HOST_NAME}
+EOF
+	twrite /etc/locale.conf 644 <<<"LANG=$LOCALE"
+	twrite /etc/vconsole.conf 644 <<<"KEYMAP=$KEYMAP"
+	twrite /etc/sudoers.d/10-wheel 440 <<<'%wheel ALL=(ALL:ALL) ALL'
+	twrite /etc/NetworkManager/conf.d/10-wifi-backend.conf 644 <<EOF
+[device]
+wifi.backend=iwd
+EOF
+	# a@tty1 runs as the created unprivileged user (guard refuses root).
+	twrite /etc/systemd/system/a@tty1.service.d/10-user.conf 644 <<EOF
+# Generated by distro-install. a-session-guard refuses to run a@.service as root.
+[Service]
+User=${USER_NAME}
+EOF
+
+	# Uncomment the requested locale in /etc/locale.gen.
+	if ((DRY_RUN)); then
+		printf '[dry-run] enable locale %s in %s/etc/locale.gen\n' "$LOCALE" "$TARGET" >&2
+	else
+		local esc=${LOCALE//./\\.}
+		[[ -f "$TARGET/etc/locale.gen" ]] || die "missing $TARGET/etc/locale.gen after pacstrap"
+		sed -i -E "s/^#[[:space:]]*(${esc}[[:space:]])/\1/" "$TARGET/etc/locale.gen"
+		if ! grep -qE "^[[:space:]]*${esc}[[:space:]]" "$TARGET/etc/locale.gen"; then
+			printf '%s UTF-8\n' "$LOCALE" >>"$TARGET/etc/locale.gen"
+		fi
+	fi
+
+	run ln -sf -- "/usr/share/zoneinfo/$TIMEZONE" "$TARGET/etc/localtime"
+}
+
+write_fstab() {
+	log "generating /etc/fstab (UUIDs)"
+	if ((DRY_RUN)); then
+		printf '[dry-run] genfstab -U %q > %q\n' "$TARGET" "$TARGET/etc/fstab" >&2
+	else
+		genfstab -U -- "$TARGET" >"$TARGET/etc/fstab"
+		[[ -s "$TARGET/etc/fstab" ]] || warn "/etc/fstab is empty (check block device UUIDs)"
+	fi
+}
+
+write_online_repo_config() {
+	local server
+	if [[ $ONLINE_REPO_URL == *'$arch'* ]]; then
+		server=$ONLINE_REPO_URL
+	else
+		server="${ONLINE_REPO_URL%/}/\$arch"
+	fi
+	log "writing online repository configuration for the target"
+	twrite /etc/pacman.d/distro.conf 644 <<EOF
+# Written by distro-install. Online repository used after the first boot;
+# the offline install itself used file://$OFFLINE_REPO (this ISO).
+# The repository signing key fingerprint is recorded in
+# /usr/share/distro-keyring/fingerprint (distro-keyring package).
+[distro]
+SigLevel = Required DatabaseOptional
+Server = $server
+EOF
+
+	local tmpl=/usr/share/distro/target-pacman.conf
+	if [[ -r $tmpl ]]; then
+		write_file "$TARGET/etc/pacman.conf" 644 <"$tmpl"
+	elif ((DRY_RUN)); then
+		printf '[dry-run] install target pacman.conf from %s\n' "$tmpl" >&2
+	else
+		die "missing $tmpl in the live environment"
+	fi
+
+	if [[ -r /etc/pacman.d/mirrorlist ]]; then
+		run cp -f -- /etc/pacman.d/mirrorlist "$TARGET/etc/pacman.d/mirrorlist"
+	elif ((!DRY_RUN)); then
+		warn "live /etc/pacman.d/mirrorlist not found; target keeps the package default"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# chroot: locale, users, services, initramfs
+# ---------------------------------------------------------------------------
+configure_chroot() {
+	log "configuring target system (arch-chroot $TARGET)"
+	chroot_run locale-gen
+	if ! chroot_run hwclock --systohc; then
+		warn "hwclock --systohc failed (harmless in some VMs); system clock remains UTC"
+	fi
+	chroot_run mkinitcpio -P
+
+	log "creating user $USER_NAME"
+	chroot_run groupadd -f render
+	chroot_run useradd -m -G wheel,audio,video,input,render -s /bin/bash "$USER_NAME"
+	if ((DRY_RUN)); then
+		printf '[dry-run] printf "%%s:********\\n" %q | arch-chroot %q chpasswd\n' "$USER_NAME" "$TARGET" >&2
+	else
+		printf '%s:%s\n' "$USER_NAME" "$USER_PASSWORD" | arch-chroot "$TARGET" chpasswd
+	fi
+	if [[ -n $ROOT_PASSWORD ]]; then
+		if ((DRY_RUN)); then
+			printf '[dry-run] printf "root:********\\n" | arch-chroot %q chpasswd\n' "$TARGET" >&2
+		else
+			printf 'root:%s\n' "$ROOT_PASSWORD" | arch-chroot "$TARGET" chpasswd
+		fi
+	else
+		chroot_run passwd -l root
+	fi
+
+	log "enabling services (a@tty1, NetworkManager, iwd; disabling getty@tty1)"
+	chroot_run systemctl enable NetworkManager.service
+	chroot_run systemctl enable iwd.service
+	if ! chroot_run systemctl disable getty@tty1.service; then
+		warn "could not disable getty@tty1.service (a@tty1 Conflicts= with it anyway)"
+	fi
+	chroot_run systemctl enable a@tty1.service
+}
+
+# ---------------------------------------------------------------------------
+# systemd-boot
+# ---------------------------------------------------------------------------
+write_boot_entries() {
+	local -a initrds=()
+	local f
+	if [[ " ${PLAN_PKGS[*]} " == *" intel-ucode "* ]]; then
+		if ((DRY_RUN)) || [[ -f "$TARGET/boot/intel-ucode.img" ]]; then
+			initrds+=("/intel-ucode.img")
+		fi
+	elif [[ " ${PLAN_PKGS[*]} " == *" amd-ucode "* ]]; then
+		if ((DRY_RUN)) || [[ -f "$TARGET/boot/amd-ucode.img" ]]; then
+			initrds+=("/amd-ucode.img")
+		fi
+	fi
+
+	twrite /boot/loader/loader.conf 644 <<EOF
+default arch.conf
+timeout 3
+EOF
+
+	{
+		printf 'title   distro Linux\n'
+		printf 'linux   /vmlinuz-linux\n'
+		for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
+		printf 'initrd  /initramfs-linux.img\n'
+		printf 'options root=UUID=%s rw quiet\n' "$ROOT_UUID"
+	} | twrite /boot/loader/entries/arch.conf 644
+
+	if ((DRY_RUN)) || [[ -f "$TARGET/boot/initramfs-linux-fallback.img" ]]; then
+		{
+			printf 'title   distro Linux (fallback initramfs)\n'
+			printf 'linux   /vmlinuz-linux\n'
+			for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
+			printf 'initrd  /initramfs-linux-fallback.img\n'
+			printf 'options root=UUID=%s rw quiet\n' "$ROOT_UUID"
+		} | twrite /boot/loader/entries/arch-fallback.conf 644
+	fi
+}
+
+setup_bootloader() {
+	if ((NO_BOOTLOADER)); then
+		warn "--no-bootloader: skipping systemd-boot installation; the target will not boot until a bootloader is configured"
+		return 0
+	fi
+	if ((!DRY_RUN)) && [[ ! -d "$SYSFS/firmware/efi" ]]; then
+		die "UEFI firmware not detected (/sys/firmware/efi missing); systemd-boot needs UEFI boot (or pass --no-bootloader)"
+	fi
+	log "installing systemd-boot (ESP at $TARGET/boot)"
+	if ! run arch-chroot "$TARGET" bootctl --esp-path=/boot install; then
+		if ((DRY_RUN)); then
+			return 0
+		fi
+		warn "bootctl install failed (NVRAM update?); retrying with --no-variables"
+		run arch-chroot "$TARGET" bootctl --esp-path=/boot --no-variables install ||
+			die "systemd-boot installation failed"
+		warn "UEFI boot entry not written to NVRAM; firmware fallback \\EFI\\BOOT\\BOOTX64.EFI is installed, add an entry manually if needed"
+	fi
+	write_boot_entries
+	log "wrote /boot/loader/loader.conf, arch.conf and (when present) arch-fallback.conf"
+}
+
+# ---------------------------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------------------------
+cleanup() {
+	local rc=$?
+	if ((!DRY_RUN)) && ((MOUNTED)); then
+		if umount -R -- "$TARGET" 2>/dev/null; then
+			MOUNTED=0
+		else
+			printf '%s: warning: could not unmount %s cleanly; unmount it manually before rebooting\n' "$prog" "$TARGET" >&2
+		fi
+	fi
+	if [[ -n ${STAGE_DIR:-} && -d ${STAGE_DIR:-} && $DRY_RUN == 0 ]]; then
+		rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+	fi
+	return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+resolve_defaults
+probe_hardware
+select_packages
+
+log "hardware probe complete"
+if ((PROBE_ONLY)); then
+	print_plan
+	exit 0
+fi
+
+preflight
+
+# Dry-run convenience: plan selection may include packages whose absence only
+# matters in a real run; preflight already relaxed those checks for dry-run.
+printf '%s\n' "" >&2
+
+prompt_configuration
+
+if [[ -n ${MISSING_OPTIONAL[*]:-} ]]; then
+	warn "optional packages not present in the offline repo and skipped: ${MISSING_OPTIONAL[*]}"
+fi
+
+print_plan
+
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/distro-install.XXXXXX")
+trap cleanup EXIT
+
+log "starting installation to $DISK (target $TARGET)"
+partition_and_mount
+prepare_target_keyring
+pacstrap_target
+# fstab is generated after pacstrap so that $TARGET/etc exists; UUIDs are
+# resolved from the freshly created root and ESP filesystems.
+write_fstab
+write_base_config
+configure_chroot
+setup_bootloader
+write_online_repo_config
+
+if ((!DRY_RUN)); then
+	log "post-install verification (distro-doctor in target)"
+	if ! arch-chroot "$TARGET" distro-doctor; then
+		warn "distro-doctor reported failures in the new system; review the output above"
+	fi
+fi
+
+log "installation complete"
+cat >&2 <<EOF
+
+  Target:    $TARGET (unmounted automatically)
+  Disk:      $DISK
+  User:      $USER_NAME (groups: wheel, audio, video, input, render)
+  Terminal:  a@tty1.service enabled; getty@tty1.service disabled
+  Boot:      $( ((NO_BOOTLOADER)) && echo "not installed (--no-bootloader)" || echo "systemd-boot on the ESP mounted at /boot" )
+  Online repo (written to target /etc/pacman.d/distro.conf):
+             ${ONLINE_REPO_URL}/\$arch
+  Remove the installation medium and reboot. Log in as $USER_NAME and run
+  'sudo distro-doctor' after the first boot.
+EOF

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# distro-offline-repo — live-ISO helper for the baked-in offline repository.
+#
+# The offline repository lives in the read-only squashfs at
+# /usr/share/distro/repo/$arch. Because systemd mounts a fresh tmpfs on /run at
+# boot, this helper (and tmpfiles.d/distro-repo.conf) recreates the stable
+# symlink /run/distro-repo -> /usr/share/distro/repo and populates the live
+# pacman keyring with the distro public key. Live /etc/pacman.d/distro.conf
+# points pacman at file:///run/distro-repo/$arch.
+#
+# Commands: setup | check | path | list | --help
+# Exit codes: 0 ok, 1 failure, 2 usage.
+
+set -u
+
+prog=${0##*/}
+ARCH=${DISTRO_ARCH:-$(uname -m)}
+BAKED_REPO=${DISTRO_ISO_REPO:-/usr/share/distro/repo}
+RUN_REPO=${DISTRO_RUN_REPO:-/run/distro-repo}
+KEYRING_DIR=${DISTRO_KEYRING_DIR:-/usr/share/pacman/keyrings}
+KEYRING_NAME=${DISTRO_KEYRING_NAME:-distro}
+GNUPG_DIR=${DISTRO_GNUPG_DIR:-/etc/pacman.d/gnupg}
+
+usage() {
+	cat <<'EOF'
+Usage: distro-offline-repo <command>
+
+Commands:
+  setup   create /run/distro-repo -> /usr/share/distro/repo and populate the
+          pacman keyring with the distro public key (idempotent; run at boot
+          by distro-live-init.service)
+  check   verify the offline repository and keyring are readable and report
+          package count and signature status (exit 1 if unusable)
+  path    print the repository directory (file:///run/distro-repo/$arch)
+  list    list package file names in the offline repository
+  -h, --help
+
+Environment overrides (testing):
+  DISTRO_ARCH, DISTRO_ISO_REPO, DISTRO_RUN_REPO, DISTRO_KEYRING_DIR,
+  DISTRO_GNUPG_DIR
+EOF
+}
+
+warn() { printf '%s: warning: %s\n' "$prog" "$*" >&2; }
+fail() { printf '%s: error: %s\n' "$prog" "$*" >&2; }
+
+repo_dir() {
+	printf '%s/%s\n' "$RUN_REPO" "$ARCH"
+}
+
+keyring_trusted_fpr() {
+	local trusted="$KEYRING_DIR/${KEYRING_NAME}-trusted"
+	if [[ -r $trusted ]]; then
+		awk -F: 'NF { print $1; exit }' "$trusted"
+	fi
+}
+
+cmd_setup() {
+	local rc=0 dir
+	dir=$(repo_dir)
+
+	if [[ ! -e $RUN_REPO && ! -L $RUN_REPO ]]; then
+		if [[ -d $BAKED_REPO ]]; then
+			mkdir -p -- "$(dirname -- "$RUN_REPO")" || return 1
+			if ln -s -- "$BAKED_REPO" "$RUN_REPO"; then
+				printf '%s: linked %s -> %s\n' "$prog" "$RUN_REPO" "$BAKED_REPO" >&2
+			else
+				warn "could not create symlink $RUN_REPO -> $BAKED_REPO"
+				rc=1
+			fi
+		else
+			warn "baked offline repository not found at $BAKED_REPO (built ISO injects it there)"
+			rc=1
+		fi
+	fi
+
+	if [[ ! -f "$KEYRING_DIR/${KEYRING_NAME}.gpg" ]]; then
+		warn "no public keyring at $KEYRING_DIR/${KEYRING_NAME}.gpg; cannot populate pacman keyring (placeholder distro-keyring or unsigned dev build?)"
+		return "$rc"
+	fi
+	if ! command -v pacman-key >/dev/null 2>&1; then
+		warn "pacman-key not available; skipping keyring population"
+		return "$rc"
+	fi
+
+	if [[ ! -e "$GNUPG_DIR/pubring.kbx" && ! -e "$GNUPG_DIR/pubring.gpg" ]]; then
+		if ! pacman-key --gpgdir "$GNUPG_DIR" --init; then
+			warn "pacman-key --init failed"
+			return 1
+		fi
+	fi
+
+	local fpr
+	fpr=$(keyring_trusted_fpr)
+	if [[ -n $fpr ]] && pacman-key --gpgdir "$GNUPG_DIR" --list-keys "$fpr" >/dev/null 2>&1; then
+		printf '%s: keyring already contains %s\n' "$prog" "$fpr" >&2
+	else
+		if pacman-key --gpgdir "$GNUPG_DIR" --populate "$KEYRING_NAME"; then
+			printf '%s: populated pacman keyring with %s\n' "$prog" "${fpr:-$KEYRING_NAME key}" >&2
+		else
+			warn "pacman-key --populate $KEYRING_NAME failed"
+			rc=1
+		fi
+	fi
+
+	if [[ ! -f "$dir/distro.db" && ! -f "$dir/distro.db.tar.gz" ]]; then
+		warn "offline repository database missing under $dir"
+		rc=1
+	fi
+	return "$rc"
+}
+
+cmd_check() {
+	local dir db=0 pkgs=0 signed=0 keyring=0 rc=0
+	dir=$(repo_dir)
+
+	if [[ ! -d $dir ]]; then
+		fail "offline repository directory not found: $dir (run '$prog setup')"
+		return 1
+	fi
+	if [[ -f "$dir/distro.db" || -f "$dir/distro.db.tar.gz" ]]; then
+		db=1
+	fi
+	pkgs=$(find "$dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' 2>/dev/null | wc -l | tr -d '[:space:]')
+	if [[ -f "$dir/distro.db.tar.gz.sig" || -f "$dir/distro.db.sig" ]]; then
+		signed=1
+	fi
+	if [[ -f "$KEYRING_DIR/${KEYRING_NAME}.gpg" ]]; then
+		keyring=1
+	fi
+
+	if ((db == 0)); then
+		fail "repository database distro.db missing in $dir"
+		rc=1
+	fi
+	if ((pkgs == 0)); then
+		fail "no .pkg.tar.zst packages in $dir"
+		rc=1
+	fi
+	if ((signed == 0)); then
+		warn "repository database is NOT signed (dev/unsigned build; pass --allow-insecure to distro-install)"
+	fi
+	if ((keyring == 0)); then
+		warn "distro public keyring missing at $KEYRING_DIR/${KEYRING_NAME}.gpg"
+	fi
+
+	printf 'repo: %s\n' "$dir"
+	printf 'packages: %s\n' "$pkgs"
+	printf 'database: %s\n' "$( ((db)) && echo present || echo missing )"
+	printf 'signed: %s\n' "$( ((signed)) && echo yes || echo no )"
+	printf 'keyring: %s\n' "$( ((keyring)) && echo present || echo missing )"
+	return "$rc"
+}
+
+cmd_path() {
+	repo_dir
+}
+
+cmd_list() {
+	local dir
+	dir=$(repo_dir)
+	if [[ ! -d $dir ]]; then
+		fail "offline repository directory not found: $dir"
+		return 1
+	fi
+	find "$dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -exec basename {} \; | LC_ALL=C sort
+}
+
+case ${1:-} in
+setup)
+	cmd_setup
+	;;
+check)
+	cmd_check
+	;;
+path)
+	cmd_path
+	;;
+list)
+	cmd_list
+	;;
+-h | --help)
+	usage
+	exit 0
+	;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

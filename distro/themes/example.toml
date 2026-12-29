@@ -1,0 +1,100 @@
+# example.toml — annotated semantic theme schema (schema = 1)
+#
+# This file is documentation, not a catalog theme: it lives at the themes root
+# rather than inside a <family>/ directory, so the catalog loader ignores it.
+# Copy it into distro/themes/<family>/<variant>.toml (or into
+# $XDG_DATA_HOME/distro/themes/<family>/<variant>.toml for a user theme) and
+# replace the values. See schema.md for the full contract.
+#
+# Placeholder names used by templates are shown in [brackets] above each key.
+
+schema = 1
+
+# ---------------------------------------------------------------------------
+# UI tokens (root table, all required, "#rrggbb" lowercase)
+# ---------------------------------------------------------------------------
+bg           = "#101418"   # [bg]           main application background
+surface      = "#161c22"   # [surface]      recessed layer: status bars, panels, floats
+overlay      = "#232c35"   # [overlay]      raised layer: selection, menus, meters
+fg           = "#e6edf3"   # [fg]           primary text
+muted        = "#a9b4c0"   # [muted]        secondary text (must pass AA, >= 4.5:1)
+subtle       = "#7d8a99"   # [subtle]       disabled/decorative text only (>= 3.0:1)
+border       = "#3a4652"   # [border]       separators, pane/window borders
+accent       = "#7cc4ff"   # [accent]       focus, highlights, cursor, selection chrome
+selection_bg = "#2e3a48"   # [selection_bg] selected text background
+selection_fg = "#e6edf3"   # [selection_fg] selected text foreground
+cursor       = "#7cc4ff"   # [cursor]       cursor block / bar
+cursor_text  = "#101418"   # [cursor_text]  glyph under the cursor
+
+# ---------------------------------------------------------------------------
+# Metadata (required; validated by the compiler)
+# ---------------------------------------------------------------------------
+[meta]
+id         = "example-midnight"   # [meta.id]         unique, [a-z0-9][a-z0-9-]*
+name       = "Example Midnight"   # [meta.name]       human-readable display name
+family     = "example"            # [meta.family]     must equal the directory name under themes/
+appearance = "dark"               # [meta.appearance] "light" or "dark"
+source     = "https://example.invalid/example-midnight"  # [meta.source] upstream or "local"
+license    = "MIT"                # [meta.license]    SPDX identifier or "local"
+
+# ---------------------------------------------------------------------------
+# Semantic status colors (required)
+# ---------------------------------------------------------------------------
+[semantic]
+success = "#7ddc8f"   # [semantic.success]
+warning = "#f2c66d"   # [semantic.warning]
+error   = "#ff7b86"   # [semantic.error]
+info    = "#7cc4ff"   # [semantic.info]
+
+# ---------------------------------------------------------------------------
+# Diff colors
+# added / removed are required; added_bg / removed_bg are optional but
+# recommended. All four are present in the shipped Catppuccin themes.
+# ---------------------------------------------------------------------------
+[diff]
+added      = "#7ddc8f"   # [diff.added]      added-line marker / text accent
+removed    = "#ff7b86"   # [diff.removed]    removed-line marker / text accent
+added_bg   = "#1b3326"   # [diff.added_bg]   optional added-line background tint
+removed_bg = "#3a2026"   # [diff.removed_bg] optional removed-line background tint
+
+# ---------------------------------------------------------------------------
+# Syntax tokens (required)
+# ---------------------------------------------------------------------------
+[syntax]
+keyword  = "#c7a2ff"   # [syntax.keyword]
+string   = "#7ddc8f"   # [syntax.string]
+function = "#7cc4ff"   # [syntax.function]
+type     = "#f2c66d"   # [syntax.type]
+comment  = "#7d8a99"   # [syntax.comment]  dimmed tier: >= 3.0:1 only
+constant = "#ffa86b"   # [syntax.constant]
+operator = "#6fd6d0"   # [syntax.operator]
+
+# ---------------------------------------------------------------------------
+# ANSI palette
+# [ansi] holds 0-7 (black..white) and (recommended) 8-15 (bright_*).
+# If a bright_* key is omitted the compiler derives it from the base color.
+# ---------------------------------------------------------------------------
+[ansi]
+black          = "#3a4652"   # 0  [ansi.black]           (foreground use is not gated)
+red            = "#ff7b86"   # 1  [ansi.red]
+green          = "#7ddc8f"   # 2  [ansi.green]
+yellow         = "#f2c66d"   # 3  [ansi.yellow]
+blue           = "#7cc4ff"   # 4  [ansi.blue]
+magenta        = "#d9a2ff"   # 5  [ansi.magenta]
+cyan           = "#6fd6d0"   # 6  [ansi.cyan]
+white          = "#c5cfda"   # 7  [ansi.white]
+bright_black   = "#5a6878"   # 8  [ansi.bright_black]
+bright_red     = "#ff9aa3"   # 9  [ansi.bright_red]
+bright_green   = "#9aecaa"   # 10 [ansi.bright_green]
+bright_yellow  = "#f7d98f"   # 11 [ansi.bright_yellow]
+bright_blue    = "#a3d7ff"   # 12 [ansi.bright_blue]
+bright_magenta = "#e8c2ff"   # 13 [ansi.bright_magenta]
+bright_cyan    = "#96e6e1"   # 14 [ansi.bright_cyan]
+bright_white   = "#f0f5fa"   # 15 [ansi.bright_white]
+
+# Optional sparse overrides for xterm 256-color indices 16-255.
+# Unlisted indices keep the terminal's built-in xterm cube. Sparse by design:
+# list only the indices a program actually needs overridden.
+[ansi.extended]
+color16 = "#101418"   # [ansi.color16] (also available as [ansi.extended.color16])
+color196 = "#ff4444"  # [ansi.color196]

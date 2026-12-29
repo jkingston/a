@@ -1,0 +1,9 @@
+zig-out/
+.zig-cache/
+*.o
+*.a
+*.so
+*.dylib
+.DS_Store
+
+zig-pkg/

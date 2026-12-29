@@ -1,0 +1,104 @@
+# Maintainer: distro maintainers
+#
+# Theme catalog, appearance templates and the appearance CLI. Built by
+# distro/ci/build-repo.sh, which stages:
+#
+#   distro-themes-${pkgver}.tar.gz
+#     distro-themes-${pkgver}/themes/     copy of distro/themes/
+#     distro-themes-${pkgver}/appearance/ copy of distro/appearance/
+#     distro-themes-${pkgver}/packaging/  sibling files of this PKGBUILD
+#
+# The theme catalog and the appearance CLI are owned by the theme/appearance
+# agent (distro/themes/, distro/appearance/). This PKGBUILD only packages them:
+#   - semantic catalog    -> /usr/share/distro/themes/
+#   - flat shell themes   -> /usr/share/a/themes/ (generated at build time)
+#   - appearance build    -> /usr/bin/distro-appearance (+ /usr/bin/appearance)
+
+pkgname=distro-themes
+pkgver=${DISTRO_PKGVER:-0.1.0}
+pkgrel=${DISTRO_PKGREL:-1}
+pkgdesc="Theme catalog, semantic light/dark appearance templates and appearance broker for the distro"
+arch=('any')
+url="https://example.invalid/distro"
+license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
+depends=('a' 'distro-base')
+makedepends=('zig' 'mise')
+optdepends=(
+  'tmux: tmux theme template target'
+  'btop: btop theme template target'
+  'neovim: nvim colorscheme template target'
+)
+source=("distro-themes-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+_zig() {
+  if [[ ${A_FORCE_MISE:-0} != 1 ]] && command -v zig >/dev/null 2>&1; then
+    zig "$@"
+  elif command -v mise >/dev/null 2>&1; then
+    mise exec -- zig "$@"
+  else
+    error "neither zig nor mise is available; install makedepends"
+    return 1
+  fi
+}
+
+build() {
+  cd "${srcdir}/distro-themes-${pkgver}" || return 1
+  export ZIG_GLOBAL_CACHE_DIR="${srcdir}/zig-global-cache"
+  export ZIG_LOCAL_CACHE_DIR="${srcdir}/zig-local-cache"
+
+  (cd appearance && _zig build -Doptimize=ReleaseSafe --prefix "${srcdir}/appearance-out")
+
+  # Compile flat shell themes for every catalog theme into a throwaway XDG
+  # root so `a` can list/load them before the user has ever run appearance.
+  local genroot="${srcdir}/gen"
+  rm -rf -- "${genroot}"
+  mkdir -p "${genroot}/config" "${genroot}/data" "${genroot}/state" "${genroot}/cache" "${genroot}/run"
+  chmod 700 "${genroot}/run"
+  local scheme
+  for scheme in dark light; do
+    env -i HOME="${genroot}" \
+      XDG_CONFIG_HOME="${genroot}/config" \
+      XDG_DATA_HOME="${genroot}/data" \
+      XDG_STATE_HOME="${genroot}/state" \
+      XDG_CACHE_HOME="${genroot}/cache" \
+      XDG_RUNTIME_DIR="${genroot}/run" \
+      XDG_DATA_DIRS="/usr/share" \
+      DISTRO_THEMES_DIR="${srcdir}/distro-themes-${pkgver}/themes" \
+      "${srcdir}/appearance-out/bin/appearance" mode "${scheme}" --no-reload --no-control >/dev/null
+  done
+  if ! compgen -G "${genroot}/data/a/themes/*.toml" >/dev/null; then
+    error "appearance did not emit any flat shell themes"
+    return 1
+  fi
+}
+
+package() {
+  cd "${srcdir}/distro-themes-${pkgver}" || return 1
+
+  # Semantic catalog + templates (read by distro-appearance).
+  install -d "${pkgdir}/usr/share/distro/themes"
+  if [[ -d themes ]]; then
+    cp -a themes/. "${pkgdir}/usr/share/distro/themes/"
+  else
+    error "no themes/ directory in source tarball"
+    return 1
+  fi
+
+  # Flat shell themes compiled from the catalog. Only valid theme TOMLs; no
+  # docs/examples/templates in the shell's theme namespace.
+  install -d "${pkgdir}/usr/share/a/themes"
+  local f
+  for f in "${srcdir}/gen/data/a/themes/"*.toml; do
+    install -m644 "${f}" "${pkgdir}/usr/share/a/themes/$(basename "${f}")"
+  done
+
+  install -Dm755 "${srcdir}/appearance-out/bin/appearance" \
+    "${pkgdir}/usr/bin/distro-appearance"
+  ln -s distro-appearance "${pkgdir}/usr/bin/appearance"
+
+  install -Dm644 packaging/README.md \
+    "${pkgdir}/usr/share/doc/distro-themes/README.md"
+  install -Dm644 packaging/README.md \
+    "${pkgdir}/usr/share/licenses/distro-themes/README.md"
+}

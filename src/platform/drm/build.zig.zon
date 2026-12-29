@@ -1,0 +1,22 @@
+.{
+    .name = .a_drm,
+    .version = "0.0.0",
+    .fingerprint = 0x90cad37910b1a36f,
+    .minimum_zig_version = "0.17.0-dev.889+e6be5cfe3",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build_support.zig",
+        "NOTES.md",
+        "probe.zig",
+        "device.zig",
+        "session.zig",
+        "output.zig",
+        "egl.zig",
+        "gamma.zig",
+        "pattern.zig",
+        "tests.zig",
+        "check.zig",
+    },
+}

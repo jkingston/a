@@ -1,0 +1,81 @@
+# Maintainer: distro maintainers
+#
+# Installs the distro repository public key in the layout understood by
+# pacman-key(8) / pacman-key --populate distro. Built by
+# distro/ci/build-repo.sh, which stages:
+#
+#   distro-keyring-${pkgver}.tar.gz
+#     distro-keyring-${pkgver}/README
+#     distro-keyring-${pkgver}/distro-pubkey.asc   (optional; public key only)
+#
+# No private key ever belongs in this package or in the repository. When no
+# public key is staged the package still builds (for bootstrap/dev) but only
+# installs README and a NO-PUBLIC-KEY marker; it does not provide a keyring.
+
+pkgname=distro-keyring
+pkgver=${DISTRO_PKGVER:-0.1.0}
+pkgrel=${DISTRO_PKGREL:-1}
+pkgdesc="Public keyring for the distro package repository"
+arch=('any')
+url="https://example.invalid/distro"
+license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
+depends=('pacman')
+makedepends=('gnupg')
+source=("distro-keyring-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+_keyname='distro'
+
+package() {
+  cd "${srcdir}/distro-keyring-${pkgver}" || return 1
+
+  install -Dm644 README "${pkgdir}/usr/share/distro-keyring/README"
+  install -Dm644 README "${pkgdir}/usr/share/licenses/distro-keyring/README"
+
+  if [[ ! -f distro-pubkey.asc ]]; then
+    warning "no public key staged (set DISTRO_PUBKEY_FILE or DISTRO_SIGN_KEY);"
+    warning "installing distro-keyring without a keyring (placeholder only)"
+    printf '%s\n' \
+      "No public key was staged when this package was built." \
+      "Rebuild with DISTRO_PUBKEY_FILE=/path/to/distro-pubkey.asc or DISTRO_SIGN_KEY=<gpg key id>." \
+      >"${pkgdir}/usr/share/distro-keyring/NO-PUBLIC-KEY"
+    chmod 644 "${pkgdir}/usr/share/distro-keyring/NO-PUBLIC-KEY"
+    return 0
+  fi
+
+  install -d "${pkgdir}/usr/share/pacman/keyrings"
+
+  # Work in a throwaway GnuPG home; never touch the caller's keyring.
+  local gnupg="${srcdir}/gnupg-keyring-build"
+  install -d -m700 "${gnupg}"
+  gpg --batch --quiet --homedir "${gnupg}" --import distro-pubkey.asc
+
+  # Primary key fingerprints of the staged public key(s).
+  local -a fprs=()
+  mapfile -t fprs < <(
+    gpg --batch --quiet --homedir "${gnupg}" --with-colons --fingerprint \
+      --list-keys | awk -F: '$1 == "fpr" { print $10 }'
+  )
+  if (( ${#fprs[@]} == 0 )); then
+    error "could not extract a primary key fingerprint from distro-pubkey.asc"
+    return 1
+  fi
+
+  # Binary keyring accepted by pacman-key --populate.
+  gpg --batch --quiet --homedir "${gnupg}" --export "${fprs[@]}" \
+    >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}.gpg"
+
+  # <fingerprint>:<ownertrust>:  (4 = fully trusted, same format as archlinux-trusted)
+  : >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted"
+  local fpr
+  for fpr in "${fprs[@]}"; do
+    printf '%s:4:\n' "${fpr}" >>"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted"
+  done
+  : >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
+  chmod 644 "${pkgdir}/usr/share/pacman/keyrings/${_keyname}.gpg" \
+    "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted" \
+    "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
+
+  printf '%s\n' "${fprs[0]}" >"${pkgdir}/usr/share/distro-keyring/fingerprint"
+  chmod 644 "${pkgdir}/usr/share/distro-keyring/fingerprint"
+}

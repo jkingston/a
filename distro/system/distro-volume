@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# distro-volume: generic audio volume helper for the distro session.
+#
+# Uses the first available audio backend: PipeWire (wpctl), PulseAudio/pulse
+# compatibility (pactl), or ALSA (amixer). No hardware or key names are
+# hard-coded. Hardware mute/volume *indicator LEDs* are intentionally not
+# touched here; drive those through `distro-led` (logind SetBrightness on the
+# "leds" subsystem), which works without an audio daemon.
+#
+#   wpctl   : PipeWire (wireplumber)   - preferred
+#   pactl   : PulseAudio or pipewire-pulse
+#   amixer  : ALSA control "Master"
+#
+# Test hook: DISTRO_VOLUME_BACKEND=wpctl|pactl|amixer, or fake binaries on PATH.
+
+set -u
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: distro-volume [options] <command> [argument]
+
+Commands:
+  get                  print current volume (and mute state)
+  set PERCENT          set volume to PERCENT (0-100, may be clamped by backend)
+  up [PERCENT]         increase volume by PERCENT (default: --step, 5)
+  down [PERCENT]       decrease volume by PERCENT (default: --step, 5)
+  mute                 mute the default sink
+  unmute               unmute the default sink
+  toggle-mute          toggle mute
+
+Options:
+  -s, --step PERCENT   default step for up/down (default: 5)
+  -h, --help           show this help
+
+Environment:
+  DISTRO_VOLUME_BACKEND   force wpctl, pactl or amixer
+  DISTRO_VOLUME_SINK      sink identifier (default: backend's default sink)
+  DISTRO_DRY_RUN=1        print backend commands instead of running them
+
+Backends tried in order: wpctl (PipeWire), pactl (PulseAudio), amixer (ALSA).
+Indicator LEDs are separate: use distro-led for "leds" via systemd-logind.
+EOF
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+valid_percent() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
+}
+
+step=5
+action=
+arg=
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-s | --step)
+		(($# >= 2)) || die "--step requires a value"
+		step=$2
+		shift 2
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		die "unknown option: $1 (try --help)"
+		;;
+	*)
+		if [[ -z $action ]]; then
+			action=$1
+		elif [[ -z $arg ]]; then
+			arg=$1
+		else
+			die "unexpected argument: $1"
+		fi
+		shift
+		;;
+	esac
+done
+while (($#)); do
+	if [[ -z $action ]]; then
+		action=$1
+	elif [[ -z $arg ]]; then
+		arg=$1
+	else
+		die "unexpected argument: $1"
+	fi
+	shift
+done
+
+valid_percent "$step" || die "invalid step '$step' (expected 0-100)"
+[[ -n $action ]] || {
+	usage >&2
+	exit 2
+}
+
+backend=${DISTRO_VOLUME_BACKEND:-}
+if [[ -z $backend ]]; then
+	for candidate in wpctl pactl amixer; do
+		if command -v "$candidate" >/dev/null 2>&1; then
+			backend=$candidate
+			break
+		fi
+	done
+fi
+case $backend in
+wpctl | pactl | amixer)
+	command -v "$backend" >/dev/null 2>&1 ||
+		die "audio backend '$backend' is not installed"
+	;;
+'')
+	die "no audio backend found (install wireplumber/wpctl, libpulse/pactl or alsa-utils/amixer); for mute/volume indicator LEDs use distro-led"
+	;;
+*)
+	die "unsupported audio backend '$backend' (use wpctl, pactl or amixer)"
+	;;
+esac
+
+run_backend() {
+	if [[ ${DISTRO_DRY_RUN:-0} == 1 ]]; then
+		printf '[dry-run]'
+		printf ' %q' "$@"
+		printf '\n'
+		return 0
+	fi
+	"$@"
+}
+
+sink=${DISTRO_VOLUME_SINK:-}
+
+wp_sink() { printf '%s\n' "${sink:-@DEFAULT_AUDIO_SINK@}"; }
+pactl_sink() { printf '%s\n' "${sink:-@DEFAULT_SINK@}"; }
+
+wp_get() {
+	local out vol muted pct
+	out=$(wpctl get-volume "$(wp_sink)" 2>/dev/null) ||
+		die "wpctl get-volume failed (is PipeWire/wireplumber running?)"
+	vol=$(awk '/Volume:/ { print $2; exit }' <<<"$out")
+	[[ $vol =~ ^[0-9]+([.][0-9]+)?$ ]] || die "cannot parse wpctl output: $out"
+	pct=$(awk -v v="$vol" 'BEGIN { printf "%d", (v * 100) + 0.5 }')
+	muted=no
+	[[ $out == *"[MUTED]"* ]] && muted=yes
+	printf 'volume: %s%% (muted: %s, backend: wpctl)\n' "$pct" "$muted"
+}
+
+pactl_get() {
+	local out vol muted=no
+	out=$(pactl get-sink-volume "$(pactl_sink)" 2>/dev/null) ||
+		die "pactl get-sink-volume failed (is PulseAudio/PipeWire running?)"
+	vol=$(grep -oE '[0-9]+%' <<<"$out" | head -n1 | tr -d '%')
+	[[ -n $vol ]] || die "cannot parse pactl volume output"
+	if pactl get-sink-mute "$(pactl_sink)" 2>/dev/null | grep -qi 'yes'; then
+		muted=yes
+	fi
+	printf 'volume: %s%% (muted: %s, backend: pactl)\n' "$vol" "$muted"
+}
+
+amixer_get() {
+	local out vol muted=no
+	out=$(amixer -D default sget Master 2>/dev/null) ||
+		die "amixer sget Master failed (no ALSA 'Master' control?)"
+	vol=$(grep -oE '\[[0-9]+%\]' <<<"$out" | head -n1 | tr -dc '0-9')
+	[[ -n $vol ]] || die "cannot parse amixer volume output"
+	if grep -q '\[off\]' <<<"$out"; then
+		muted=yes
+	fi
+	printf 'volume: %s%% (muted: %s, backend: amixer)\n' "$vol" "$muted"
+}
+
+do_get() {
+	case $backend in
+	wpctl) wp_get ;;
+	pactl) pactl_get ;;
+	amixer) amixer_get ;;
+	esac
+}
+
+case $action in
+get)
+	do_get
+	;;
+set)
+	[[ -n $arg ]] || die "set requires PERCENT (0-100)"
+	valid_percent "$arg" || die "invalid percentage '$arg' (expected 0-100)"
+	pct=$((10#$arg))
+	case $backend in
+	wpctl) run_backend wpctl set-volume "$(wp_sink)" "${pct}%" ;;
+	pactl) run_backend pactl set-sink-volume "$(pactl_sink)" "${pct}%" ;;
+	amixer) run_backend amixer -q -D default sset Master "${pct}%" ;;
+	esac
+	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	;;
+up | down)
+	change=$step
+	[[ -n $arg ]] && change=$arg
+	valid_percent "$change" || die "invalid percentage '$change' (expected 0-100)"
+	change=$((10#$change))
+	sign=+
+	[[ $action == down ]] && sign=-
+	case $backend in
+	wpctl) run_backend wpctl set-volume "$(wp_sink)" "${change}%${sign}" ;;
+	pactl) run_backend pactl set-sink-volume "$(pactl_sink)" "${sign}${change}%" ;;
+	amixer) run_backend amixer -q -D default sset Master "${change}%${sign}" ;;
+	esac
+	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	;;
+mute | unmute | toggle-mute)
+	case $backend in
+	wpctl)
+		case $action in
+		mute) run_backend wpctl set-mute "$(wp_sink)" 1 ;;
+		unmute) run_backend wpctl set-mute "$(wp_sink)" 0 ;;
+		toggle-mute) run_backend wpctl set-mute "$(wp_sink)" toggle ;;
+		esac
+		;;
+	pactl)
+		case $action in
+		mute) run_backend pactl set-sink-mute "$(pactl_sink)" 1 ;;
+		unmute) run_backend pactl set-sink-mute "$(pactl_sink)" 0 ;;
+		toggle-mute) run_backend pactl set-sink-mute "$(pactl_sink)" toggle ;;
+		esac
+		;;
+	amixer)
+		case $action in
+		mute) run_backend amixer -q -D default sset Master mute ;;
+		unmute) run_backend amixer -q -D default sset Master unmute ;;
+		toggle-mute) run_backend amixer -q -D default sset Master toggle ;;
+		esac
+		;;
+	esac
+	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	;;
+*)
+	die "unknown command '$action' (try --help)"
+	;;
+esac

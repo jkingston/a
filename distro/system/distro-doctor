@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# distro-doctor: read-only health checks for an installed distro system.
+#
+# Never modifies the system. Exits 0 when no [FAIL] was reported, 1 otherwise.
+# Warnings indicate optional/degraded pieces (or checks that need a running
+# systemd/logind session).
+
+set -u
+
+prog=${0##*/}
+n_ok=0
+n_warn=0
+n_fail=0
+
+usage() {
+	cat <<'EOF'
+Usage: distro-doctor [--help]
+
+Read-only diagnostics for the distro layer:
+  - base packages (a, distro-base, distro-themes, distro-keyring)
+  - binaries, xterm-a terminfo, a@tty1 systemd unit and User= drop-in
+  - DRM devices, backlight/LED devices, logind seats
+  - systemd-boot installation and boot entry
+  - [distro] pacman repository configuration and keyring
+  - static Apple hid_apple quirk (only on Apple hardware)
+  - live ISO offline repository (only in the live environment)
+
+Exit status: 0 if no FAIL, 1 if any FAIL.
+EOF
+}
+
+case ${1:-} in
+-h | --help)
+	usage
+	exit 0
+	;;
+'') ;;
+*)
+	echo "$prog: unknown argument '$1' (try --help)" >&2
+	exit 2
+	;;
+esac
+
+ok() {
+	n_ok=$((n_ok + 1))
+	printf '[ OK ] %s\n' "$*"
+}
+warn() {
+	n_warn=$((n_warn + 1))
+	printf '[WARN] %s\n' "$*"
+}
+fail() {
+	n_fail=$((n_fail + 1))
+	printf '[FAIL] %s\n' "$*"
+}
+info() { printf '[INFO] %s\n' "$*"; }
+section() { printf '\n== %s ==\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+printf 'distro-doctor\n'
+
+section "System"
+if [[ -r /etc/os-release ]]; then
+	os_name=$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release | head -n1 | tr -d '"')
+	info "OS: ${os_name:-unknown}"
+else
+	warn "/etc/os-release not readable"
+fi
+info "Kernel: $(uname -sr)"
+info "Architecture: $(uname -m)"
+if [[ -d /sys/firmware/efi ]]; then
+	ok "booted via UEFI"
+else
+	warn "not booted via UEFI (systemd-boot installations need UEFI)"
+fi
+
+section "Packages"
+if have pacman; then
+	for pkg in a distro-base; do
+		if pacman -Qq "$pkg" >/dev/null 2>&1; then
+			ok "package installed: $pkg"
+		else
+			fail "package missing: $pkg"
+		fi
+	done
+	for pkg in distro-themes distro-keyring; do
+		if pacman -Qq "$pkg" >/dev/null 2>&1; then
+			ok "package installed: $pkg"
+		else
+			warn "package missing: $pkg"
+		fi
+	done
+else
+	warn "pacman not available; package checks skipped"
+fi
+
+section "Binaries and terminfo"
+if [[ -x /usr/bin/a ]]; then
+	ok "executable: /usr/bin/a"
+else
+	fail "missing executable: /usr/bin/a"
+fi
+if [[ -x /usr/bin/actl ]]; then
+	ok "executable: /usr/bin/actl"
+else
+	warn "missing executable: /usr/bin/actl (control CLI not built yet?)"
+fi
+if [[ -x /usr/bin/distro-appearance || -x /usr/bin/appearance ]]; then
+	ok "appearance CLI present"
+else
+	warn "distro-appearance/appearance CLI not installed (distro-themes placeholder?)"
+fi
+missing_helpers=()
+for bin in distro-brightness distro-led distro-volume distro-update; do
+	[[ -x /usr/bin/$bin ]] || missing_helpers+=("$bin")
+done
+if ((${#missing_helpers[@]} == 0)); then
+	ok "distro helpers present (brightness, led, volume, update)"
+else
+	warn "distro helpers missing: ${missing_helpers[*]}"
+fi
+
+if have infocmp && infocmp -x xterm-a >/dev/null 2>&1; then
+	ok "terminfo entry xterm-a resolves (infocmp)"
+elif [[ -e /usr/share/terminfo/x/xterm-a || -e /usr/share/terminfo/78/xterm-a ]]; then
+	ok "terminfo file for xterm-a present"
+else
+	fail "terminfo entry xterm-a not found (reinstall package a)"
+fi
+if [[ -f /usr/share/a/config.toml ]]; then
+	ok "default config reference: /usr/share/a/config.toml"
+else
+	warn "missing /usr/share/a/config.toml"
+fi
+
+section "a@tty1 service"
+if [[ -f /usr/lib/systemd/system/a@.service ]]; then
+	ok "unit template /usr/lib/systemd/system/a@.service present"
+else
+	fail "missing unit template /usr/lib/systemd/system/a@.service"
+fi
+
+dropin_user=
+for f in /etc/systemd/system/a@tty1.service.d/*.conf; do
+	[[ -f $f ]] || continue
+	val=$(sed -n 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' "$f" | tail -n1 | tr -d '[:space:]')
+	[[ -n $val ]] && dropin_user=$val
+done
+if [[ -z $dropin_user ]]; then
+	fail "no User= drop-in for a@tty1.service (create /etc/systemd/system/a@tty1.service.d/10-user.conf)"
+elif [[ $dropin_user == root ]]; then
+	fail "a@tty1.service is configured with User=root; a must run as an unprivileged user"
+elif have id && id "$dropin_user" >/dev/null 2>&1; then
+	ok "a@tty1.service runs as unprivileged user '$dropin_user'"
+else
+	fail "a@tty1.service User='$dropin_user' does not exist"
+fi
+
+if have systemctl; then
+	enabled_state=$(systemctl is-enabled a@tty1.service 2>&1) || true
+	if [[ $enabled_state == enabled* ]]; then
+		ok "a@tty1.service is enabled"
+	elif [[ $enabled_state == *"not been booted with systemd"* ]]; then
+		warn "systemd is not PID 1 here; cannot check enabled/active state"
+	else
+		warn "a@tty1.service is not enabled (state: ${enabled_state:-unknown})"
+	fi
+	if [[ $enabled_state != *"not been booted with systemd"* ]]; then
+		active_state=$(systemctl is-active a@tty1.service 2>&1) || true
+		if [[ $active_state == active ]]; then
+			ok "a@tty1.service is active"
+		elif [[ $active_state == *"not been booted"* || $active_state == *"Failed to connect"* ]]; then
+			info "systemd is not running as PID 1 here; cannot check the active state"
+		else
+			info "a@tty1.service is not active right now (state: ${active_state:-unknown})"
+		fi
+	fi
+else
+	warn "systemctl not available; service state checks skipped"
+fi
+
+section "Hardware"
+dri=()
+for d in /dev/dri/card[0-9]*; do
+	[[ -e $d ]] && dri+=("$d")
+done
+if ((${#dri[@]} > 0)); then
+	ok "DRM devices: ${dri[*]##*/}"
+else
+	warn "no /dev/dri/card* devices (no DRM driver loaded, or not on target hardware)"
+fi
+
+backlights=()
+for d in /sys/class/backlight/*; do
+	[[ -d $d ]] && backlights+=("${d##*/}")
+done
+if ((${#backlights[@]} > 0)); then
+	ok "backlight devices: ${backlights[*]}"
+else
+	info "no backlight devices (desktop or no kernel backlight driver)"
+fi
+
+leds=()
+for d in /sys/class/leds/*; do
+	[[ -d $d ]] && leds+=("${d##*/}")
+done
+info "LED devices: ${#leds[@]}"
+
+if have loginctl; then
+	seats=$(loginctl list-seats --no-legend 2>/dev/null | awk 'NF { print $1 }' | tr '\n' ' ')
+	if [[ -n ${seats// /} ]]; then
+		ok "logind seats: ${seats% }"
+	else
+		warn "logind reports no seats (is systemd-logind running? needed by libseat and brightness helpers)"
+	fi
+else
+	warn "loginctl not available; seat checks skipped"
+fi
+
+section "Boot"
+if [[ -d /sys/firmware/efi ]]; then
+	if have bootctl && bootctl is-installed >/dev/null 2>&1; then
+		ok "systemd-boot is installed"
+	elif [[ -e /boot/EFI/systemd/systemd-bootx64.efi || -e /boot/EFI/BOOT/BOOTX64.EFI ]]; then
+		ok "systemd-boot files present under /boot/EFI"
+	else
+		fail "systemd-boot not found on /boot (run: bootctl --esp-path=/boot install)"
+	fi
+	if [[ -f /boot/loader/entries/arch.conf ]]; then
+		ok "boot entry /boot/loader/entries/arch.conf present"
+	else
+		warn "missing /boot/loader/entries/arch.conf"
+	fi
+else
+	info "skipping bootloader check on non-UEFI boot"
+fi
+
+section "Repository and keyring"
+if [[ -f /etc/pacman.d/distro.conf ]]; then
+	if grep -qE '^[[:space:]]*\[distro\][[:space:]]*$' /etc/pacman.d/distro.conf; then
+		ok "/etc/pacman.d/distro.conf defines [distro]"
+	else
+		fail "/etc/pacman.d/distro.conf has no [distro] section"
+	fi
+	if grep -qE 'repo\.example\.invalid|example\.invalid' /etc/pacman.d/distro.conf; then
+		warn "/etc/pacman.d/distro.conf still contains the placeholder mirror URL"
+	fi
+else
+	fail "missing /etc/pacman.d/distro.conf"
+fi
+if [[ -r /etc/pacman.conf ]] &&
+	{ grep -qE '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/distro\.conf' /etc/pacman.conf ||
+		grep -qE '^[[:space:]]*\[distro\][[:space:]]*$' /etc/pacman.conf; }; then
+	ok "/etc/pacman.conf enables the distro repository"
+else
+	fail "/etc/pacman.conf does not include /etc/pacman.d/distro.conf"
+fi
+if have pacman-conf && pacman-conf --repo-list 2>/dev/null | grep -qx 'distro'; then
+	ok "pacman resolves repo 'distro'"
+fi
+if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
+	ok "distro public keyring installed"
+else
+	warn "no keyring at /usr/share/pacman/keyrings/distro.gpg (distro-keyring placeholder build?)"
+fi
+
+section "Static hardware data"
+if [[ -r /sys/class/dmi/id/sys_vendor ]] && grep -qi 'apple' /sys/class/dmi/id/sys_vendor; then
+	apple_conf=
+	for f in /usr/lib/modprobe.d/hid_apple.conf /etc/modprobe.d/hid_apple.conf; do
+		if [[ -r $f ]] && grep -qE '^[[:space:]]*options[[:space:]]+hid_apple[[:space:]].*fnmode=1' "$f"; then
+			apple_conf=$f
+		fi
+	done
+	if [[ -n $apple_conf ]]; then
+		ok "Apple keyboard quirk present ($apple_conf: hid_apple fnmode=1)"
+	else
+		warn "Apple hardware detected but hid_apple fnmode=1 is not configured"
+	fi
+else
+	info "non-Apple hardware; hid_apple quirk not applicable"
+fi
+
+section "Live environment"
+if [[ -x /usr/local/bin/distro-offline-repo ]]; then
+	if /usr/local/bin/distro-offline-repo check >/dev/null 2>&1; then
+		ok "offline install repository present and readable"
+	else
+		warn "distro-offline-repo check failed (offline installation unavailable)"
+	fi
+else
+	info "not running the live ISO (no /usr/local/bin/distro-offline-repo)"
+fi
+
+printf '\nSummary: %d ok, %d warning(s), %d failure(s)\n' "$n_ok" "$n_warn" "$n_fail"
+((n_fail == 0))

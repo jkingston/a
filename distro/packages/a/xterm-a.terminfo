@@ -1,0 +1,38 @@
+# xterm-a: terminfo description for the `a` DRM/KMS terminal.
+#
+# Install (done by the `a` package):
+#   tic -x -o /usr/share/terminfo distro/packages/a/xterm-a.terminfo
+# Runtime selection: TERM=xterm-a (a sets this for the shells it spawns).
+#
+# Capability coverage (beyond the inherited xterm-256color base):
+#   - 24-bit direct colour: RGB flag, Tc (tmux convention), colors#0x1000000,
+#     setrgbf/setrgbb using the xterm `38:2::r:g:b` form (empty colour-space id)
+#   - clipboard: Ms (OSC 52)
+#   - focus reporting: XF flag, kxIN/kxOUT (CSI I / CSI O, mode 1004)
+#   - synchronized output: Sync (mode 2026, parameter 1 = begin, 0 = end)
+#   - styled underlines: Smulx (SGR 4:x) and Setulc (SGR 58:2::r:g:b)
+#   - bracketed paste: BE/BD/PS/PE (mode 2004, CSI 200~ / 201~)
+#   - E3 (CSI 3 J, clear scrollback)
+#
+# Base capabilities (cursor movement, alternate screen, SGR mouse, function
+# keys, xterm-256color fallbacks) come from xterm-256color at compile time.
+xterm-a|xterm-a truecolor terminal for a,
+	RGB,
+	Tc,
+	colors#0x1000000,
+	pairs#0x10000,
+	setrgbf=\E[38:2::%p1%d:%p2%d:%p3%dm,
+	setrgbb=\E[48:2::%p1%d:%p2%d:%p3%dm,
+	Ms=\E]52;%p1%s;%p2%s\007,
+	XF,
+	kxIN=\E[I,
+	kxOUT=\E[O,
+	Sync=\E[?2026%?%p1%{1}%-%tl%eh%;,
+	Smulx=\E[4:%p1%dm,
+	Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m,
+	E3=\E[3J,
+	BD=\E[?2004l,
+	BE=\E[?2004h,
+	PS=\E[200~,
+	PE=\E[201~,
+	use=xterm-256color,

@@ -1,0 +1,363 @@
+//! GBM + EGL presenter for the DRM/KMS backend.
+//!
+//! Presentation path only (no rendering, no shaders, no CPU framebuffer
+//! upload):
+//!
+//!   DRM fd -> gbm_create_device (dup'ed fd) -> gbm_surface
+//!   (GBM_FORMAT_XRGB8888, GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING)
+//!   -> EGL display via eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR)
+//!   -> EGL config/context (GLES 3.x preferred, GLES 2 fallback)
+//!   -> window surface + eglMakeCurrent
+//!   -> [caller renders with src/render/gles_renderer.zig into the default
+//!       framebuffer, or clears with GL directly]
+//!   -> present(): eglSwapBuffers -> gbm_surface_lock_front_buffer
+//!      -> addFb2FromBo (AddFB2 / AddFB2WithModifiers)
+//!      -> output.flipToFb (atomic plane commit or legacy page flip, waits)
+//!      -> drmModeRmFB + gbm_surface_release_buffer of the previous BO.
+//!
+//! The terminal renderer lives in `src/render/` (`render_list.build` +
+//! `gles_renderer.GlesRenderer`); this file only owns GBM, EGL and the
+//! swap-chain/DRM flip. The CPU fallback (headless or emergency) uses
+//! `Output.presentPixels` on the dumb-buffer path in `output.zig`, not this
+//! file.
+//!
+//! Typical GPU frame:
+//!
+//!     presenter.beginFrame();               // default framebuffer + viewport
+//!     try gpu.render(&list, &atlas, theme_bg, w, h);
+//!     try presenter.present(&out);          // swap + AddFB2 + flip + cleanup
+//!
+//! Teardown order matters: destroy the GL renderer while this context is
+//! current, then call `output.deinit()` (restore/disable CRTC) BEFORE
+//! `presenter.deinit()` so the framebuffer/BO currently on screen is no longer
+//! scanned out when it is destroyed. On VT switch / suspend, tear both down in
+//! `on_disable` and re-init in `on_enable`; the CPU-side atlas/font can stay
+//! alive and is re-uploaded on the first frame after the new context exists.
+//!
+//! Validated with Mesa 26.3 / libdrm 2.4.x / libseat 0.9.x on llvmpipe+vkms
+//! (see NOTES.md); Intel i915 hardware validation is still on the checklist.
+
+const std = @import("std");
+const c = @import("c");
+const output = @import("output.zig");
+
+fn logErr(comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "egl: " ++ fmt, args) catch return;
+    _ = c.write(2, s.ptr, s.len);
+}
+
+pub const Presenter = struct {
+    allocator: std.mem.Allocator,
+    drm_fd: c_int = -1,
+    /// dup() of drm_fd handed to GBM; owned (closed) by gbm_device_destroy.
+    gbm_fd: c_int = -1,
+    gbm: ?*c.struct_gbm_device = null,
+    gbm_surface: ?*c.struct_gbm_surface = null,
+
+    display: c.EGLDisplay = null,
+    egl_surface: c.EGLSurface = null,
+    context: c.EGLContext = null,
+    config: c.EGLConfig = null,
+    egl_initialized: bool = false,
+    /// Actual context major version (3 when requested and available,
+    /// otherwise 2). The GPU renderer needs 3; clearing works in both.
+    gles_major: c_int = 2,
+    egl_major: c_int = 0,
+    egl_minor: c_int = 0,
+
+    width: u32 = 0,
+    height: u32 = 0,
+    /// Frames presented through this presenter.
+    frames: u64 = 0,
+
+    /// Front buffer currently on screen (GBM BO + DRM framebuffer id).
+    current_bo: ?*c.struct_gbm_bo = null,
+    current_fb_id: u32 = 0,
+
+    version_buf: [128]u8 = undefined,
+    version_len: usize = 0,
+    renderer_buf: [128]u8 = undefined,
+    renderer_len: usize = 0,
+
+    pub fn glVersion(self: *const Presenter) []const u8 {
+        return self.version_buf[0..self.version_len];
+    }
+
+    pub fn glRenderer(self: *const Presenter) []const u8 {
+        return self.renderer_buf[0..self.renderer_len];
+    }
+
+    /// Request a GLES context major version (`3` preferred; falls back to a
+    /// GLES 2 config/context when ES3 is unavailable). Creates the GBM device
+    /// and surface, the EGL display/config/context/window surface and makes
+    /// the context current on the calling thread.
+    pub fn init(
+        self: *Presenter,
+        allocator: std.mem.Allocator,
+        drm_fd: c_int,
+        width: u32,
+        height: u32,
+        gles_major_request: u8,
+    ) !void {
+        self.* = .{ .allocator = allocator, .drm_fd = drm_fd, .width = width, .height = height };
+        if (drm_fd < 0) return error.InvalidFd;
+        if (width == 0 or height == 0) return error.InvalidSize;
+        errdefer self.deinit();
+
+        // --- GBM device + surface ------------------------------------------
+        // Give GBM its own dup of the DRM fd so its lifetime is independent of
+        // the session device handle. gbm_device_destroy closes it.
+        self.gbm_fd = c.dup(drm_fd);
+        if (self.gbm_fd < 0) return error.DupFailed;
+        const gbm = c.gbm_create_device(self.gbm_fd);
+        if (gbm == null) return error.GbmCreateDeviceFailed;
+        self.gbm = gbm;
+
+        const gbm_flags: u32 = @intCast(c.GBM_BO_USE_SCANOUT | c.GBM_BO_USE_RENDERING);
+        const surface = c.gbm_surface_create(
+            self.gbm,
+            width,
+            height,
+            @intCast(c.GBM_FORMAT_XRGB8888),
+            gbm_flags,
+        );
+        if (surface == null) return error.GbmSurfaceCreateFailed;
+        self.gbm_surface = surface;
+
+        // --- EGL display ---------------------------------------------------
+        var display: c.EGLDisplay = c.eglGetPlatformDisplay(
+            @intCast(c.EGL_PLATFORM_GBM_KHR),
+            @ptrCast(self.gbm),
+            null,
+        );
+        if (display == null or display == c.EGL_NO_DISPLAY) {
+            display = c.eglGetDisplay(self.gbm);
+        }
+        if (display == null or display == c.EGL_NO_DISPLAY) return error.EglNoDisplay;
+        self.display = display;
+
+        if (c.eglBindAPI(@intCast(c.EGL_OPENGL_ES_API)) == 0) return error.EglBindApiFailed;
+        if (c.eglInitialize(self.display, &self.egl_major, &self.egl_minor) == 0) {
+            return error.EglInitializeFailed;
+        }
+        self.egl_initialized = true;
+
+        // --- config + context ----------------------------------------------
+        var want_major: c_int = if (gles_major_request >= 3) 3 else 2;
+        var config = chooseConfig(self.display, want_major >= 3);
+        if (config == null and want_major >= 3) {
+            // ES3 config unavailable (old GLES driver): retry with ES2.
+            want_major = 2;
+            config = chooseConfig(self.display, false);
+        }
+        const chosen = config orelse return error.EglChooseConfigFailed;
+        self.config = chosen;
+        self.gles_major = want_major;
+
+        const ctx_attribs = [_]c.EGLint{
+            @intCast(c.EGL_CONTEXT_CLIENT_VERSION), want_major,
+            @intCast(c.EGL_NONE),
+        };
+        const ctx = c.eglCreateContext(self.display, self.config, c.EGL_NO_CONTEXT, &ctx_attribs);
+        if (ctx == null or ctx == c.EGL_NO_CONTEXT) return error.EglCreateContextFailed;
+        self.context = ctx;
+
+        const win: c.EGLNativeWindowType = @ptrCast(self.gbm_surface.?);
+        const surf = c.eglCreateWindowSurface(self.display, self.config, win, null);
+        if (surf == null or surf == c.EGL_NO_SURFACE) return error.EglCreateWindowSurfaceFailed;
+        self.egl_surface = surf;
+
+        if (c.eglMakeCurrent(self.display, self.egl_surface, self.egl_surface, self.context) == 0) {
+            return error.EglMakeCurrentFailed;
+        }
+
+        self.version_len = copyGlString(c.GL_VERSION, &self.version_buf);
+        self.renderer_len = copyGlString(c.GL_RENDERER, &self.renderer_buf);
+    }
+
+    /// Make this presenter's EGL context current and bind the GBM surface's
+    /// default framebuffer + viewport, ready for rendering. Call before the
+    /// GPU renderer (or raw GL clears) and before `present`.
+    pub fn beginFrame(self: *Presenter) void {
+        _ = c.eglMakeCurrent(self.display, self.egl_surface, self.egl_surface, self.context);
+        c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), 0);
+        c.glViewport(0, 0, @intCast(self.width), @intCast(self.height));
+    }
+
+    /// Make this presenter's EGL context current without touching the
+    /// framebuffer/viewport (used when an external renderer manages its own
+    /// targets; `makeCurrent` is idempotent).
+    pub fn makeCurrent(self: *Presenter) !void {
+        if (self.display == null or self.egl_surface == null) return error.PresenterNotInitialized;
+        if (c.eglMakeCurrent(self.display, self.egl_surface, self.egl_surface, self.context) == 0) {
+            return error.EglMakeCurrentFailed;
+        }
+    }
+
+    /// Swap the EGL window surface, wrap the new GBM front buffer in a DRM
+    /// framebuffer, flip `out` to it and wait for the flip to complete, then
+    /// release the previous framebuffer and BO. Does not render anything; the
+    /// caller renders into the default framebuffer between `beginFrame` and
+    /// `present` (or simply clears with GL).
+    pub fn present(self: *Presenter, out: *output.Output) !void {
+        if (self.display == null or self.egl_surface == null) return error.PresenterNotInitialized;
+        if (c.eglSwapBuffers(self.display, self.egl_surface) == 0) {
+            return error.EglSwapBuffersFailed;
+        }
+        try self.presentFront(out);
+    }
+
+    /// Lock the freshly swapped GBM front buffer, wrap it in a DRM FB, flip
+    /// and release the previously displayed buffer after the flip completes.
+    fn presentFront(self: *Presenter, out: *output.Output) !void {
+        const new_bo = c.gbm_surface_lock_front_buffer(self.gbm_surface) orelse {
+            return error.GbmLockFrontBufferFailed;
+        };
+        const fb_id = addFb2FromBo(out.fd, new_bo) catch |err| {
+            c.gbm_surface_release_buffer(self.gbm_surface, new_bo);
+            return err;
+        };
+        // On flip failure, drop the new framebuffer and hand the BO back to
+        // GBM; the previously displayed front buffer stays current.
+        out.flipToFb(fb_id) catch |err| {
+            _ = c.drmModeRmFB(out.fd, fb_id);
+            c.gbm_surface_release_buffer(self.gbm_surface, new_bo);
+            return err;
+        };
+        if (self.current_fb_id != 0) _ = c.drmModeRmFB(out.fd, self.current_fb_id);
+        if (self.current_bo) |old_bo| c.gbm_surface_release_buffer(self.gbm_surface, old_bo);
+        self.current_bo = new_bo;
+        self.current_fb_id = fb_id;
+        self.frames += 1;
+    }
+
+    /// Tear down GL-adjacent presenter state. Call `output.deinit()` first so
+    /// the front buffer is no longer scanned out, and destroy the GL renderer
+    /// (e.g. `GlesRenderer.deinit`) before this so its objects are deleted
+    /// while the context is still current. Idempotent.
+    pub fn deinit(self: *Presenter) void {
+        // Destroy the framebuffer referencing the last GBM BO (safe once the
+        // CRTC no longer scans it out).
+        if (self.drm_fd >= 0 and self.current_fb_id != 0) {
+            _ = c.drmModeRmFB(self.drm_fd, self.current_fb_id);
+            self.current_fb_id = 0;
+        }
+        if (self.gbm_surface != null and self.current_bo != null) {
+            c.gbm_surface_release_buffer(self.gbm_surface, self.current_bo);
+            self.current_bo = null;
+        }
+
+        if (self.display != null) {
+            if (self.context != null and self.egl_surface != null) {
+                _ = c.eglMakeCurrent(self.display, c.EGL_NO_SURFACE, c.EGL_NO_SURFACE, c.EGL_NO_CONTEXT);
+            }
+            if (self.egl_surface != null) {
+                _ = c.eglDestroySurface(self.display, self.egl_surface);
+                self.egl_surface = null;
+            }
+            if (self.context != null) {
+                _ = c.eglDestroyContext(self.display, self.context);
+                self.context = null;
+            }
+            if (self.egl_initialized) {
+                _ = c.eglTerminate(self.display);
+                self.egl_initialized = false;
+            }
+            _ = c.eglReleaseThread();
+            self.display = null;
+        }
+
+        if (self.gbm_surface != null) {
+            c.gbm_surface_destroy(self.gbm_surface);
+            self.gbm_surface = null;
+        }
+        if (self.gbm != null) {
+            c.gbm_device_destroy(self.gbm);
+            self.gbm = null;
+            self.gbm_fd = -1; // closed by gbm_device_destroy
+        } else if (self.gbm_fd >= 0) {
+            _ = c.close(self.gbm_fd);
+            self.gbm_fd = -1;
+        }
+    }
+};
+
+fn chooseConfig(display: c.EGLDisplay, es3: bool) ?c.EGLConfig {
+    const attribs = [_]c.EGLint{
+        @intCast(c.EGL_SURFACE_TYPE),    @intCast(c.EGL_WINDOW_BIT),
+        @intCast(c.EGL_RENDERABLE_TYPE), if (es3) @intCast(c.EGL_OPENGL_ES3_BIT) else @intCast(c.EGL_OPENGL_ES2_BIT),
+        @intCast(c.EGL_RED_SIZE),        8,
+        @intCast(c.EGL_GREEN_SIZE),      8,
+        @intCast(c.EGL_BLUE_SIZE),       8,
+        @intCast(c.EGL_ALPHA_SIZE),      8,
+        @intCast(c.EGL_DEPTH_SIZE),      0,
+        @intCast(c.EGL_STENCIL_SIZE),    0,
+        @intCast(c.EGL_NONE),
+    };
+    var config: c.EGLConfig = null;
+    var num: c.EGLint = 0;
+    if (c.eglChooseConfig(display, &attribs, &config, 1, &num) == 0) return null;
+    if (num < 1) return null;
+    return config;
+}
+
+/// Wrap a GBM BO in a DRM framebuffer using AddFB2WithModifiers when the BO
+/// reports a real modifier (tiled/compressed), else plain AddFB2.
+pub fn addFb2FromBo(fd: c_int, bo: *c.struct_gbm_bo) !u32 {
+    var handles = [_]u32{ c.gbm_bo_get_handle(bo).u32, 0, 0, 0 };
+    var pitches = [_]u32{ c.gbm_bo_get_stride(bo), 0, 0, 0 };
+    var offsets = [_]u32{ c.gbm_bo_get_offset(bo, 0), 0, 0, 0 };
+
+    const width = c.gbm_bo_get_width(bo);
+    const height = c.gbm_bo_get_height(bo);
+    const format = c.gbm_bo_get_format(bo);
+    const modifier = c.gbm_bo_get_modifier(bo);
+    // DRM_FORMAT_MOD_INVALID = (1ULL << 56) - 1 and DRM_FORMAT_MOD_LINEAR = 0;
+    // the kernel macros do not survive translate-c, so spell out the ABI values.
+    const invalid_mod: u64 = (@as(u64, 1) << 56) - 1;
+    const linear_mod: u64 = 0;
+
+    var fb_id: u32 = 0;
+    var rc: c_int = undefined;
+    if (modifier == invalid_mod or modifier == linear_mod) {
+        // Linear (or unspecified) layout: plain AddFB2. Passing
+        // DRM_MODE_FB_MODIFIERS to a driver that did not advertise IN_FORMATS
+        // (e.g. vkms, some simpledrm setups) is rejected with EINVAL.
+        rc = c.drmModeAddFB2(fd, width, height, format, &handles, &pitches, &offsets, &fb_id, 0);
+    } else {
+        rc = c.drmModeAddFB2WithModifiers(
+            fd,
+            width,
+            height,
+            format,
+            &handles,
+            &pitches,
+            &offsets,
+            &modifier,
+            &fb_id,
+            @intCast(c.DRM_MODE_FB_MODIFIERS),
+        );
+        if (rc != 0) {
+            // Last-resort fallback for drivers that reject the modifiers flag.
+            rc = c.drmModeAddFB2(fd, width, height, format, &handles, &pitches, &offsets, &fb_id, 0);
+        }
+    }
+    if (rc != 0) {
+        logErr(
+            "AddFB2 failed: {d}x{d} fmt=0x{x} handle={d} pitch={d} offset={d} modifier=0x{x} errno={d}\n",
+            .{ width, height, format, handles[0], pitches[0], offsets[0], modifier, std.c._errno().* },
+        );
+        return error.AddFb2Failed;
+    }
+    return fb_id;
+}
+
+fn copyGlString(which: c_int, dst: []u8) usize {
+    const p = c.glGetString(@intCast(which));
+    if (p == null) return 0;
+    const s = std.mem.span(@as([*:0]const u8, @ptrCast(p)));
+    const n = @min(s.len, dst.len - 1);
+    @memcpy(dst[0..n], s[0..n]);
+    return n;
+}

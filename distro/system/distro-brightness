@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# distro-brightness: generic display-backlight control through systemd-logind.
+#
+# Reads /sys/class/backlight/<device>/{brightness,max_brightness} and writes via
+# org.freedesktop.login1.Session.SetBrightness("backlight", <device>, raw).
+# There is no direct-sysfs fallback: if logind refuses, the command fails with
+# an explanation. No hardware-specific device names are hard-coded; the first
+# backlight device (alphabetical) is used unless --device/DISTRO_BACKLIGHT is set.
+
+set -u
+
+_lib="${DISTRO_LOGIND_LIB:-/usr/lib/distro/logind.sh}"
+if [[ ! -r $_lib ]]; then
+	_here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+	[[ -r "$_here/distro-logind.sh" ]] && _lib="$_here/distro-logind.sh"
+fi
+if [[ ! -r $_lib ]]; then
+	echo "distro-brightness: cannot locate distro-logind.sh" >&2
+	exit 1
+fi
+# shellcheck source=distro-logind.sh
+source "$_lib"
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: distro-brightness [options] <command> [argument]
+
+Commands:
+  list                 list backlight devices with current/max raw values
+  get                  show current brightness (default device)
+  set PERCENT          set brightness to PERCENT (0-100)
+  up [PERCENT]         increase by PERCENT (default: --step, 5)
+  down [PERCENT]       decrease by PERCENT (default: --step, 5)
+
+Options:
+  -d, --device NAME    backlight device (default: $DISTRO_BACKLIGHT or first)
+  -s, --step PERCENT   default step for up/down (default: 5)
+  -h, --help           show this help
+
+Environment:
+  DISTRO_BACKLIGHT     default device name
+  DISTRO_SYSFS_ROOT    alternate sysfs root (testing)
+  DISTRO_DRY_RUN=1     print the logind call without changing anything
+
+Brightness changes are requested through systemd-logind SetBrightness; an
+active local session is required. On failure the command prints the logind
+error and exits non-zero without touching sysfs directly.
+EOF
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+valid_percent() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
+}
+
+device=${DISTRO_BACKLIGHT:-}
+step=5
+action=
+arg=
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-d | --device)
+		(($# >= 2)) || die "--device requires a value"
+		device=$2
+		shift 2
+		;;
+	-s | --step)
+		(($# >= 2)) || die "--step requires a value"
+		step=$2
+		shift 2
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		die "unknown option: $1 (try --help)"
+		;;
+	*)
+		if [[ -z $action ]]; then
+			action=$1
+		elif [[ -z $arg ]]; then
+			arg=$1
+		else
+			die "unexpected argument: $1"
+		fi
+		shift
+		;;
+	esac
+done
+while (($#)); do
+	if [[ -z $action ]]; then
+		action=$1
+	elif [[ -z $arg ]]; then
+		arg=$1
+	else
+		die "unexpected argument: $1"
+	fi
+	shift
+done
+
+valid_percent "$step" || die "invalid step '$step' (expected 0-100)"
+[[ -n $action ]] || {
+	usage >&2
+	exit 2
+}
+
+devices=()
+while IFS= read -r d; do
+	[[ -n $d ]] && devices+=("$d")
+done < <(distro_list_class backlight)
+
+resolve_device() {
+	if [[ -z $device ]]; then
+		if ((${#devices[@]} == 0)); then
+			die "no backlight devices found under $(distro_sysfs_root)/class/backlight"
+		fi
+		device=${devices[0]}
+		return 0
+	fi
+	if ((${#devices[@]} > 0)); then
+		local d found=0
+		for d in "${devices[@]}"; do
+			[[ $d == "$device" ]] && found=1
+		done
+		((found)) || die "unknown backlight device '$device' (available: ${devices[*]})"
+	fi
+}
+
+read_numbers() {
+	local _max _cur
+	_max=$(distro_read_sysfs backlight "$device" max_brightness 2>/dev/null) ||
+		die "cannot read max_brightness for backlight '$device'"
+	_cur=$(distro_read_sysfs backlight "$device" brightness 2>/dev/null) ||
+		die "cannot read brightness for backlight '$device'"
+	_max=${_max//[[:space:]]/}
+	_cur=${_cur//[[:space:]]/}
+	[[ $_max =~ ^[0-9]+$ && $_cur =~ ^[0-9]+$ ]] ||
+		die "unexpected sysfs values for '$device' (brightness='$_cur' max_brightness='$_max')"
+	((_max > 0)) || die "backlight '$device' reports max_brightness=0"
+	max=$_max
+	cur=$_cur
+	((cur > max)) && cur=$max
+}
+
+describe() {
+	local dev=$1 raw=$2 mx=$3 pct
+	pct=$(distro_raw_to_pct "$raw" "$mx")
+	printf '%s: %s%% (%s/%s)\n' "$dev" "$pct" "$raw" "$mx"
+}
+
+case $action in
+list)
+	if ((${#devices[@]} == 0)); then
+		echo "no backlight devices found under $(distro_sysfs_root)/class/backlight" >&2
+		exit 1
+	fi
+	for d in "${devices[@]}"; do
+		_saved=$device
+		device=$d
+		read_numbers
+		describe "$d" "$cur" "$max"
+		device=$_saved
+	done
+	;;
+get)
+	resolve_device
+	read_numbers
+	describe "$device" "$cur" "$max"
+	;;
+set)
+	[[ -n $arg ]] || die "set requires PERCENT (0-100)"
+	valid_percent "$arg" || die "invalid percentage '$arg' (expected 0-100)"
+	resolve_device
+	read_numbers
+	target=$(distro_pct_to_raw "$((10#$arg))" "$max")
+	((target > max)) && target=$max
+	logind_set_brightness backlight "$device" "$target" || exit 1
+	describe "$device" "$target" "$max"
+	;;
+up | down)
+	change=$step
+	[[ -n $arg ]] && change=$arg
+	valid_percent "$change" || die "invalid percentage '$change' (expected 0-100)"
+	resolve_device
+	read_numbers
+	delta=$(((max * 10#$change) / 100))
+	((delta < 1)) && delta=1
+	if [[ $action == up ]]; then
+		target=$((cur + delta))
+		((target > max)) && target=$max
+	else
+		target=$((cur - delta))
+		((target < 0)) && target=0
+	fi
+	if ((target == cur)); then
+		describe "$device" "$cur" "$max"
+		exit 0
+	fi
+	logind_set_brightness backlight "$device" "$target" || exit 1
+	describe "$device" "$target" "$max"
+	;;
+*)
+	die "unknown command '$action' (try --help)"
+	;;
+esac

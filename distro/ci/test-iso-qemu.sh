@@ -1,0 +1,441 @@
+#!/usr/bin/env bash
+# test-iso-qemu.sh — no-network offline install smoke test in QEMU.
+#
+# What it does (on an Arch host with qemu, edk2-ovmf, xorriso, archiso):
+#   1. uses --iso FILE (or builds one with build-iso.sh when omitted)
+#   2. extracts vmlinuz + initramfs from the ISO and boots them under OVMF
+#      (UEFI, so /sys/firmware/efi exists and systemd-boot can be installed)
+#      with `-nic none` (no network device at all) and serial console output
+#   3. logs into the live environment over ttyS0 (auto-login drop-in shipped in
+#      the live airootfs; only active when console=ttyS0 is on the kernel cmdline)
+#   4. runs `distro-install --yes --disk /dev/vda ...` unattended against a
+#      scratch disk, so the offline repo, pacstrap, keyring and package closure
+#      are exercised end to end
+#   5. verifies the target from the live environment:
+#        arch-chroot /target distro-doctor
+#        arch-chroot /target systemctl is-enabled a@tty1.service
+#        arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring
+#        User= drop-in, loader entry and target pacman repo config exist
+#   6. powers the guest off and reports PASS/FAIL with the serial log path
+#
+# Direct kernel boot with `archisodevice=/dev/sr0` finds the ISO attached as a
+# CD-ROM. Boot is UEFI/OVMF; set OVMF_CODE / OVMF_VARS if auto-detection fails.
+
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=lib/common.sh
+source "$SCRIPT_DIR/lib/common.sh"
+
+ISO=${DISTRO_ISO:-}
+OUT_DIR=${DISTRO_OUT:-$SCRIPT_DIR/out}
+WORK_ROOT=${DISTRO_QEMU_WORK:-$OUT_DIR/qemu-smoke}
+DISK_SIZE=${DISTRO_QEMU_DISK_SIZE:-16G}
+MEM_MB=${DISTRO_QEMU_MEM:-4096}
+CPUS=${DISTRO_QEMU_CPUS:-2}
+ACCEL=${DISTRO_QEMU_ACCEL:-auto}
+BOOT_TIMEOUT=${DISTRO_QEMU_BOOT_TIMEOUT:-600}
+INSTALL_TIMEOUT=${DISTRO_QEMU_INSTALL_TIMEOUT:-3600}
+VERIFY_TIMEOUT=${DISTRO_QEMU_VERIFY_TIMEOUT:-600}
+GUEST_USER=${DISTRO_QEMU_USER:-tester}
+GUEST_PASSWORD=${DISTRO_QEMU_PASSWORD:-tester}
+GUEST_HOST=${DISTRO_QEMU_HOSTNAME:-distro-qemu}
+KEEP=0
+DRY_RUN=${DRY_RUN:-0}
+OVMF_CODE=${OVMF_CODE:-}
+OVMF_VARS=${OVMF_VARS:-}
+
+usage() {
+	cat <<'EOF'
+Usage: test-iso-qemu.sh [options]
+
+Automated offline-install smoke test of the live ISO in QEMU with no network
+device. Requires: qemu-system-x86_64, edk2-ovmf, xorriso, archiso (for
+build-iso.sh unless --iso is given), plus KVM for reasonable speed.
+
+Options:
+  --iso FILE           ISO to test (default: $DISTRO_ISO, otherwise build one
+                       with distro/ci/build-iso.sh)
+  --work DIR           scratch dir (default: $DISTRO_QEMU_WORK or <out>/qemu-smoke)
+  --disk-size SIZE     qcow/raw virtual disk size (default: 16G)
+  --mem MB             guest RAM in MiB (default: 4096)
+  --cpus N             guest vCPUs (default: 2)
+  --accel auto|kvm|tcg KVM acceleration (default: auto: kvm when /dev/kvm is writable)
+  --boot-timeout SEC   live shell ready timeout (default: 600)
+  --install-timeout SEC  distro-install timeout (default: 3600)
+  --user NAME          user created in the guest (default: tester)
+  --password PASS      its password (default: tester)
+  --hostname NAME      guest hostname (default: distro-qemu)
+  --keep               keep the scratch disk and logs
+  --dry-run            print the plan and QEMU invocation only
+  -h, --help           show this help
+
+Environment: DISTRO_ISO, DISTRO_QEMU_*, OVMF_CODE, OVMF_VARS, DRY_RUN.
+Result: exit 0 on PASS, 1 on any failure. Serial console log is kept at
+<work>/run-*/serial.log (or printed on failure with --keep absent it is copied
+next to the work root as last-serial.log).
+EOF
+}
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--iso)
+		(($# >= 2)) || die "--iso requires a value"
+		ISO=$2
+		shift 2
+		;;
+	--work)
+		(($# >= 2)) || die "--work requires a value"
+		WORK_ROOT=$2
+		shift 2
+		;;
+	--disk-size)
+		(($# >= 2)) || die "--disk-size requires a value"
+		DISK_SIZE=$2
+		shift 2
+		;;
+	--mem)
+		(($# >= 2)) || die "--mem requires a value"
+		MEM_MB=$2
+		shift 2
+		;;
+	--cpus)
+		(($# >= 2)) || die "--cpus requires a value"
+		CPUS=$2
+		shift 2
+		;;
+	--accel)
+		(($# >= 2)) || die "--accel requires a value"
+		ACCEL=$2
+		shift 2
+		;;
+	--boot-timeout)
+		(($# >= 2)) || die "--boot-timeout requires a value"
+		BOOT_TIMEOUT=$2
+		shift 2
+		;;
+	--install-timeout)
+		(($# >= 2)) || die "--install-timeout requires a value"
+		INSTALL_TIMEOUT=$2
+		shift 2
+		;;
+	--user)
+		(($# >= 2)) || die "--user requires a value"
+		GUEST_USER=$2
+		shift 2
+		;;
+	--password)
+		(($# >= 2)) || die "--password requires a value"
+		GUEST_PASSWORD=$2
+		shift 2
+		;;
+	--hostname)
+		(($# >= 2)) || die "--hostname requires a value"
+		GUEST_HOST=$2
+		shift 2
+		;;
+	--keep)
+		KEEP=1
+		shift
+		;;
+	--dry-run)
+		DRY_RUN=1
+		shift
+		;;
+	*)
+		die "unknown argument: $1 (try --help)"
+		;;
+	esac
+done
+export DRY_RUN
+
+for n in BOOT_TIMEOUT INSTALL_TIMEOUT VERIFY_TIMEOUT MEM_MB CPUS; do
+	[[ ${!n} =~ ^[0-9]+$ ]] || die "invalid numeric value for $n: ${!n}"
+done
+[[ $DISK_SIZE =~ ^[0-9]+[GM]$ ]] || die "invalid --disk-size '$DISK_SIZE' (e.g. 16G)"
+[[ $GUEST_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid --user '$GUEST_USER'"
+case $ACCEL in
+auto | kvm | tcg) ;;
+*) die "invalid --accel '$ACCEL' (auto, kvm or tcg)" ;;
+esac
+
+# --- locate OVMF -----------------------------------------------------------------
+find_ovmf() {
+	local dir code vars base
+	if [[ -n $OVMF_CODE || -n $OVMF_VARS ]]; then
+		[[ -r $OVMF_CODE && -r $OVMF_VARS ]] ||
+			die "OVMF_CODE and OVMF_VARS must both point to readable files"
+		OVMF_CODE_FILE=$OVMF_CODE
+		OVMF_VARS_FILE=$OVMF_VARS
+		return 0
+	fi
+	for dir in /usr/share/edk2/x64 /usr/share/edk2-ovmf/x64 /usr/share/OVMF; do
+		for base in OVMF_CODE.4m.fd OVMF_CODE.fd OVMF_CODE.secboot.fd; do
+			code="$dir/$base"
+			[[ -r $code ]] || continue
+			vars="$dir/OVMF_VARS${base#OVMF_CODE}"
+			if [[ ! -r $vars ]]; then
+				vars="$dir/OVMF_VARS.fd"
+			fi
+			if [[ -r $vars ]]; then
+				OVMF_CODE_FILE=$code
+				OVMF_VARS_FILE=$vars
+				return 0
+			fi
+		done
+	done
+	return 1
+}
+
+if ((!DRY_RUN)); then
+	require_cmds qemu-system-x86_64 xorriso truncate
+	find_ovmf || die "OVMF firmware not found (install edk2-ovmf or set OVMF_CODE/OVMF_VARS)"
+fi
+
+accel=$ACCEL
+if [[ $accel == auto ]]; then
+	if [[ -w /dev/kvm ]]; then accel=kvm; else accel=tcg; fi
+fi
+
+# --- ISO ---------------------------------------------------------------------------
+if [[ -z $ISO ]]; then
+	if ((DRY_RUN)); then
+		printf '[dry-run] %q --out %q\n' "$SCRIPT_DIR/build-iso.sh" "$OUT_DIR"
+		ISO="$OUT_DIR/iso/distro-0.1.0-x86_64.iso"
+	else
+		log "no --iso given; building one with build-iso.sh"
+		"$SCRIPT_DIR/build-iso.sh" --out "$OUT_DIR"
+		ISO=$(find "$OUT_DIR/iso" -maxdepth 1 -type f -name 'distro-*.iso' | LC_ALL=C sort | tail -n1)
+		[[ -n $ISO ]] || die "build-iso.sh did not produce an ISO in $OUT_DIR/iso"
+	fi
+fi
+if ((!DRY_RUN)); then
+	[[ -r $ISO ]] || die "ISO not readable: $ISO"
+fi
+
+mkdir -p -- "$WORK_ROOT"
+WORK_ROOT=$(cd -- "$WORK_ROOT" && pwd -P)
+RUN_DIR=$(mktemp -d "${WORK_ROOT%/}/run.XXXXXX")
+SERIAL_LOG="$RUN_DIR/serial.log"
+DISK_IMG="$RUN_DIR/disk.raw"
+VARS_IMG="$RUN_DIR/OVMF_VARS.fd"
+LAST_LOG="$WORK_ROOT/last-serial.log"
+
+QEMU_PID=
+QEMU_IN_FD=
+QEMU_OUT_FD=
+
+cleanup() {
+	local rc=$?
+	if [[ -n $QEMU_PID ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
+		kill "$QEMU_PID" 2>/dev/null || true
+		wait "$QEMU_PID" 2>/dev/null || true
+	fi
+	if ((!KEEP)) && [[ -f $SERIAL_LOG ]]; then
+		cp -f -- "$SERIAL_LOG" "$LAST_LOG" 2>/dev/null || true
+	fi
+	if ((!KEEP)); then
+		rm -rf -- "$RUN_DIR"
+	fi
+	return "$rc"
+}
+trap cleanup EXIT
+
+# --- guest command line ------------------------------------------------------------
+INSTALL_CMD="distro-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST --user $GUEST_USER --password $GUEST_PASSWORD"
+VERIFY_CMD="arch-chroot /target distro-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring && grep -q '^User=$GUEST_USER\$' /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[distro\\]' /target/etc/pacman.d/distro.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/distro.conf"
+
+KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"
+
+if ((DRY_RUN)); then
+	log "dry-run: smoke test plan"
+	printf '[dry-run] extract kernel+initramfs from %s (xorriso -osirrox on -indev ... -extract /arch/boot/x86_64/...)\n' "$ISO"
+	printf '[dry-run] create scratch disk %s (%s) and OVMF vars copy\n' "$DISK_IMG" "$DISK_SIZE"
+	printf '[dry-run] qemu-system-x86_64 -machine q35 -accel %s -smp %s -m %s -drive file=%q,format=raw,if=virtio \\\n' "$accel" "$CPUS" "$MEM_MB" "$DISK_IMG"
+	printf '    -drive if=pflash,format=raw,readonly=on,file=%q -drive if=pflash,format=raw,file=%q \\\n' "${OVMF_CODE_FILE:-<auto OVMF_CODE>}" "${VARS_IMG}"
+	printf '    -cdrom %q -boot d -nic none -display none -monitor none -serial stdio -no-reboot \\\n' "$ISO"
+	printf '    -kernel %q -initrd %q -append %q\n' "$RUN_DIR/vmlinuz-linux" "$RUN_DIR/initramfs-linux.img" "$KERNEL_APPEND"
+	printf '[dry-run] guest (serial ttyS0): %s\n' "$INSTALL_CMD"
+	printf '[dry-run] guest verify: %s\n' "$VERIFY_CMD"
+	log "dry-run complete; nothing was booted"
+	exit 0
+fi
+
+# --- extract boot files ------------------------------------------------------------
+log "extracting kernel and initramfs from $ISO"
+xorriso -osirrox on -indev "$ISO" \
+	-extract /arch/boot/x86_64/vmlinuz-linux "$RUN_DIR/vmlinuz-linux" \
+	-extract /arch/boot/x86_64/initramfs-linux.img "$RUN_DIR/initramfs-linux.img" \
+	>/dev/null 2>"$RUN_DIR/xorriso.log" || {
+	cat "$RUN_DIR/xorriso.log" >&2
+	die "could not extract /arch/boot/x86_64/{vmlinuz-linux,initramfs-linux.img} from $ISO"
+}
+[[ -s $RUN_DIR/vmlinuz-linux && -s $RUN_DIR/initramfs-linux.img ]] || die "extracted boot files are empty"
+
+truncate -s "$DISK_SIZE" "$DISK_IMG"
+cp -f -- "$OVMF_VARS_FILE" "$VARS_IMG"
+chmod u+w "$VARS_IMG"
+
+: >"$SERIAL_LOG"
+
+# --- start QEMU with serial on a coprocess ------------------------------------------
+log "booting ISO in QEMU (accel=$accel, disk=$DISK_IMG, no network device)"
+if ((MEM_MB < 2048)); then
+	warn "guest RAM ${MEM_MB} MiB is low for squashfs + pacstrap; 4096 MiB recommended"
+fi
+
+cpu_args=(-cpu max)
+if [[ $accel == kvm ]]; then
+	cpu_args=(-cpu host)
+fi
+
+export KERNEL_APPEND DISK_IMG VARS_IMG OVMF_CODE_FILE ISO
+coproc QEMU_PROC {
+	exec qemu-system-x86_64 \
+		-name distro-iso-smoke \
+		-machine q35 \
+		-accel "$accel" \
+		"${cpu_args[@]}" \
+		-smp "$CPUS" \
+		-m "$MEM_MB" \
+		-drive "file=$DISK_IMG,format=raw,if=virtio,cache=unsafe" \
+		-drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE_FILE" \
+		-drive "if=pflash,format=raw,file=$VARS_IMG" \
+		-cdrom "$ISO" \
+		-boot d \
+		-nic none \
+		-display none \
+		-monitor none \
+		-serial stdio \
+		-no-reboot \
+		-kernel "$RUN_DIR/vmlinuz-linux" \
+		-initrd "$RUN_DIR/initramfs-linux.img" \
+		-append "$KERNEL_APPEND" 2>&1
+}
+QEMU_PID=$QEMU_PROC_PID
+QEMU_IN_FD=${QEMU_PROC[1]}
+QEMU_OUT_FD=${QEMU_PROC[0]}
+
+MARKER_LINE=
+
+guest_send() {
+	printf '%s\r' "$1" >&"$QEMU_IN_FD"
+}
+
+# Wait until a line containing $1 appears in serial output (within $2 seconds).
+wait_for_marker() {
+	local pattern=$1 timeout=$2 deadline line clean rc
+	deadline=$((SECONDS + timeout))
+	MARKER_LINE=
+	while ((SECONDS < deadline)); do
+		if IFS= read -r -t 2 line <&"$QEMU_OUT_FD"; then
+			printf '%s\n' "$line" >>"$SERIAL_LOG"
+			clean=${line//$'\r'/}
+			if [[ $clean == *"$pattern"* ]]; then
+				MARKER_LINE=$clean
+				return 0
+			fi
+		else
+			rc=$?
+			if ((rc <= 128)); then
+				return 1 # EOF: QEMU exited
+			fi
+			if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+				return 1
+			fi
+		fi
+	done
+	return 1
+}
+
+dump_log_tail() {
+	echo "----- serial.log tail -----" >&2
+	tail -n "${1:-60}" "$SERIAL_LOG" >&2 || true
+	echo "---------------------------" >&2
+}
+
+# Send a shell command plus a completion marker that is not a substring of the
+# echoed input (the marker is built from two adjacent quoted strings so the
+# echoed command line cannot match the output pattern).
+run_guest_cmd() {
+	local cmd=$1 timeout=$2 wrapped rc
+	wrapped="${cmd} ; __distro_rc=\$?; printf '\\n__DISTRO_\"\"DONE_%s__\\n' \"\$__distro_rc\""
+	if ! guest_send "$wrapped"; then
+		warn "failed to write to QEMU serial (did QEMU exit?)"
+		return 1
+	fi
+	if ! wait_for_marker '__DISTRO_DONE_' "$timeout"; then
+		warn "timed out after ${timeout}s waiting for guest command to finish"
+		dump_log_tail 80
+		return 1
+	fi
+	rc=${MARKER_LINE##*__DISTRO_DONE_}
+	rc=${rc%%__*}
+	[[ $rc =~ ^[0-9]+$ ]] || rc=1
+	return "$rc"
+}
+
+# --- wait for the live shell on ttyS0 ------------------------------------------------
+log "waiting for live shell on ttyS0 (boot timeout ${BOOT_TIMEOUT}s)"
+shell_ready=0
+boot_deadline=$((SECONDS + BOOT_TIMEOUT))
+while ((SECONDS < boot_deadline)); do
+	# Split the marker in the typed input so only real output matches.
+	if guest_send 'echo "__DISTRO_SMOKE_""READY__"'; then
+		if wait_for_marker '__DISTRO_SMOKE_READY__' 8; then
+			shell_ready=1
+			break
+		fi
+	fi
+	if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+		break
+	fi
+done
+if ((!shell_ready)); then
+	dump_log_tail 100
+	die "live environment shell did not come up on ttyS0 within ${BOOT_TIMEOUT}s"
+fi
+log "live shell is ready"
+
+# --- offline install -------------------------------------------------------------------
+log "running offline install in guest (timeout ${INSTALL_TIMEOUT}s; this dominates runtime)"
+rc=0
+run_guest_cmd "$INSTALL_CMD" "$INSTALL_TIMEOUT" || rc=$?
+if ((rc != 0)); then
+	dump_log_tail 120
+	die "distro-install failed inside the guest (rc=$rc); serial log copied to $LAST_LOG"
+fi
+log "distro-install finished successfully"
+
+# --- verify target ---------------------------------------------------------------------
+log "verifying installed target in guest (distro-doctor, services, packages, boot files)"
+rc=0
+run_guest_cmd "$VERIFY_CMD" "$VERIFY_TIMEOUT" || rc=$?
+if ((rc != 0)); then
+	dump_log_tail 120
+	die "target verification failed inside the guest (rc=$rc); serial log copied to $LAST_LOG"
+fi
+log "target verification passed"
+
+# --- shut down ---------------------------------------------------------------------------
+guest_send 'sync; poweroff -f' || true
+eval "exec ${QEMU_IN_FD}>&-" 2>/dev/null || true
+QEMU_IN_FD=
+for _ in $(seq 1 30); do
+	if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+		break
+	fi
+	sleep 1
+done
+if kill -0 "$QEMU_PID" 2>/dev/null; then
+	kill "$QEMU_PID" 2>/dev/null || true
+fi
+wait "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=
+
+log "PASS: offline install smoke test succeeded"
+log "serial log: $( ((KEEP)) && echo "$SERIAL_LOG" || echo "$LAST_LOG" )"

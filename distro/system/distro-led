@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# distro-led: generic LED control through systemd-logind SetBrightness("leds", ...).
+#
+# Works with any /sys/class/leds/<name> device (mute/mic-mute indicators,
+# platform LEDs, keyboard backlights exposed as leds, ...). No device names,
+# key codes or udev rules are hard-coded; called from key bindings or scripts.
+
+set -u
+
+_lib="${DISTRO_LOGIND_LIB:-/usr/lib/distro/logind.sh}"
+if [[ ! -r $_lib ]]; then
+	_here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+	[[ -r "$_here/distro-logind.sh" ]] && _lib="$_here/distro-logind.sh"
+fi
+if [[ ! -r $_lib ]]; then
+	echo "distro-led: cannot locate distro-logind.sh" >&2
+	exit 1
+fi
+# shellcheck source=distro-logind.sh
+source "$_lib"
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: distro-led [options] <command> [argument]
+
+Commands:
+  list                 list LED class devices with current/max raw values
+  get                  show the selected LED
+  set PERCENT          set LED brightness to PERCENT (0-100)
+  on                   set LED to max_brightness
+  off                  set LED to 0
+  up [PERCENT]         increase by PERCENT (default: --step, 10)
+  down [PERCENT]       decrease by PERCENT (default: --step, 10)
+
+Options:
+  -d, --device NAME    LED name under /sys/class/leds (default: $DISTRO_LED;
+                       if unset, the only LED present is used, otherwise one
+                       must be chosen from `list`)
+  -s, --step PERCENT   default step for up/down (default: 10)
+  -h, --help           show this help
+
+Environment:
+  DISTRO_LED           default LED device name
+  DISTRO_SYSFS_ROOT    alternate sysfs root (testing)
+  DISTRO_DRY_RUN=1     print the logind call without changing anything
+
+Writes are requested through systemd-logind SetBrightness("leds", name, raw);
+an active local session is required and no direct sysfs write is attempted.
+EOF
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+valid_percent() {
+	[[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
+}
+
+device=${DISTRO_LED:-}
+step=10
+action=
+arg=
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-d | --device)
+		(($# >= 2)) || die "--device requires a value"
+		device=$2
+		shift 2
+		;;
+	-s | --step)
+		(($# >= 2)) || die "--step requires a value"
+		step=$2
+		shift 2
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		die "unknown option: $1 (try --help)"
+		;;
+	*)
+		if [[ -z $action ]]; then
+			action=$1
+		elif [[ -z $arg ]]; then
+			arg=$1
+		else
+			die "unexpected argument: $1"
+		fi
+		shift
+		;;
+	esac
+done
+while (($#)); do
+	if [[ -z $action ]]; then
+		action=$1
+	elif [[ -z $arg ]]; then
+		arg=$1
+	else
+		die "unexpected argument: $1"
+	fi
+	shift
+done
+
+valid_percent "$step" || die "invalid step '$step' (expected 0-100)"
+[[ -n $action ]] || {
+	usage >&2
+	exit 2
+}
+
+devices=()
+while IFS= read -r d; do
+	[[ -n $d ]] && devices+=("$d")
+done < <(distro_list_class leds)
+
+resolve_device() {
+	if [[ -z $device ]]; then
+		case ${#devices[@]} in
+		0) die "no LED devices found under $(distro_sysfs_root)/class/leds" ;;
+		1) device=${devices[0]} ;;
+		*)
+			die "multiple LED devices present (${devices[*]}); choose one with --device NAME or DISTRO_LED"
+			;;
+		esac
+		return 0
+	fi
+	if ((${#devices[@]} > 0)); then
+		local d found=0
+		for d in "${devices[@]}"; do
+			[[ $d == "$device" ]] && found=1
+		done
+		((found)) || die "unknown LED device '$device' (available: ${devices[*]})"
+	fi
+}
+
+read_numbers() {
+	local _max _cur
+	_max=$(distro_read_sysfs leds "$device" max_brightness 2>/dev/null) ||
+		die "cannot read max_brightness for LED '$device'"
+	_cur=$(distro_read_sysfs leds "$device" brightness 2>/dev/null) ||
+		die "cannot read brightness for LED '$device'"
+	_max=${_max//[[:space:]]/}
+	_cur=${_cur//[[:space:]]/}
+	[[ $_max =~ ^[0-9]+$ && $_cur =~ ^[0-9]+$ ]] ||
+		die "unexpected sysfs values for '$device' (brightness='$_cur' max_brightness='$_max')"
+	((_max > 0)) || die "LED '$device' reports max_brightness=0"
+	max=$_max
+	cur=$_cur
+	((cur > max)) && cur=$max
+}
+
+describe() {
+	local dev=$1 raw=$2 mx=$3 pct
+	pct=$(distro_raw_to_pct "$raw" "$mx")
+	printf '%s: %s%% (%s/%s)\n' "$dev" "$pct" "$raw" "$mx"
+}
+
+case $action in
+list)
+	if ((${#devices[@]} == 0)); then
+		echo "no LED devices found under $(distro_sysfs_root)/class/leds" >&2
+		exit 1
+	fi
+	for d in "${devices[@]}"; do
+		_saved=$device
+		device=$d
+		read_numbers
+		describe "$d" "$cur" "$max"
+		device=$_saved
+	done
+	;;
+get)
+	resolve_device
+	read_numbers
+	describe "$device" "$cur" "$max"
+	;;
+set)
+	[[ -n $arg ]] || die "set requires PERCENT (0-100)"
+	valid_percent "$arg" || die "invalid percentage '$arg' (expected 0-100)"
+	resolve_device
+	read_numbers
+	target=$(distro_pct_to_raw "$((10#$arg))" "$max")
+	((target > max)) && target=$max
+	logind_set_brightness leds "$device" "$target" || exit 1
+	describe "$device" "$target" "$max"
+	;;
+on | off)
+	resolve_device
+	read_numbers
+	if [[ $action == on ]]; then
+		target=$max
+	else
+		target=0
+	fi
+	logind_set_brightness leds "$device" "$target" || exit 1
+	describe "$device" "$target" "$max"
+	;;
+up | down)
+	change=$step
+	[[ -n $arg ]] && change=$arg
+	valid_percent "$change" || die "invalid percentage '$change' (expected 0-100)"
+	resolve_device
+	read_numbers
+	delta=$(((max * 10#$change) / 100))
+	((delta < 1)) && delta=1
+	if [[ $action == up ]]; then
+		target=$((cur + delta))
+		((target > max)) && target=$max
+	else
+		target=$((cur - delta))
+		((target < 0)) && target=0
+	fi
+	if ((target == cur)); then
+		describe "$device" "$cur" "$max"
+		exit 0
+	fi
+	logind_set_brightness leds "$device" "$target" || exit 1
+	describe "$device" "$target" "$max"
+	;;
+*)
+	die "unknown command '$action' (try --help)"
+	;;
+esac

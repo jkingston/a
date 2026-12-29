@@ -1,0 +1,43 @@
+[tools]
+zig = "0.17.0"
+
+[env]
+ZIG_GLOBAL_CACHE_DIR = "{{config_root}}/.zig-cache/global"
+
+[tasks.fmt]
+description = "Format Zig sources"
+run = "zig fmt build.zig src distro/appearance/build.zig distro/appearance/src"
+
+[tasks.fmt-check]
+description = "Check Zig formatting"
+run = "zig fmt --check build.zig src distro/appearance/build.zig distro/appearance/src"
+
+[tasks.test]
+description = "Run shell/support tests"
+run = "zig build test"
+
+[tasks."test:appearance"]
+description = "Run appearance compiler/broker tests"
+run = "cd distro/appearance && zig build test"
+
+[tasks."lint:distro"]
+description = "Validate distro shell scripts, terminfo, units and ISO profile"
+run = "bash distro/ci/lint.sh"
+
+[tasks.build]
+description = "Build a and actl"
+run = "zig build"
+
+[tasks.check]
+description = "Format check, tests, distro lint, and build"
+run = [
+  "mise run fmt-check",
+  "mise run test",
+  "mise run test:appearance",
+  "mise run lint:distro",
+  "mise run build",
+]
+
+[tasks.run]
+description = "Run a"
+run = "zig build run -- $@"

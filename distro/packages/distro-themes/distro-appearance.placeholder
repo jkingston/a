@@ -1,0 +1,10 @@
+#!/bin/sh
+# Placeholder installed only when distro-themes is built without the real
+# appearance CLI payload from distro/appearance/.
+cat >&2 <<'EOF'
+distro-appearance: placeholder binary. The appearance CLI was not present when
+distro-themes was packaged; rebuild with distro/ci/build-repo.sh once
+distro/appearance/ provides the CLI. Theme catalog files are installed under
+/usr/share/a/themes/.
+EOF
+exit 1

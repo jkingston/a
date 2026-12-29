@@ -1,0 +1,14 @@
+[Unit]
+Description=Prepare distro live environment (offline repo symlink + keyring)
+Documentation=man:distro-install(8)
+ConditionPathExists=/usr/local/bin/distro-offline-repo
+After=local-fs.target systemd-tmpfiles-setup.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/distro-offline-repo setup
+
+[Install]
+WantedBy=multi-user.target

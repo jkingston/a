@@ -1,0 +1,9 @@
+# distro-base systemd preset.
+#
+# Start the terminal on tty1 by default. a@tty1.service Conflicts= with
+# getty@tty1.service, so the getty is displaced when both are enabled.
+#
+# a@tty1.service deliberately has no embedded username: an unprivileged
+# User= drop-in must exist (written by distro-install). Without it,
+# a-session-guard fails closed and login remains available on tty2+.
+enable a@tty1.service

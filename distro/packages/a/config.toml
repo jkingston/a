@@ -1,0 +1,43 @@
+# Default configuration for `a`.
+#
+# Installed as:
+#   /usr/share/a/config.toml          pristine reference (never read at runtime)
+#   /etc/skel/.config/a/config.toml   copied to new users by useradd/chpasswd
+# The runtime path is $XDG_CONFIG_HOME/a/config.toml (usually
+# ~/.config/a/config.toml). Unknown keys and out-of-range values are errors.
+# The authoritative schema lives in src/core/config.zig.
+
+backend = "drm"                 # "drm" | "headless"
+
+[font]
+family = "CaskaydiaMono NFM"
+size = 14.0                      # pixels, 4.0 .. 200.0
+weight = 400                     # CSS weight 100 .. 900
+
+[theme]
+light = "catppuccin-latte"
+dark = "catppuccin-mocha"
+
+[scrollback]
+limit = 10000                    # lines, 0 disables scrollback
+
+[gamma]
+default = 6500.0                 # Kelvin, within [min, max]
+min = 2500.0
+max = 10000.0
+
+[pointer]
+enabled = true
+accel_profile = "adaptive"       # "adaptive" | "flat"
+accel_speed = 0.0                # -1.0 .. 1.0
+tap = true
+tap_drag = true
+natural_scroll = true
+disable_while_typing = true
+click_method = "clickfinger"     # "clickfinger" | "buttonareas"
+scroll_method = "twofinger"      # "twofinger" | "none"
+scroll_multiplier = 1.0          # 0.25 .. 4.0
+
+[shell]
+command = ""                     # "" = $SHELL, then /bin/sh
+login = false

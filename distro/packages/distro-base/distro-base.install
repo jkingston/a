@@ -1,0 +1,22 @@
+post_install() {
+	cat <<'EOF'
+distro-base: a@.service was installed without a hard-coded user.
+Start it on tty1 by providing an unprivileged account drop-in:
+
+  /etc/systemd/system/a@tty1.service.d/10-user.conf
+    [Service]
+    User=<name>
+
+then: systemctl daemon-reload && systemctl enable --now a@tty1.service
+(distro-install writes this drop-in automatically for the user it creates.)
+Run `distro-doctor` to check the installation.
+EOF
+}
+
+post_upgrade() {
+	post_install
+}
+
+pre_remove() {
+	:
+}

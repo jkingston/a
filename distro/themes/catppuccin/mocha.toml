@@ -1,0 +1,77 @@
+# Catppuccin Mocha (dark) — semantic distro theme.
+# Schema: distro/themes/schema.md (schema = 1)
+#
+# Root keys are the UI tokens; template placeholders use the same names,
+# e.g. {{bg}}, {{fg}}, {{semantic.error}}, {{syntax.keyword}}, {{ansi.red}}.
+# Source palette: https://github.com/catppuccin/catppuccin (MIT).
+
+schema = 1
+
+# --- UI tokens (root table) -------------------------------------------------
+bg           = "#1e1e2e"   # base
+surface      = "#181825"   # mantle: recessed panels, status bar, floats
+overlay      = "#313244"   # surface0: raised elements, selection, meters
+fg           = "#cdd6f4"   # text
+muted        = "#a6adc8"   # subtext0: secondary text
+subtle       = "#6c7086"   # overlay0: disabled / decorative text
+border       = "#585b70"   # surface2: separators and borders
+accent       = "#cba6f7"   # mauve
+selection_bg = "#313244"   # surface0
+selection_fg = "#cdd6f4"   # text
+cursor       = "#cba6f7"   # mauve
+cursor_text  = "#1e1e2e"   # base
+
+[meta]
+id         = "catppuccin-mocha"
+name       = "Catppuccin Mocha"
+family     = "catppuccin"
+appearance = "dark"
+source     = "https://github.com/catppuccin/catppuccin"
+license    = "MIT"
+
+[semantic]
+success = "#a6e3a1"   # green
+warning = "#f9e2af"   # yellow
+error   = "#f38ba8"   # red
+info    = "#89b4fa"   # blue
+
+[diff]
+added      = "#a6e3a1"   # green: added-line markers and text accents
+removed    = "#f38ba8"   # red: removed-line markers and text accents
+added_bg   = "#26352d"   # green-tinted base for added diff lines
+removed_bg = "#3d2333"   # red-tinted base for removed diff lines
+
+[syntax]
+keyword  = "#cba6f7"   # mauve
+string   = "#a6e3a1"   # green
+function = "#89b4fa"   # blue
+type     = "#f9e2af"   # yellow
+comment  = "#7f849c"   # overlay1
+constant = "#fab387"   # peach
+operator = "#94e2d5"   # teal
+
+# --- ANSI palette (0-15) -----------------------------------------------------
+# 0-7  black red green yellow blue magenta cyan white
+# 8-15 bright_black .. bright_white
+[ansi]
+black          = "#45475a"   # surface1
+red            = "#f38ba8"
+green          = "#a6e3a1"
+yellow         = "#f9e2af"
+blue           = "#89b4fa"
+magenta        = "#f5c2e7"
+cyan           = "#94e2d5"
+white          = "#bac2de"
+bright_black   = "#585b70"   # surface2
+bright_red     = "#f38ba8"
+bright_green   = "#a6e3a1"
+bright_yellow  = "#f9e2af"
+bright_blue    = "#89b4fa"
+bright_magenta = "#f5c2e7"
+bright_cyan    = "#94e2d5"
+bright_white   = "#a6adc8"
+
+# Optional sparse overrides of the xterm 256-color cube (indices 16-255).
+# Omitted indices fall back to the terminal's built-in xterm palette.
+# [ansi.extended]
+# color16 = "#000000"

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# distro-update: full system upgrade wrapper.
+#
+# Always performs a full `pacman -Syu` (never a partial `-Sy` + single package
+# upgrade). Extra arguments are passed through to pacman, e.g.:
+#   distro-update --print     show what would be upgraded (pacman --print)
+#   distro-update -y          (pacman takes --noconfirm; see --yes below)
+#
+# `distro-update --check` only lists pending upgrades via checkupdates(8)
+# (pacman-contrib); it does not sync or modify anything.
+
+set -u
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: distro-update [--check | --yes | -h] [pacman options...]
+
+Runs a full system upgrade (`pacman -Syu`), using sudo when not root.
+The [distro] repository (see /etc/pacman.d/distro.conf) is upgraded together
+with the Arch repositories.
+
+Options:
+  --check     list available upgrades with checkupdates (no database sync,
+              no changes); requires pacman-contrib
+  --yes       pass --noconfirm to pacman
+  -h, --help  show this help
+
+Any other arguments are passed through to pacman unchanged.
+EOF
+}
+
+check_only=0
+assume_yes=0
+pacman_args=()
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--check)
+		check_only=1
+		shift
+		;;
+	--yes)
+		assume_yes=1
+		shift
+		;;
+	--sysupgrade | -Syu)
+		# Accept and drop a redundant explicit -Syu; this tool is always full.
+		shift
+		;;
+	--)
+		shift
+		pacman_args+=("$@")
+		break
+		;;
+	*)
+		pacman_args+=("$1")
+		shift
+		;;
+	esac
+done
+
+if ((check_only)); then
+	if ! command -v checkupdates >/dev/null 2>&1; then
+		echo "$prog: checkupdates not found (install pacman-contrib)" >&2
+		exit 1
+	fi
+	exec checkupdates
+fi
+
+((assume_yes)) && pacman_args+=(--noconfirm)
+
+if ((EUID == 0)); then
+	exec pacman -Syu "${pacman_args[@]}"
+fi
+
+if ! command -v sudo >/dev/null 2>&1; then
+	echo "$prog: sudo not found; run as root: pacman -Syu ${pacman_args[*]}" >&2
+	exit 1
+fi
+
+exec sudo pacman -Syu "${pacman_args[@]}"

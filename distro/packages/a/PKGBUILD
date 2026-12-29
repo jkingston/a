@@ -1,0 +1,116 @@
+# Maintainer: distro maintainers
+#
+# Build with distro/ci/build-repo.sh. It stages the monorepo working tree
+# (including uncommitted changes) as:
+#
+#   a-${pkgver}.tar.gz
+#     a-${pkgver}/              build.zig, build.zig.zon, mise.toml, src/, ...
+#     a-${pkgver}/packaging/    sibling files of this PKGBUILD
+#                               (xterm-a.terminfo, config.toml, man pages)
+#
+# Source path note: upstream source is the monorepo root, not this directory.
+# Running `makepkg` by hand only works after that tarball has been staged next
+# to a copy of this PKGBUILD. DISTRO_PKGVER / DISTRO_PKGREL override the
+# version and release (CI uses this).
+
+pkgname=a
+pkgver=${DISTRO_PKGVER:-0.1.0}
+pkgrel=${DISTRO_PKGREL:-1}
+pkgdesc="DRM/KMS terminal emulator (a) and its control CLI (actl)"
+arch=('x86_64' 'aarch64')
+url="https://example.invalid/a"
+# TODO: replace with the project's SPDX identifier once a LICENSE file lands.
+# Custom SPDX ref until the project LICENSE exists (see packaging/LICENSE-NOTE).
+license=('LicenseRef-a')
+depends=(
+  'libdrm'
+  'mesa'          # provides GBM and EGL
+  'seatd'         # provides libseat.so
+  'libinput'
+  'libxkbcommon'
+  'systemd-libs'  # provides libudev.so
+  'libghostty-vt' # Ghostty terminal core, shared library
+  'freetype2'
+  'harfbuzz'
+  'fontconfig'
+)
+# zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the
+# distro zig lags behind. ncurses: tic(1) compiles xterm-a at package time.
+makedepends=('zig' 'mise' 'ncurses' 'pkgconf')
+optdepends=(
+  'tmux: optional multiplexer integration'
+)
+source=("a-${pkgver}.tar.gz")
+# The tarball is generated from the monorepo working tree by build-repo.sh.
+sha256sums=('SKIP')
+backup=('etc/skel/.config/a/config.toml')
+
+_zig() {
+  # Prefer the system zig when available, otherwise use the mise-pinned
+  # toolchain from mise.toml (mise exec -- zig ...). Set A_FORCE_MISE=1 to
+  # force mise even when a system zig exists (e.g. distro zig too old for
+  # build.zig.zon's minimum_zig_version).
+  if [[ ${A_FORCE_MISE:-0} != 1 ]] && command -v zig >/dev/null 2>&1; then
+    zig "$@"
+  elif command -v mise >/dev/null 2>&1; then
+    mise exec -- zig "$@"
+  else
+    error "neither zig nor mise is available; install makedepends"
+    return 1
+  fi
+}
+
+build() {
+  cd "${srcdir}/a-${pkgver}" || return 1
+  export ZIG_GLOBAL_CACHE_DIR="${srcdir}/zig-global-cache"
+  export ZIG_LOCAL_CACHE_DIR="${srcdir}/zig-local-cache"
+  _zig build -Doptimize=ReleaseSafe -Dghostty-prefix=/usr --prefix "${srcdir}/zig-out"
+}
+
+package() {
+  cd "${srcdir}/a-${pkgver}" || return 1
+  local pkgroot="${srcdir}/a-${pkgver}/packaging"
+
+  install -Dm755 "${srcdir}/zig-out/bin/a" "${pkgdir}/usr/bin/a"
+  if [[ -x "${srcdir}/zig-out/bin/actl" ]]; then
+    install -Dm755 "${srcdir}/zig-out/bin/actl" "${pkgdir}/usr/bin/actl"
+  else
+    warning "zig build did not produce actl; packaging a without /usr/bin/actl"
+  fi
+
+  # xterm-a terminfo. tic writes the hashed directory layout under
+  # usr/share/terminfo (x/xterm-a with ncurses >= 6.1).
+  install -d "${pkgdir}/usr/share/terminfo"
+  tic -x -o "${pkgdir}/usr/share/terminfo" "${pkgroot}/xterm-a.terminfo"
+  install -Dm644 "${pkgroot}/xterm-a.terminfo" \
+    "${pkgdir}/usr/share/a/terminfo/xterm-a.terminfo"
+
+  # Configuration defaults: pristine reference and the skel copy new users get.
+  install -Dm644 "${pkgroot}/config.toml" "${pkgdir}/usr/share/a/config.toml"
+  install -Dm644 "${pkgroot}/config.toml" \
+    "${pkgdir}/etc/skel/.config/a/config.toml"
+
+  # Optional man pages.
+  local page
+  for page in a.1 actl.1; do
+    if [[ -f "${pkgroot}/${page}" ]]; then
+      install -Dm644 "${pkgroot}/${page}" "${pkgdir}/usr/share/man/man1/${page}"
+      gzip -9n "${pkgdir}/usr/share/man/man1/${page}"
+    fi
+  done
+
+  # Ship the project license when the monorepo provides one; otherwise install
+  # a placeholder notice so the custom license reference is documented.
+  local lic found=0
+  for lic in LICENSE LICENSE.md LICENSE.txt COPYING; do
+    if [[ -f "${lic}" ]]; then
+      install -Dm644 "${lic}" "${pkgdir}/usr/share/licenses/${pkgname}/${lic}"
+      found=1
+      break
+    fi
+  done
+  if ((found == 0)); then
+    install -Dm644 "${pkgroot}/LICENSE-NOTE" \
+      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-NOTE"
+  fi
+}

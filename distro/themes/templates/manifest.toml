@@ -1,0 +1,46 @@
+# Template manifest for the distro theme compiler (`appearance apply`).
+#
+# Targets are relative to $XDG_CONFIG_HOME; sources are relative to this
+# templates/ directory. `{id}` expands to the selected theme's meta.id.
+# Hook argv entries may use {config}, {data_home}, {state_home}, {id} and
+# {target} (absolute path of the template that names the hook).
+# See distro/themes/schema.md section 5 for the full contract.
+
+schema = 1
+
+[btop]
+# Edited surgically: only the active color_theme line is replaced or appended.
+conf = "btop/btop.conf"
+color_theme = "distro-{id}"
+
+[hooks.tmux]
+# Sources the generated fragment into the running tmux server. Exits non-zero
+# ("no server running") when tmux is not in use; hooks are advisory, so apply
+# still succeeds and reports the failure.
+argv = ["tmux", "source-file", "{target}"]
+optional = true
+
+[hooks.btop]
+# btop reloads its configuration and theme on SIGUSR2. Exits 1 when btop is
+# not running; hooks are advisory, so apply still succeeds and reports it.
+argv = ["pkill", "-USR2", "-x", "btop"]
+optional = true
+
+[templates.tmux]
+enabled = true
+source = "tmux/distro-theme.conf.tmpl"
+target = "tmux/distro-theme.conf"
+reload = "tmux"
+
+[templates.btop]
+enabled = true
+source = "btop/distro.theme.tmpl"
+target = "btop/themes/distro-{id}.theme"
+reload = "btop"
+
+[templates.nvim]
+enabled = true
+source = "nvim/distro.vim.tmpl"
+target = "nvim/colors/distro.vim"
+# No live reload: re-run `:colorscheme distro` (or restart the editor).
+reload = ""

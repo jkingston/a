@@ -1,0 +1,41 @@
+#!/bin/sh
+# a-session-guard: ExecStartPre= for a@.service.
+#
+# The unit template is user-neutral: the account comes from a per-instance
+# drop-in. This guard fails closed when no unprivileged account was configured,
+# so a@tty1.service can never start a root terminal by accident.
+
+set -eu
+
+tty="${1:-?}"
+
+if [ "$(id -u)" -eq 0 ]; then
+	cat >&2 <<EOF
+a-session-guard: refusing to start a@${tty}.service as root.
+a@.service needs an unprivileged account via a systemd drop-in, e.g.:
+
+  install -Dm644 /dev/null /etc/systemd/system/a@${tty}.service.d/10-user.conf
+  cat >/etc/systemd/system/a@${tty}.service.d/10-user.conf <<'CONF'
+[Service]
+User=YOUR_USER
+CONF
+  systemctl daemon-reload
+  systemctl restart a@${tty}.service
+
+(distro-install writes this drop-in automatically for the user it creates.)
+EOF
+	exit 78 # EX_CONFIG
+fi
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+	echo "a-session-guard: warning: XDG_RUNTIME_DIR is unset for $(id -un)" >&2
+fi
+
+case "${tty}" in
+	tty[0-9]*) ;;
+	*)
+		echo "a-session-guard: warning: unexpected tty instance '${tty}'" >&2
+		;;
+esac
+
+exit 0
