@@ -2,7 +2,7 @@
 //!
 //! `appearance` never requires the `a` shell to be running. Like `actl`, it
 //! talks to the shell through the `actl` CLI, which owns the wire protocol on
-//! `$XDG_RUNTIME_DIR/a/control.sock` (see docs/PLAN.md and NOTES.md). If
+//! `$XDG_RUNTIME_DIR/a/control.sock`. If
 //! `actl` is missing or fails, the request is reported and the compiled XDG
 //! files still stand: the shell picks them up on its next start / next apply.
 //!
