@@ -458,6 +458,8 @@ pub const Pty = struct {
     master: posix.fd_t,
     child: posix.pid_t,
     closed: bool = false,
+    /// Slave PTY number on Linux (`/dev/pts/<n>`), or -1 when unavailable.
+    pts_number: i32 = -1,
 
     /// Close the master fd. Does not reap the child. Closing the master
     /// typically delivers SIGHUP to the child's foreground process group.
@@ -576,8 +578,9 @@ pub const Pty = struct {
     }
 };
 
-fn openPtyPair(master: *posix.fd_t, slave: *posix.fd_t) !void {
+fn openPtyPair(master: *posix.fd_t, slave: *posix.fd_t, pts_number: *i32) !void {
     const flags: posix.O = .{ .ACCMODE = .RDWR, .NOCTTY = true, .CLOEXEC = true };
+    pts_number.* = -1;
     if (is_linux) {
         const m = try sys.open("/dev/ptmx", flags);
         errdefer sys.close(m);
@@ -590,6 +593,7 @@ fn openPtyPair(master: *posix.fd_t, slave: *posix.fd_t) !void {
         const s = try sys.open(path.ptr, flags);
         master.* = m;
         slave.* = s;
+        pts_number.* = @intCast(ptn);
     } else {
         const open_flags: posix.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
         const fd = posix_openpt(oBits(open_flags));
@@ -706,7 +710,8 @@ pub fn spawn(gpa: Allocator, environ: std.process.Environ, options: SpawnOptions
 
     var master: posix.fd_t = undefined;
     var slave: posix.fd_t = undefined;
-    try openPtyPair(&master, &slave);
+    var pts_number: i32 = -1;
+    try openPtyPair(&master, &slave, &pts_number);
     var master_open = true;
     var slave_open = true;
     defer if (master_open) sys.close(master);
@@ -785,7 +790,7 @@ pub fn spawn(gpa: Allocator, environ: std.process.Environ, options: SpawnOptions
         };
     }
 
-    var pty: Pty = .{ .master = master, .child = pid };
+    var pty: Pty = .{ .master = master, .child = pid, .pts_number = pts_number };
     master_open = false;
     if (options.nonblocking) {
         pty.setNonBlocking(true) catch |err| {

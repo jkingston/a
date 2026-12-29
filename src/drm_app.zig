@@ -973,6 +973,7 @@ const DrmApp = struct {
         app.last_activity_ms = nowMs();
         app.login_started_ms = app.last_activity_ms;
         if (login_mode) {
+            app.publishControlPts();
             app.feedIssue();
         } else {
             const uid = std.c.getuid();
@@ -1011,6 +1012,27 @@ const DrmApp = struct {
         }
     }
 
+    /// Publish the PTY slave path of the current login session so `actl` run
+    /// inside the console shell can find `/run/a/<vt>.sock` (stdin there is a
+    /// pts, not the VT device).
+    fn publishControlPts(self: *DrmApp) void {
+        if (!self.login_mode or !self.have_server or self.pty.pts_number < 0) return;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/run/a/{s}.pts", .{self.vtName()}) catch return;
+        var content_buf: [32]u8 = undefined;
+        const content = std.fmt.bufPrint(&content_buf, "/dev/pts/{d}\n", .{self.pty.pts_number}) catch return;
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = content }) catch |err| {
+            log("failed to publish console pts mapping ({s})", .{@errorName(err)});
+        };
+    }
+
+    fn removeControlPts(self: *DrmApp) void {
+        if (!self.login_mode or !self.have_server or self.vt_name_len == 0) return;
+        var path_buf: [64]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "/run/a/{s}.pts", .{self.vtName()}) catch return;
+        std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
+    }
+
     fn setVtName(self: *DrmApp, name: []const u8) void {
         const n = @min(name.len, self.vt_name_buf.len);
         @memcpy(self.vt_name_buf[0..n], name[0..n]);
@@ -1043,6 +1065,7 @@ const DrmApp = struct {
     }
 
     fn destroy(self: *DrmApp) void {
+        self.removeControlPts();
         self.releaseSleepInhibitor();
         if (self.pam_pipe_fd >= 0) {
             _ = csys.close(self.pam_pipe_fd);
@@ -1820,6 +1843,7 @@ const DrmApp = struct {
         self.pty = new_pty;
         old_term.deinit();
         old_pty.deinit();
+        self.publishControlPts();
 
         // The previous login session is gone: clear its identity and any
         // lock state before showing the fresh login prompt.

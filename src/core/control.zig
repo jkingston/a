@@ -126,11 +126,37 @@ fn readlinkLinux(path: []const u8, buf: []u8) ?[]const u8 {
     return buf[0..@min(n, buf.len)];
 }
 
+fn stdinTtyTarget(buf: *[128]u8) ?[]const u8 {
+    if (!is_linux) return null;
+    return readlinkLinux("/proc/self/fd/0", buf);
+}
+
+fn readSmallFileLinux(path: []const u8, buf: []u8) ?[]const u8 {
+    if (!is_linux) return null;
+    var path_buf: [128]u8 = undefined;
+    if (path.len >= path_buf.len) return null;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const fd_rc = linux.open(@ptrCast(&path_buf), posix.O{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (sysErrno(fd_rc) != .SUCCESS) return null;
+    const fd: posix.fd_t = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const rc = linux.read(fd, buf.ptr + len, buf.len - len);
+        if (sysErrno(rc) != .SUCCESS) break;
+        const n: usize = @intCast(rc);
+        if (n == 0) break;
+        len += n;
+    }
+    return std.mem.trim(u8, buf[0..len], " \t\r\n");
+}
+
 /// Detect the console VT name (`ttyN`) of stdin on Linux, or null.
 pub fn stdinConsoleName(buf: *[32]u8) ?[]const u8 {
     if (!is_linux) return null;
     var link_buf: [128]u8 = undefined;
-    const target = readlinkLinux("/proc/self/fd/0", &link_buf) orelse return null;
+    const target = stdinTtyTarget(&link_buf) orelse return null;
     if (!std.mem.startsWith(u8, target, "/dev/tty")) return null;
     const name = target["/dev/".len..];
     if (name.len <= 3 or name.len > 5 or !std.mem.startsWith(u8, name, "tty")) return null;
@@ -915,8 +941,9 @@ pub fn call(gpa: Allocator, socket_path: []const u8, req: Request, timeout_ms: i
 /// Resolve the control socket for the caller and send `req`.
 ///
 /// Precedence: `$A_CONTROL_SOCKET` (absolute path override), then
-/// `/run/a/<vt>.sock` when stdin is a Linux console and that console service
-/// is running, then `$XDG_RUNTIME_DIR/a/control.sock`.
+/// `/run/a/<vt>.sock` when stdin is a Linux console (or a PTY belonging to a
+/// console login session via `/run/a/<vt>.pts`), then
+/// `$XDG_RUNTIME_DIR/a/control.sock`.
 pub fn callDefault(gpa: Allocator, environ: std.process.Environ, req: Request, timeout_ms: i32) !CallResult {
     if (std.process.Environ.getPosix(environ, "A_CONTROL_SOCKET")) |override| {
         if (override.len > 0 and std.fs.path.isAbsolute(override)) {
@@ -928,6 +955,24 @@ pub fn callDefault(gpa: Allocator, environ: std.process.Environ, req: Request, t
         const console_path = try consoleSocketPath(gpa, vt);
         defer gpa.free(console_path);
         if (pathExists(console_path)) return call(gpa, console_path, req, timeout_ms);
+    }
+    var link_buf: [128]u8 = undefined;
+    if (stdinTtyTarget(&link_buf)) |target| {
+        if (std.mem.startsWith(u8, target, "/dev/pts/")) {
+            var n: u32 = 1;
+            while (n <= 63) : (n += 1) {
+                var vt_name_buf: [8]u8 = undefined;
+                const vt = std.fmt.bufPrint(&vt_name_buf, "tty{d}", .{n}) catch continue;
+                var pts_path_buf: [64]u8 = undefined;
+                const pts_path = std.fmt.bufPrint(&pts_path_buf, "/run/a/{s}.pts", .{vt}) catch continue;
+                var content_buf: [128]u8 = undefined;
+                const content = readSmallFileLinux(pts_path, &content_buf) orelse continue;
+                if (!std.mem.eql(u8, content, target)) continue;
+                const console_path = try consoleSocketPath(gpa, vt);
+                defer gpa.free(console_path);
+                if (pathExists(console_path)) return call(gpa, console_path, req, timeout_ms);
+            }
+        }
     }
     const path = try socketPath(gpa, environ);
     defer gpa.free(path);
