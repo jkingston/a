@@ -187,5 +187,7 @@ pub fn build(io: Io, gpa: Allocator, vt_name: []const u8) ![]u8 {
     collectDomain(arena, &info);
     collectUsers(&info);
     collectIps(arena, &info);
-    return issue.expand(gpa, raw, &info);
+    const expanded = try issue.expand(gpa, raw, &info);
+    defer gpa.free(expanded);
+    return issue.toConsoleText(gpa, expanded);
 }

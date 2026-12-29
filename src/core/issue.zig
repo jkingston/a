@@ -172,6 +172,22 @@ fn appendIps(out: *std.ArrayList(u8), gpa: Allocator, info: *const Info, all: bo
     _ = all;
 }
 
+/// Convert LF line endings to CRLF for direct terminal feeding. Issue files
+/// use Unix newlines, but the terminal emulator treats a bare LF as a pure
+/// line feed (no carriage return) when fed outside PTY output processing.
+pub fn toConsoleText(gpa: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.ensureTotalCapacity(gpa, text.len + text.len / 8 + 8);
+    for (text, 0..) |ch, i| {
+        if (ch == '\n' and (i == 0 or text[i - 1] != '\r')) {
+            try out.append(gpa, '\r');
+        }
+        try out.append(gpa, ch);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 /// Expand issue escapes in `text` using `info`.
 pub fn expand(gpa: Allocator, text: []const u8, info: *const Info) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -320,4 +336,10 @@ test "parseOsRelease handles comments, quotes and escapes" {
     try testing.expectEqualStrings("x\"y", entries[1].value);
     try testing.expectEqualStrings("z", entries[2].value);
     try testing.expectEqualStrings("plain", entries[3].value);
+}
+
+test "issue console text converts LF to CRLF without doubling CRLF" {
+    const out = try toConsoleText(testing.allocator, "Arch\n\nuser\r\nnext\n");
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("Arch\r\n\r\nuser\r\nnext\r\n", out);
 }

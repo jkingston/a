@@ -2533,6 +2533,18 @@ const DrmApp = struct {
         self.dirty = true;
     }
 
+    /// System hostname (`uname -n`) used as the login/lock screen machine name.
+    fn machineName(self: *const DrmApp, buf: []u8) []const u8 {
+        _ = self;
+        var uts: csys.struct_utsname = undefined;
+        if (csys.uname(&uts) != 0) return "";
+        const ptr: [*]const u8 = @ptrCast(&uts.nodename);
+        const name = std.mem.sliceTo(ptr, 0);
+        const n = @min(name.len, buf.len);
+        @memcpy(buf[0..n], name[0..n]);
+        return buf[0..n];
+    }
+
     fn fillLockScreen(self: *DrmApp, cells: []grid.Cell, cols: u32, rows: u32) void {
         const dim = grid.Cell{ .codepoint = ' ', .fg = .fromPalette(7), .bg = .fromPalette(0) };
         @memset(cells, dim);
@@ -2540,7 +2552,15 @@ const DrmApp = struct {
         const normal = grid.Cell{ .fg = .fromPalette(7), .bg = .fromPalette(0) };
         const err_style = grid.Cell{ .fg = .fromHex(0xFF5555), .bg = .fromPalette(0) };
         const y: u32 = if (rows > 6) 2 else 0;
-        grid.putText(cells, cols, rows, 2, y, "a - screen locked", bold);
+        var host_buf: [64]u8 = undefined;
+        const host = self.machineName(&host_buf);
+        if (host.len > 0) {
+            var title_buf: [128]u8 = undefined;
+            const title = std.fmt.bufPrint(&title_buf, "{s} - screen locked", .{host}) catch "screen locked";
+            grid.putText(cells, cols, rows, 2, y, title, bold);
+        } else {
+            grid.putText(cells, cols, rows, 2, y, "screen locked", bold);
+        }
         var line: [256]u8 = undefined;
         const user = self.lock_user_buf[0..self.lock_user_len];
         const subtitle = std.fmt.bufPrint(&line, "Session for {s}. Enter your password to unlock.", .{user}) catch "Session locked.";

@@ -33,7 +33,7 @@ OFFLINE_REPO=${A_OFFLINE_REPO:-${DISTRO_OFFLINE_REPO:-}}
 ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-}}
 TARGET=/mnt
 DISK=
-HOST_NAME=a
+HOST_NAME=
 USER_NAME=
 USER_PASSWORD=${A_USER_PASSWORD:-${DISTRO_USER_PASSWORD:-}}
 ROOT_PASSWORD=${A_ROOT_PASSWORD:-${DISTRO_ROOT_PASSWORD:-}}
@@ -97,7 +97,8 @@ Disk:
   --no-bootloader       skip systemd-boot installation (UEFI installs only)
 
 System:
-  --hostname NAME       hostname (default: a)
+  --hostname NAME       hostname (default: sanitized machine model name,
+                        from DMI product_name; fallback: archlinux)
   --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
   --password PASS       password for that user ($A_USER_PASSWORD)
   --root-password PASS  set a root password; default keeps root locked ($A_ROOT_PASSWORD)
@@ -281,8 +282,9 @@ done
 # ---------------------------------------------------------------------------
 [[ $ESP_SIZE_MIB =~ ^[0-9]+$ ]] && ((ESP_SIZE_MIB >= 260)) ||
 	die "invalid --esp-size '$ESP_SIZE_MIB' (integer MiB >= 260 for FAT32)"
-[[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ||
+if [[ -n $HOST_NAME ]] && ! [[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
 	die "invalid hostname '$HOST_NAME'"
+fi
 [[ $LOCALE =~ ^[A-Za-z0-9_.@-]+$ ]] || die "invalid locale '$LOCALE'"
 [[ $TIMEZONE =~ ^[A-Za-z0-9_+./-]+$ && $TIMEZONE != /* && $TIMEZONE != *..* ]] ||
 	die "invalid timezone '$TIMEZONE'"
@@ -384,6 +386,24 @@ vendor_label() {
 	0x1af4) echo "Red Hat (virtio)" ;;
 	*) echo "vendor $1" ;;
 	esac
+}
+
+# Default hostname from the machine model (DMI product_name), sanitized to a
+# DNS label. This keeps the login prompt showing the machine name rather than
+# a product/app placeholder.
+default_hostname_from_machine() {
+	local raw=${DMI_PRODUCT:-}
+	if [[ -z $raw ]]; then
+		raw=${DMI_VENDOR:-}
+	fi
+	local name
+	name=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' |
+		sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-+/-/g' |
+		cut -c1-63 | sed -E 's/-+$//')
+	if [[ -z $name ]]; then
+		name=archlinux
+	fi
+	printf '%s' "$name"
 }
 
 repo_has_pkg() {
@@ -1050,6 +1070,11 @@ cleanup() {
 # ---------------------------------------------------------------------------
 resolve_defaults
 probe_hardware
+if [[ -z $HOST_NAME ]]; then
+	HOST_NAME=$(default_hostname_from_machine)
+fi
+[[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ||
+	die "invalid hostname '$HOST_NAME'"
 select_packages
 
 log "hardware probe complete"
