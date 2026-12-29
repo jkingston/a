@@ -37,7 +37,7 @@ Any other arguments are passed through to pacman unchanged (a redundant
 Preflight (before the upgrade): rejects a stale pacman database lock, checks
 free space in the pacman cache directory, and rejects a system clock before
 2020-01-01. Environment:
-  A_UPDATE_ROOT            path prefix for /var (testing)
+  A_UPDATE_ROOT            filesystem root prefix for /var paths (testing)
   A_UPDATE_MIN_FREE_MB     required free space (default: 512)
   A_UPDATE_SKIP_PREFLIGHT  set to 1 to skip the preflight checks
 

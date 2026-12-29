@@ -79,3 +79,62 @@ require_cmds() {
 	fi
 	die "missing required tools: ${missing[*]}"
 }
+
+# Print the first primary-key fingerprint of an ASCII-armored or binary key.
+key_primary_fingerprint() {
+	local key=$1
+	[[ -r $key ]] || return 1
+	gpg --batch --with-colons --show-keys "$key" 2>/dev/null |
+		awk -F: '$1 == "fpr" { print $10; exit }'
+}
+
+# Verify detached signatures for one or more files against a key file (ASCII
+# armored public key or binary keyring emitted by a-keyring). Uses a throwaway
+# GnuPG home so the caller's keyring is never touched.
+verify_gpg_signed_files() {
+	local key=$1
+	shift
+	[[ -r $key ]] || {
+		warn "signature verification key not readable: $key"
+		return 1
+	}
+	command -v gpg >/dev/null 2>&1 || {
+		warn "gpg is required for signature verification"
+		return 1
+	}
+	local gnupg
+	gnupg=$(mktemp -d "${TMPDIR:-/tmp}/a-verify.XXXXXX") || return 1
+	chmod 700 "$gnupg"
+	if ! gpg --batch --quiet --homedir "$gnupg" --import "$key" >/dev/null 2>&1; then
+		rm -rf -- "$gnupg"
+		warn "could not import verification key: $key"
+		return 1
+	fi
+	local f sig rc=0
+	for f in "$@"; do
+		sig="${f}.sig"
+		if [[ ! -f $f || ! -f $sig ]]; then
+			warn "missing signed file or signature: $f(.sig)"
+			rc=1
+			break
+		fi
+		if ! gpg --batch --quiet --homedir "$gnupg" --verify "$sig" "$f" >/dev/null 2>&1; then
+			warn "signature verification failed: $(basename -- "$f")"
+			rc=1
+			break
+		fi
+	done
+	rm -rf -- "$gnupg"
+	return "$rc"
+}
+
+# Extract the a keyring from an a-keyring package into OUTPUT.
+extract_keyring_from_pkg() {
+	local pkg=$1 out=$2
+	command -v bsdtar >/dev/null 2>&1 || {
+		warn "bsdtar is required to inspect a-keyring package"
+		return 1
+	}
+	bsdtar -xOf "$pkg" usr/share/pacman/keyrings/a.gpg >"$out" 2>/dev/null &&
+		[[ -s $out ]]
+}

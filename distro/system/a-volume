@@ -30,6 +30,7 @@ Commands:
   mute                 mute the default sink
   unmute               unmute the default sink
   toggle-mute          toggle mute
+  mic-mute             toggle mute on the default microphone/source
 
 Options:
   -s, --step PERCENT   default step for up/down (default: 5)
@@ -215,6 +216,13 @@ up | down)
 	amixer) run_backend amixer -q -D default sset Master "${change}%${sign}" ;;
 	esac
 	[[ ${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}} == 1 ]] || do_get
+	;;
+mic-mute)
+	case $backend in
+	wpctl) run_backend wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle ;;
+	pactl) run_backend pactl set-source-mute @DEFAULT_SOURCE@ toggle ;;
+	amixer) run_backend amixer -q -D default sset Capture toggle ;;
+	esac
 	;;
 mute | unmute | toggle-mute)
 	case $backend in

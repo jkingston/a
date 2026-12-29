@@ -459,7 +459,7 @@ select_packages() {
 
 	# Core target system. Keep this list in sync with the closure list in
 	# distro/ci/build-iso.sh (which must contain a superset of these packages).
-	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd a-keyring a a-base a-themes a-meta)
+	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd a-keyring a a-base a-themes a-meta pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils alsa-ucm-conf playerctl tlp)
 	for pkg in "${required_pkgs[@]}"; do
 		_PLAN_SEEN[$pkg]=1
 		PLAN_PKGS+=("$pkg")
@@ -492,6 +492,9 @@ select_packages() {
 		# Miscellaneous firmware (audio codecs, keys, etc.) is always useful
 		# in auto mode, even when no discrete vendor GPU/NIC was recognised.
 		add_fw linux-firmware-other
+		# Sound Open Firmware for recent Intel laptop audio (harmless when
+		# the machine uses a different HDA codec).
+		add_fw sof-firmware
 		for v in "${GPU_VENDORS[@]}"; do
 			case $v in
 			0x1002)
@@ -660,7 +663,7 @@ resolve_defaults() {
 		line=$(sed -n -E 's/^[[:space:]]*(A_ONLINE_REPO_URL|DISTRO_ONLINE_REPO_URL)=["'\'']?([^"'\''[:space:]]*)["'\'']?[[:space:]]*$/\2/p' "$RELEASE_CONF" | tail -n1 || true)
 		[[ -n $line ]] && ONLINE_REPO_URL=$line
 	fi
-	[[ -n $ONLINE_REPO_URL ]] || ONLINE_REPO_URL="https://example.invalid/a"
+	[[ -n $ONLINE_REPO_URL ]] || ONLINE_REPO_URL="https://github.com/jkingston/a/releases/latest/download"
 	ONLINE_REPO_URL=${ONLINE_REPO_URL%/}
 	case $ONLINE_REPO_URL in
 	http://* | https://* | file://*) ;;
@@ -976,9 +979,11 @@ configure_chroot() {
 		chroot_run passwd -l root
 	fi
 
-	log "enabling services (a@tty1, NetworkManager, iwd; disabling getty@tty1)"
+	log "enabling services (a@tty1, NetworkManager, iwd, TLP, fstrim; disabling getty@tty1)"
 	chroot_run systemctl enable NetworkManager.service
 	chroot_run systemctl enable iwd.service
+	chroot_run systemctl enable tlp.service
+	chroot_run systemctl enable fstrim.timer
 	if ! chroot_run systemctl disable getty@tty1.service; then
 		warn "could not disable getty@tty1.service (a@tty1 Conflicts= with it anyway)"
 	fi

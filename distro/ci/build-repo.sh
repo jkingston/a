@@ -35,6 +35,7 @@ MODE=${A_BUILD_MODE:-${DISTRO_BUILD_MODE:-auto}}
 SIGN_KEY=${A_SIGN_KEY:-${DISTRO_SIGN_KEY:-${GPGKEY:-}}}
 PUBKEY_FILE=${A_PUBKEY_FILE:-${DISTRO_PUBKEY_FILE:-}}
 KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-${DISTRO_KEY_FINGERPRINT:-}}
+REVOKED_FILE=${A_REVOKED_FILE:-${DISTRO_REVOKED_FILE:-}}
 DRY_RUN=${DRY_RUN:-0}
 INSECURE=0
 REQUIRE_SIGN=0
@@ -72,7 +73,7 @@ Options:
 
 Environment: A_PKGVER, A_PKGREL, A_OUT, A_ARCH,
 A_BUILD_MODE, A_SIGN_KEY, A_PUBKEY_FILE,
-A_KEY_FINGERPRINT, A_USE_CHROOT, PKGCTL_BUILD_ARGS, DRY_RUN.
+A_KEY_FINGERPRINT, A_REVOKED_FILE, A_USE_CHROOT, PKGCTL_BUILD_ARGS, DRY_RUN.
 
 Outputs:
   <out>/repo/<arch>/a.db.tar.gz (+ .sig when signed, a.files*)
@@ -228,20 +229,23 @@ cleanup() {
 trap cleanup EXIT
 
 # --- public key / fingerprint ------------------------------------------------
+if [[ -n $REVOKED_FILE ]]; then
+	[[ -r $REVOKED_FILE ]] || die "revoked fingerprints file not readable: $REVOKED_FILE"
+fi
 work_pubkey=
 if [[ -n $PUBKEY_FILE ]]; then
 	[[ -r $PUBKEY_FILE ]] || die "public key file not readable: $PUBKEY_FILE"
 	work_pubkey=$PUBKEY_FILE
+elif [[ -n $SIGN_KEY ]] && have gpg &&
+	gpg --batch --yes --armor --export "$SIGN_KEY" >"$WORK_DIR/a-pubkey.asc" 2>/dev/null &&
+	[[ -s "$WORK_DIR/a-pubkey.asc" ]]; then
+	# An explicit signing key wins over a possibly-stale checked-in key file.
+	work_pubkey="$WORK_DIR/a-pubkey.asc"
+	log "exported public key for '$SIGN_KEY' from local GnuPG keyring"
 elif [[ -r "$DISTRO_DIR/ci/keys/a-pubkey.asc" ]]; then
 	work_pubkey="$DISTRO_DIR/ci/keys/a-pubkey.asc"
 elif [[ -n $SIGN_KEY ]]; then
-	if have gpg && gpg --batch --yes --armor --export "$SIGN_KEY" >"$WORK_DIR/a-pubkey.asc" 2>/dev/null &&
-		[[ -s "$WORK_DIR/a-pubkey.asc" ]]; then
-		work_pubkey="$WORK_DIR/a-pubkey.asc"
-		log "exported public key for '$SIGN_KEY' from local GnuPG keyring"
-	else
-		warn "could not export a public key for '$SIGN_KEY'; a-keyring will be a placeholder"
-	fi
+	warn "could not export a public key for '$SIGN_KEY' and no ci/keys/a-pubkey.asc is present; a-keyring will be a placeholder"
 fi
 if [[ -n $work_pubkey ]] && have gpg; then
 	derived=$(
@@ -316,6 +320,9 @@ stage_package() {
 			cp -- "$tarroot/packaging/README" "$tarroot/README"
 			if [[ -n $work_pubkey ]]; then
 				cp -- "$work_pubkey" "$tarroot/a-pubkey.asc"
+			fi
+			if [[ -n $REVOKED_FILE ]]; then
+				cp -- "$REVOKED_FILE" "$tarroot/a-revoked"
 			fi
 			;;
 		a)

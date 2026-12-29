@@ -26,6 +26,10 @@ optdepends=(
   'wireplumber: a-volume via wpctl (PipeWire)'
   'libpulse: a-volume via pactl'
   'alsa-utils: a-volume via amixer'
+  'pipewire: audio backend for media/volume keys'
+  'wireplumber: PipeWire session/policy manager'
+  'playerctl: a-media MPRIS backend (busctl fallback is built in)'
+  'tlp: laptop battery and power-saving defaults (installed by the ISO)'
 )
 source=("a-base-${pkgver}.tar.gz")
 sha256sums=('SKIP')
@@ -47,7 +51,7 @@ package() {
   install -Dm644 system/a-logind.sh \
     "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in a-brightness a-led a-volume a-update a-doctor; do
+  for bin in a-brightness a-led a-volume a-media a-update a-doctor; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 

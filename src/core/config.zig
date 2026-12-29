@@ -51,7 +51,7 @@
 //!
 //! [console]                           # root login-service / getty replacement
 //! lock_timeout = 600                  # seconds idle before locking; 0 disables
-//! dpms_timeout = 600                  # seconds idle before DPMS off; 0 disables
+//! dpms_timeout = 300                  # seconds idle before DPMS off; 0 disables
 //! lock_on_vt_switch = true            # lock when switching to another VT
 //!
 //! [keys]                              # optional chord -> action map
@@ -170,7 +170,7 @@ pub const ConsoleConfig = struct {
     /// Idle seconds before the console locks (0 disables auto-lock).
     lock_timeout: u32 = 600,
     /// Idle seconds before DPMS turns the output off (0 disables).
-    dpms_timeout: u32 = 600,
+    dpms_timeout: u32 = 300,
     /// Lock the logged-in session when switching away to another VT.
     lock_on_vt_switch: bool = true,
 };
@@ -815,7 +815,7 @@ pub const default_text =
     \\
     \\[console]
     \\lock_timeout = 600               # seconds idle before locking; 0 disables
-    \\dpms_timeout = 600               # seconds idle before DPMS off; 0 disables
+    \\dpms_timeout = 300               # seconds idle before DPMS off; 0 disables
     \\lock_on_vt_switch = true         # lock when switching away to another VT
     \\
     \\[keys]
@@ -885,7 +885,7 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqual(@as(u32, 500), from_text.keyboard.repeat_delay_ms);
     try testing.expectEqual(@as(u32, 33), from_text.keyboard.repeat_interval_ms);
     try testing.expectEqual(@as(u32, 600), from_text.console.lock_timeout);
-    try testing.expectEqual(@as(u32, 600), from_text.console.dpms_timeout);
+    try testing.expectEqual(@as(u32, 300), from_text.console.dpms_timeout);
     try testing.expect(from_text.console.lock_on_vt_switch);
 }
 

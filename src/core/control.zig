@@ -954,7 +954,13 @@ pub fn callDefault(gpa: Allocator, environ: std.process.Environ, req: Request, t
     if (stdinConsoleName(&vt_buf)) |vt| {
         const console_path = try consoleSocketPath(gpa, vt);
         defer gpa.free(console_path);
-        if (pathExists(console_path)) return call(gpa, console_path, req, timeout_ms);
+        if (pathExists(console_path)) {
+            if (call(gpa, console_path, req, timeout_ms)) |res| return res else |err| switch (err) {
+                // Stale socket or foreign owner: fall back to the user socket.
+                error.ServerUnavailable, error.AccessDenied => {},
+                else => return err,
+            }
+        }
     }
     var link_buf: [128]u8 = undefined;
     if (stdinTtyTarget(&link_buf)) |target| {
@@ -970,7 +976,13 @@ pub fn callDefault(gpa: Allocator, environ: std.process.Environ, req: Request, t
                 if (!std.mem.eql(u8, content, target)) continue;
                 const console_path = try consoleSocketPath(gpa, vt);
                 defer gpa.free(console_path);
-                if (pathExists(console_path)) return call(gpa, console_path, req, timeout_ms);
+                if (pathExists(console_path)) {
+                    if (call(gpa, console_path, req, timeout_ms)) |res| return res else |err| switch (err) {
+                        error.ServerUnavailable, error.AccessDenied => {},
+                        else => return err,
+                    }
+                }
+                break;
             }
         }
     }

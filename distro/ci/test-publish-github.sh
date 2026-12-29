@@ -19,6 +19,32 @@ PUBLISH="$SCRIPT_DIR/publish-github.sh"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/a-publish-test.XXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT
 
+# Real throwaway signing key so the cryptographic pre-upload verification in
+# publish-github.sh is exercised for real.
+export GNUPGHOME="$TMP/gnupg"
+mkdir -p "$GNUPGHOME"
+chmod 700 "$GNUPGHOME"
+cat >"$TMP/keyparams" <<'KEYPARAMS'
+%no-protection
+Key-Type: eddsa
+Key-Curve: ed25519
+Key-Usage: sign
+Name-Real: a publish test
+Name-Email: publish-test@example.invalid
+Expire-Date: 0
+%commit
+KEYPARAMS
+gpg --batch --quiet --homedir "$GNUPGHOME" --generate-key "$TMP/keyparams"
+TEST_FPR=$(gpg --batch --with-colons --homedir "$GNUPGHOME" --list-keys |
+	awk -F: '$1 == "fpr" { print $10; exit }')
+TEST_PUBKEY="$TMP/test-pubkey.asc"
+TEST_KEYRING="$TMP/test-keyring.gpg"
+gpg --batch --homedir "$GNUPGHOME" --armor --export "$TEST_FPR" >"$TEST_PUBKEY"
+gpg --batch --homedir "$GNUPGHOME" --export "$TEST_FPR" >"$TEST_KEYRING"
+sign_file() {
+	gpg --batch --quiet --yes --homedir "$GNUPGHOME" --detach-sign --output "$1.sig" "$1"
+}
+
 FAKEBIN="$TMP/bin"
 mkdir -p "$FAKEBIN"
 export FAKE_GH_LOG="$TMP/gh.log"
@@ -45,12 +71,18 @@ release/view)
 	shift 2
 	printf 'event view %s\n' "$*" >>"$FAKE_GH_EVENTS"
 	if [[ ${FAKE_GH_RELEASE_EXISTS:-0} == 1 ]]; then
-		if [[ " $* " == *" --json "* ]]; then
+		if [[ " $* " == *" --json assets "* || " $* " == *" --json assets,"* ]]; then
+			printf '%s\n' "${FAKE_GH_ASSETS:-}"
+		elif [[ " $* " == *" --json isDraft "* || " $* " == *" --json isDraft,"* ]]; then
 			printf '%s\n' "${FAKE_GH_IS_DRAFT:-true}"
 		fi
 		exit 0
 	fi
 	exit 1
+	;;
+release/delete-asset)
+	shift 2
+	printf 'event delete-asset %s\n' "$*" >>"$FAKE_GH_EVENTS"
 	;;
 release/list)
 	shift 2
@@ -149,7 +181,7 @@ check() {
 reset_fake() {
 	: >"$FAKE_GH_LOG"
 	: >"$FAKE_GH_EVENTS"
-	unset FAKE_GH_RELEASE_EXISTS FAKE_GH_IS_DRAFT FAKE_GH_PREV_TAG FAKE_GH_CARRY_DIR
+	unset FAKE_GH_RELEASE_EXISTS FAKE_GH_IS_DRAFT FAKE_GH_PREV_TAG FAKE_GH_CARRY_DIR FAKE_GH_ASSETS
 }
 
 # Build a repository release fixture under <root>/repo/x86_64 with the public
@@ -157,20 +189,24 @@ reset_fake() {
 make_release() {
 	local root=$1 dir
 	dir="$root/repo/x86_64"
-	mkdir -p "$dir"
+	mkdir -p "$dir" "$root/keyring-pkg/usr/share/pacman/keyrings"
+	cp -f "$TEST_KEYRING" "$root/keyring-pkg/usr/share/pacman/keyrings/a.gpg"
+	(cd "$root/keyring-pkg" && tar -cf "$dir/a-keyring-0.1.0-1-any.pkg.tar.zst" usr)
 	printf 'pkg-a-0.1.0\n' >"$dir/a-0.1.0-1-x86_64.pkg.tar.zst"
-	printf 'sig-a-0.1.0\n' >"$dir/a-0.1.0-1-x86_64.pkg.tar.zst.sig"
 	printf 'pkg-a-base-0.1.0\n' >"$dir/a-base-0.1.0-1-any.pkg.tar.zst"
-	printf 'sig-a-base-0.1.0\n' >"$dir/a-base-0.1.0-1-any.pkg.tar.zst.sig"
 	printf 'db-archive\n' >"$dir/a.db.tar.gz"
 	ln -s a.db.tar.gz "$dir/a.db"
-	printf 'db-sig\n' >"$dir/a.db.tar.gz.sig"
-	ln -s a.db.tar.gz.sig "$dir/a.db.sig"
 	printf 'files-archive\n' >"$dir/a.files.tar.gz"
 	ln -s a.files.tar.gz "$dir/a.files"
-	printf 'files-sig\n' >"$dir/a.files.tar.gz.sig"
+	for f in "$dir/a-keyring-0.1.0-1-any.pkg.tar.zst" \
+		"$dir/a-0.1.0-1-x86_64.pkg.tar.zst" \
+		"$dir/a-base-0.1.0-1-any.pkg.tar.zst" \
+		"$dir/a.db.tar.gz" "$dir/a.files.tar.gz"; do
+		sign_file "$f"
+	done
+	ln -s a.db.tar.gz.sig "$dir/a.db.sig"
 	ln -s a.files.tar.gz.sig "$dir/a.files.sig"
-	printf 'pubkey\n' >"$root/repo/a-pubkey.asc"
+	cp -f "$TEST_PUBKEY" "$root/repo/a-pubkey.asc"
 	# Local-only artifacts that must never be published.
 	printf 'iso-bytes\n' >"$dir/a-0.1.0-1-x86_64.iso"
 	printf 'iso-checksum\n' >"$dir/a-0.1.0-1-x86_64.iso.sha256"
@@ -289,6 +325,19 @@ else
 fi
 check "validation failure makes no gh calls" test ! -s "$FAKE_GH_LOG"
 
+# Tampered database content must fail cryptographic verification before gh.
+Rbad="$TMP/rbad"
+make_release "$Rbad"
+printf 'tampered\n' >>"$Rbad/repo/x86_64/a.db.tar.gz"
+reset_fake
+if out=$("$PUBLISH" --repo owner/repo --tag v0.1.0 --dir "$Rbad/repo/x86_64" 2>&1); then
+	bad "tampered database should fail verification"
+else
+	ok "tampered database fails signature verification"
+fi
+check "tampered database reports signature failure" grep -q 'signature verification' <<<"$out"
+check "tampered database makes no gh calls" test ! -s "$FAKE_GH_LOG"
+
 # --- 5. existing release: fail cleanly; resume only drafts -------------------------
 reset_fake
 export FAKE_GH_RELEASE_EXISTS=1
@@ -313,6 +362,7 @@ check "published release gets no uploads" bash -c '! grep -q "event asset " "$FA
 reset_fake
 export FAKE_GH_RELEASE_EXISTS=1
 export FAKE_GH_IS_DRAFT=true
+export FAKE_GH_ASSETS=$'a-0.0.8-1-x86_64.pkg.tar.zst\na.db'
 if out=$("$PUBLISH" --repo owner/repo --tag v0.1.0 --dir "$DIR1" --resume 2>&1); then
 	ok "--resume on existing draft succeeds"
 else
@@ -321,6 +371,8 @@ fi
 check "resume skips create" test "$(event_count 'event create ')" -eq 0
 check "resume uploads with --clobber" grep -q -- '--clobber' "$FAKE_GH_LOG"
 check "resume publishes draft" grep -q '^event edit v0.1.0 --repo owner/repo --draft=false$' "$FAKE_GH_EVENTS"
+check "resume removes stale draft assets" grep -q '^event delete-asset v0.1.0 a-0\.0\.8-1-x86_64\.pkg\.tar\.zst --repo owner/repo --yes$' "$FAKE_GH_EVENTS"
+check "resume keeps desired draft assets" bash -c '! grep -q "delete-asset v0.1.0 a\.db " "$FAKE_GH_EVENTS"'
 
 # --- 6. carry-prev includes prior packages but never ISOs -------------------------
 R3="$TMP/r3"

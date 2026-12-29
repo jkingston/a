@@ -7,12 +7,25 @@
 pkgname=a-meta
 pkgver=${A_PKGVER:-0.1.0}
 pkgrel=${A_PKGREL:-1}
-pkgdesc="Meta package installing the complete a console stack (a, a-base, a-themes, a-keyring)"
+pkgdesc="Meta package installing the complete a console stack (a packages plus audio, media-key and laptop power tools)"
 arch=('any')
 url="https://github.com/jkingston/a"
 # Custom SPDX ref until the project LICENSE exists (see distro/README.md).
 license=('LicenseRef-a')
-depends=('a-keyring' 'a' 'a-base' 'a-themes')
+depends=(
+  'a-keyring'
+  'a'
+  'a-base'
+  'a-themes'
+  'pipewire'
+  'wireplumber'
+  'pipewire-pulse'
+  'pipewire-alsa'
+  'alsa-utils'
+  'alsa-ucm-conf'
+  'playerctl'
+  'tlp'
+)
 source=()
 sha256sums=()
 

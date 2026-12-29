@@ -53,5 +53,5 @@ login = false
 
 [console]
 lock_timeout = 600               # seconds idle before locking; 0 disables
-dpms_timeout = 600               # seconds idle before DPMS off; 0 disables
+dpms_timeout = 300               # seconds idle before DPMS off; 0 disables
 lock_on_vt_switch = true         # lock when switching away to another VT

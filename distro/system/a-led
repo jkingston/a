@@ -31,6 +31,7 @@ Commands:
   set PERCENT          set LED brightness to PERCENT (0-100)
   on                   set LED to max_brightness
   off                  set LED to 0
+  toggle               toggle the LED between off and max_brightness
   up [PERCENT]         increase by PERCENT (default: --step, 10)
   down [PERCENT]       decrease by PERCENT (default: --step, 10)
 
@@ -38,6 +39,8 @@ Options:
   -d, --device NAME    LED name under /sys/class/leds (default: $A_LED;
                        if unset, the only LED present is used, otherwise one
                        must be chosen from `list`)
+      --keyboard       pick the keyboard-backlight LED (a name containing
+                       kbd and backlight); overrides $A_LED
   -s, --step PERCENT   default step for up/down (default: 10)
   -h, --help           show this help
 
@@ -62,6 +65,8 @@ valid_percent() {
 }
 
 device=${A_LED:-${DISTRO_LED:-}}
+device_explicit=0
+keyboard_led=0
 step=10
 action=
 arg=
@@ -75,7 +80,12 @@ while (($#)); do
 	-d | --device)
 		(($# >= 2)) || die "--device requires a value"
 		device=$2
+		device_explicit=1
 		shift 2
+		;;
+	--keyboard)
+		keyboard_led=1
+		shift
 		;;
 	-s | --step)
 		(($# >= 2)) || die "--step requires a value"
@@ -124,15 +134,35 @@ while IFS= read -r d; do
 done < <(a_list_class leds)
 
 resolve_device() {
-	if [[ -z $device ]]; then
-		case ${#devices[@]} in
-		0) die "no LED devices found under $(a_sysfs_root)/class/leds" ;;
-		1) device=${devices[0]} ;;
-		*)
-			die "multiple LED devices present (${devices[*]}); choose one with --device NAME or A_LED"
-			;;
-		esac
-		return 0
+	if ((keyboard_led && !device_explicit)); then
+		local d lower
+		local -a kbd_matches=() any_kbd=()
+		for d in "${devices[@]}"; do
+			lower=${d,,}
+			if [[ $lower == *kbd*backlight* ]]; then
+				kbd_matches+=("$d")
+			elif [[ $lower == *kbd* ]]; then
+				any_kbd+=("$d")
+			fi
+		done
+		if ((${#kbd_matches[@]} > 0)); then
+			device=${kbd_matches[0]}
+		elif ((${#any_kbd[@]} > 0)); then
+			device=${any_kbd[0]}
+		else
+			die "no keyboard-backlight LED found under $(a_sysfs_root)/class/leds (available: ${devices[*]:-none})"
+		fi
+	else
+		if [[ -z $device ]]; then
+			case ${#devices[@]} in
+			0) die "no LED devices found under $(a_sysfs_root)/class/leds" ;;
+			1) device=${devices[0]} ;;
+			*)
+				die "multiple LED devices present (${devices[*]}); choose one with --device NAME, --keyboard or A_LED"
+				;;
+			esac
+			return 0
+		fi
 	fi
 	if ((${#devices[@]} > 0)); then
 		local d found=0
@@ -194,14 +224,20 @@ set)
 	logind_set_brightness leds "$device" "$target" || exit 1
 	describe "$device" "$target" "$max"
 	;;
-on | off)
+on | off | toggle)
 	resolve_device
 	read_numbers
-	if [[ $action == on ]]; then
-		target=$max
-	else
-		target=0
-	fi
+	case $action in
+	on) target=$max ;;
+	off) target=0 ;;
+	toggle)
+		if ((cur == 0)); then
+			target=$max
+		else
+			target=0
+		fi
+		;;
+	esac
 	logind_set_brightness leds "$device" "$target" || exit 1
 	describe "$device" "$target" "$max"
 	;;

@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# a-media: media-transport key helper for the logged-in session.
+#
+# Uses playerctl (MPRIS) when available, with a busctl MPRIS fallback so the
+# console media keys work without extra desktop tooling. No player => non-zero
+# exit and a short diagnostic.
+
+set -u
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: a-media <command>
+
+Commands:
+  play-pause | toggle    toggle playback on the active MPRIS player
+  play | pause | next | previous | stop
+  status                 show playerctl status (playerctl only)
+
+Uses playerctl when installed; otherwise talks to org.mpris.MediaPlayer2.* on
+the user session bus with busctl. Set A_MEDIA_BACKEND=playerctl|busctl to force
+one backend (legacy DISTRO_MEDIA_BACKEND accepted). Set A_MEDIA_PLAYER to pass
+a player name to playerctl.
+EOF
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+action=${1:-}
+if [[ $action == -h || $action == --help ]]; then
+	usage
+	exit 0
+fi
+[[ -n $action ]] || {
+	usage >&2
+	exit 2
+}
+case $action in
+play-pause | toggle) action=play-pause ;;
+play | pause | next | previous | stop | status) ;;
+*) die "unknown command '$action' (try --help)" ;;
+esac
+
+backend=${A_MEDIA_BACKEND:-${DISTRO_MEDIA_BACKEND:-}}
+if [[ -z $backend ]]; then
+	if command -v playerctl >/dev/null 2>&1; then
+		backend=playerctl
+	elif command -v busctl >/dev/null 2>&1; then
+		backend=busctl
+	else
+		die "no media backend found (install playerctl or busctl)"
+	fi
+fi
+
+case $backend in
+playerctl)
+	command -v playerctl >/dev/null 2>&1 || die "playerctl is not installed"
+	player=${A_MEDIA_PLAYER:-${DISTRO_MEDIA_PLAYER:-}}
+	if [[ -n $player ]]; then
+		exec playerctl --player="$player" "$action"
+	fi
+	exec playerctl "$action"
+	;;
+busctl)
+	command -v busctl >/dev/null 2>&1 || die "busctl is not installed"
+	[[ $action != status ]] || die "status requires playerctl"
+	[[ -n ${DBUS_SESSION_BUS_ADDRESS:-} || -n ${XDG_RUNTIME_DIR:-} ]] ||
+		die "no user D-Bus session (DBUS_SESSION_BUS_ADDRESS/XDG_RUNTIME_DIR unset)"
+	player=
+	while IFS= read -r name; do
+		player=$name
+		break
+	done < <(busctl --user --list --no-legend 2>/dev/null | awk '$1 ~ /^org\.mpris\.MediaPlayer2\./ { print $1; exit }')
+	[[ -n $player ]] || die "no MPRIS media player is running"
+	case $action in
+	play-pause) method=PlayPause ;;
+	play) method=Play ;;
+	pause) method=Pause ;;
+	next) method=Next ;;
+	previous) method=Previous ;;
+	stop) method=Stop ;;
+	esac
+	exec busctl --user call "$player" /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2.Player "$method"
+	;;
+*) die "unsupported media backend '$backend' (use playerctl or busctl)" ;;
+esac

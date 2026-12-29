@@ -146,10 +146,12 @@ cmd_check() {
 		rc=1
 	fi
 	if ((signed == 0)); then
-		warn "repository database is NOT signed (dev/unsigned build; pass --allow-insecure to a-install)"
+		fail "repository database is NOT signed (dev/unsigned build; a-install needs --allow-insecure)"
+		rc=1
 	fi
 	if ((keyring == 0)); then
-		warn "a public keyring missing at $KEYRING_DIR/${KEYRING_NAME}.gpg"
+		fail "a public keyring missing at $KEYRING_DIR/${KEYRING_NAME}.gpg (a-install would refuse the signed repo)"
+		rc=1
 	fi
 
 	printf 'repo: %s\n' "$dir"

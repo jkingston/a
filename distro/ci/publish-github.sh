@@ -221,6 +221,27 @@ for name in "${required_assets[@]}"; do
 done
 stage_asset a-pubkey.asc
 
+# --- cryptographic verification before anything is uploaded --------------------
+# Clients verify the DB/files/packages with the a-keyring package (and the
+# bootstrap key a-pubkey.asc). Refuse to publish if either key does not match
+# the signed assets.
+require_cmds gpg bsdtar
+keyring_tmp="$STAGE_DIR/a-keyring.gpg"
+keyring_pkg=
+for candidate in "$RELEASE_DIR"/a-keyring-*.pkg.tar.zst; do
+	[[ -f $candidate ]] || continue
+	keyring_pkg=$candidate
+	break
+done
+[[ -n $keyring_pkg ]] || die "missing a-keyring package for signature verification"
+extract_keyring_from_pkg "$keyring_pkg" "$keyring_tmp" ||
+	die "could not extract usr/share/pacman/keyrings/a.gpg from $(basename -- "$keyring_pkg")"
+verify_gpg_signed_files "$keyring_tmp" "$RELEASE_DIR/a.db.tar.gz" "$RELEASE_DIR/a.files.tar.gz" ||
+	die "repository database/files are not signed by the key inside a-keyring"
+verify_gpg_signed_files "$PUBKEY_FILE" "$RELEASE_DIR/a.db.tar.gz" "$RELEASE_DIR/a.files.tar.gz" "${pkgs[@]}" ||
+	die "repository or package signatures do not verify under $(basename -- "$PUBKEY_FILE")"
+log "signature verification passed for repository databases and ${#pkgs[@]} package(s)"
+
 # --- optional carry-forward of previous release packages -----------------------
 if ((CARRY_PREV)); then
 	if ((DRY_RUN)); then
@@ -295,6 +316,7 @@ assert_uploadable() {
 	done
 }
 assert_uploadable "${pkg_assets[@]}" "${files_assets[@]}" "${db_assets[@]}" "${key_assets[@]}"
+desired_assets=("${pkg_assets[@]}" "${files_assets[@]}" "${db_assets[@]}" "${key_assets[@]}")
 
 # --- dry run ---------------------------------------------------------------------
 if ((DRY_RUN)); then
@@ -327,6 +349,22 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
 		die "release $TAG in $REPO is already published; refusing to modify it"
 	upload_extra=(--clobber)
 	log "resuming existing draft release $TAG"
+	# Remove assets from an earlier attempt with different filenames so the
+	# published draft contains exactly the staged set.
+	while IFS= read -r existing; do
+		[[ -n $existing ]] || continue
+		keep=0
+		for want in "${desired_assets[@]}"; do
+			if [[ $existing == "$want" ]]; then
+				keep=1
+				break
+			fi
+		done
+		if ((!keep)); then
+			log "removing stale draft asset: $existing"
+			gh release delete-asset "$TAG" "$existing" --repo "$REPO" --yes
+		fi
+	done < <(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)
 else
 	create_args=(release create "$TAG" --repo "$REPO" --draft --title "$TAG")
 	if [[ -n $NOTES_FILE ]]; then

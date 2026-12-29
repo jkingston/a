@@ -112,11 +112,11 @@ else
 	warn "missing executable: /usr/bin/a-appearance (a-themes not installed?)"
 fi
 missing_bins=()
-for bin in a-brightness a-led a-volume a-update; do
+for bin in a-brightness a-led a-volume a-media a-update; do
 	[[ -x /usr/bin/$bin ]] || missing_bins+=("$bin")
 done
 if ((${#missing_bins[@]} == 0)); then
-	ok "a helpers present (a-brightness, a-led, a-volume, a-update)"
+	ok "a helpers present (a-brightness, a-led, a-volume, a-media, a-update)"
 else
 	warn "a helpers missing: ${missing_bins[*]}"
 fi
@@ -186,14 +186,20 @@ fi
 
 if [[ -d /run/systemd/system ]] && have systemctl; then
 	enabled_state=$(systemctl is-enabled a@tty1.service 2>&1) || true
-	if [[ $enabled_state == enabled* ]]; then
+	a_enabled=0
+	[[ $enabled_state == enabled* ]] && a_enabled=1
+	if ((a_enabled)); then
 		ok "a@tty1.service is enabled"
 	else
-		fail "a@tty1.service is not enabled (state: ${enabled_state:-unknown}); run: systemctl enable a@tty1.service"
+		warn "a@tty1.service is not enabled (state: ${enabled_state:-unknown}); enable it to use a on tty1: systemctl enable a@tty1.service"
 	fi
 	getty_state=$(systemctl is-enabled getty@tty1.service 2>&1) || true
 	if [[ $getty_state == enabled* ]]; then
-		fail "getty@tty1.service is enabled and conflicts with a@tty1.service; run: systemctl disable getty@tty1.service"
+		if ((a_enabled)); then
+			fail "getty@tty1.service is enabled and conflicts with a@tty1.service; run: systemctl disable getty@tty1.service"
+		else
+			info "getty@tty1.service is enabled (standard getty; enable a@tty1.service to use a there)"
+		fi
 	else
 		ok "getty@tty1.service is not enabled (state: ${getty_state:-unknown})"
 	fi
@@ -254,12 +260,12 @@ if [[ -d /sys/firmware/efi ]]; then
 	elif [[ -e /boot/EFI/systemd/systemd-bootx64.efi || -e /boot/EFI/BOOT/BOOTX64.EFI ]]; then
 		ok "systemd-boot files present under /boot/EFI"
 	else
-		fail "systemd-boot not found on /boot (run: bootctl --esp-path=/boot install)"
+		warn "systemd-boot not found on /boot (fine when another bootloader such as GRUB is used; the ISO installer writes systemd-boot)"
 	fi
 	if [[ -f /boot/loader/entries/arch.conf ]]; then
 		ok "boot entry /boot/loader/entries/arch.conf present"
 	else
-		warn "missing /boot/loader/entries/arch.conf"
+		warn "missing /boot/loader/entries/arch.conf (expected for ISO-installed systems)"
 	fi
 else
 	info "skipping bootloader check on non-UEFI boot"

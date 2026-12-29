@@ -34,7 +34,7 @@ ISO_VERSION=${A_ISO_VERSION:-${DISTRO_ISO_VERSION:-$VERSION}}
 OUT_DIR=${A_OUT:-${DISTRO_OUT:-$SCRIPT_DIR/out}}
 WORK_BASE=${A_ISO_WORK:-${DISTRO_ISO_WORK:-}}
 ARCH=${A_ARCH:-${DISTRO_ARCH:-x86_64}}
-ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-https://example.invalid/a}}
+ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-https://github.com/jkingston/a/releases/latest/download}}
 SIGN_KEY=${A_SIGN_KEY:-${DISTRO_SIGN_KEY:-${GPGKEY:-}}}
 PUBKEY_FILE=${A_PUBKEY_FILE:-${DISTRO_PUBKEY_FILE:-}}
 KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-${DISTRO_KEY_FINGERPRINT:-}}
@@ -65,6 +65,14 @@ CLOSURE_REQUIRED=(
   a-meta
   dkms
   linux-headers
+  pipewire
+  wireplumber
+  pipewire-pulse
+  pipewire-alsa
+  alsa-utils
+  alsa-ucm-conf
+  playerctl
+  tlp
 )
 CLOSURE_OPTIONAL=(
   broadcom-wl-dkms
@@ -73,6 +81,7 @@ CLOSURE_OPTIONAL=(
   # radeon, realtek, ti). marvell is not part of the meta package.
   linux-firmware
   linux-firmware-marvell
+  sof-firmware
 )
 
 usage() {
@@ -90,7 +99,7 @@ Options:
   --work DIR            work root for ISO scratch files (default: <out>/iso-work)
   --arch ARCH           architecture (default: $A_ARCH or x86_64)
   --online-repo URL     online [a] URL written to the ISO/target config
-                        (default: $A_ONLINE_REPO_URL or https://example.invalid/a)
+                        (default: $A_ONLINE_REPO_URL or https://github.com/jkingston/a/releases/latest/download)
   --skip-repo           reuse an existing repository in <out>/repo/<arch>
   --offline-repo DIR    reuse an existing, already-assembled offline repo dir
                         (contains a.db* and all closure packages)
@@ -247,6 +256,20 @@ else
 fi
 
 # --- 2. offline repository with full install closure ---------------------------
+# Verify a signed offline repository database/files (and our own a packages,
+# when the matching files exist) against a keyring extracted from a-keyring.
+verify_offline_repo() {
+	local dir=$1 keyring=$2 pkg base rc=0
+	verify_gpg_signed_files "$keyring" "$dir/a.db.tar.gz" "$dir/a.files.tar.gz" || rc=1
+	for pkg in "$PUBLISH_DIR"/a-*.pkg.tar.zst; do
+		[[ -e $pkg ]] || continue
+		base=${pkg##*/}
+		[[ -f "$dir/$base" ]] || continue
+		verify_gpg_signed_files "$keyring" "$dir/$base" || rc=1
+	done
+	return "$rc"
+}
+
 prepare_offline_repo() {
 	local offline_dir="$1"
 	local closure_conf="$WORK_DIR/closure-pacman.conf"
@@ -277,6 +300,11 @@ prepare_offline_repo() {
 				[[ -n $keyring_pkg ]] || die "a-keyring package missing from $OFFLINE_REPO_DIR"
 				grep -qx 'usr/share/pacman/keyrings/a.gpg' < <(bsdtar -tf "$keyring_pkg") ||
 					die "a-keyring has no public key (placeholder build) in $OFFLINE_REPO_DIR"
+				local reused_keyring="$WORK_DIR/reused-repo-a.gpg"
+				extract_keyring_from_pkg "$keyring_pkg" "$reused_keyring" ||
+					die "could not extract a.gpg from $keyring_pkg"
+				verify_offline_repo "$OFFLINE_REPO_DIR" "$reused_keyring" ||
+					die "reused offline repository signature verification failed under its embedded a-keyring"
 			fi
 		fi
 		OFFLINE_SOURCE=$OFFLINE_REPO_DIR
@@ -409,6 +437,16 @@ EOF
 				die "failed to sign offline a.files.tar.gz"
 		fi
 		[[ -f "$offline_dir/a.files.sig" ]] || ln -sf a.files.tar.gz.sig "$offline_dir/a.files.sig"
+		# Verify that the signed offline DB/files and built packages really
+		# match the keyring that will be installed by a-keyring in the live
+		# environment (catches a stale/mismatched signing key).
+		local offline_keyring="$WORK_DIR/offline-a.gpg"
+		keyring_pkg=$(compgen -G "$offline_dir/a-keyring-*.pkg.tar.zst" | head -n1 || true)
+		[[ -n $keyring_pkg ]] || die "a-keyring package missing from $offline_dir"
+		extract_keyring_from_pkg "$keyring_pkg" "$offline_keyring" ||
+			die "could not extract a.gpg from $keyring_pkg"
+		verify_offline_repo "$offline_dir" "$offline_keyring" ||
+			die "offline repository signature verification failed under its embedded a-keyring (check A_SIGN_KEY/A_PUBKEY_FILE)"
 	fi
 }
 
@@ -479,6 +517,16 @@ require_cmds mkarchiso xorriso
 if ((EUID != 0)) && ! have sudo; then
 	die "mkarchiso must run as root and sudo is not available"
 fi
+
+# mkarchiso installs packages through the system pacman cache. A previous
+# build with the same [a] version but different package content would leave
+# stale a-* files there, which pacman then rejects as corrupted checksums.
+# Drop only our own cached packages so they are fetched fresh from the staged
+# offline repository.
+while IFS= read -r cache_dir; do
+	[[ -n $cache_dir ]] || continue
+	run_root sh -c 'rm -f -- "$1"/a-*.pkg.tar.zst "$1"/a-*.pkg.tar.zst.sig' sh "$cache_dir" || true
+done < <(pacman-conf --config "$PROFILE/pacman.conf" CacheDir 2>/dev/null || printf '%s\n' /var/cache/pacman/pkg)
 
 log "running mkarchiso (root required; this takes a while)"
 run_root mkarchiso -v -w "$WORK_DIR/mkarchiso" -o "$ISO_OUT_DIR" "$PROFILE"

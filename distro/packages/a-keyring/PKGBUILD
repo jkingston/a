@@ -7,6 +7,7 @@
 #   a-keyring-${pkgver}.tar.gz
 #     a-keyring-${pkgver}/README
 #     a-keyring-${pkgver}/a-pubkey.asc   (optional; public key only)
+#     a-keyring-${pkgver}/a-revoked      (optional; revoked fingerprints)
 #
 # No private key ever belongs in this package or in the repository. When no
 # public key is staged the package still builds (for bootstrap/dev) but only
@@ -53,11 +54,12 @@ package() {
   install -d -m700 "${gnupg}"
   gpg --batch --quiet --homedir "${gnupg}" --import a-pubkey.asc
 
-  # Primary key fingerprints of the staged public key(s).
+  # Primary key fingerprint(s) of the staged public key(s); subkey
+  # fingerprints are never trusted entries.
   local -a fprs=()
   mapfile -t fprs < <(
     gpg --batch --quiet --homedir "${gnupg}" --with-colons --fingerprint \
-      --list-keys | awk -F: '$1 == "fpr" { print $10 }'
+      --list-keys | awk -F: '$1 == "pub" { seen = 1; next } seen && $1 == "fpr" { print $10; seen = 0 }'
   )
   if (( ${#fprs[@]} == 0 )); then
     error "could not extract a primary key fingerprint from a-pubkey.asc"
@@ -74,7 +76,11 @@ package() {
   for fpr in "${fprs[@]}"; do
     printf '%s:4:\n' "${fpr}" >>"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted"
   done
-  : >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
+  if [[ -f a-revoked ]]; then
+    install -m644 a-revoked "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
+  else
+    : >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
+  fi
   chmod 644 "${pkgdir}/usr/share/pacman/keyrings/${_keyname}.gpg" \
     "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted" \
     "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"

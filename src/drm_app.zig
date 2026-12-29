@@ -35,6 +35,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const app_mod = @import("app.zig");
 const core = @import("core/config.zig");
+const system_keys = @import("core/system_keys.zig");
 const core_theme = @import("core/theme.zig");
 const pty_mod = @import("core/pty.zig");
 const ctl = @import("core/control.zig");
@@ -72,7 +73,6 @@ comptime {
 // ---------------------------------------------------------------------------
 
 const blink_period_ms: u64 = 530;
-const poll_interval_ms: i32 = 50;
 const pointer_hide_after_ms: u32 = 1500;
 const autoscroll_interval_ms: u64 = 50;
 const image_cache_grace_frames: u64 = 30;
@@ -701,6 +701,9 @@ const DrmApp = struct {
     session_uid: ?u32 = null,
     lock_user_buf: [64]u8 = undefined,
     lock_user_len: usize = 0,
+    lock_gid: u32 = 0,
+    lock_home_buf: [256]u8 = undefined,
+    lock_home_len: usize = 0,
     lock_cells: std.ArrayListUnmanaged(grid.Cell) = .empty,
     last_activity_ms: u64 = 0,
     dpms_off: bool = false,
@@ -973,7 +976,11 @@ const DrmApp = struct {
         app.last_activity_ms = nowMs();
         app.login_started_ms = app.last_activity_ms;
         if (login_mode) {
-            app.publishControlPts();
+            if (app.have_server) {
+                app.publishControlPts();
+            } else {
+                app.removeControlPts();
+            }
             app.feedIssue();
         } else {
             const uid = std.c.getuid();
@@ -1027,7 +1034,7 @@ const DrmApp = struct {
     }
 
     fn removeControlPts(self: *DrmApp) void {
-        if (!self.login_mode or !self.have_server or self.vt_name_len == 0) return;
+        if (!self.login_mode or self.vt_name_len == 0) return;
         var path_buf: [64]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "/run/a/{s}.pts", .{self.vtName()}) catch return;
         std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
@@ -1492,6 +1499,65 @@ const DrmApp = struct {
         }
     }
 
+    fn earlierDeadline(current: ?u64, candidate: u64) ?u64 {
+        if (candidate == 0) return current;
+        return if (current) |c| @min(c, candidate) else candidate;
+    }
+
+    fn cursorBlinkActive(self: *const DrmApp) bool {
+        return self.active and !self.locked and !self.dpms_off and !self.sleeping and
+            self.vt_snap.cursor.blinking and self.vt_snap.cursor.visible;
+    }
+
+    /// Next timer deadline in the monotonic millisecond clock, or null when
+    /// the loop may sleep until an fd/signal event arrives. This lets the
+    /// idle console stay fully asleep between events (no 20 Hz polling).
+    fn nextWakeMs(self: *DrmApp, now: u64) ?u64 {
+        var next: ?u64 = null;
+        if (self.child_exited and self.login_mode and self.respawn_at_ms != 0) {
+            next = earlierDeadline(next, self.respawn_at_ms);
+        }
+        if (self.pty_eof and !self.child_exited) next = earlierDeadline(next, now +| 50);
+        if (self.repeat_key) |r| next = earlierDeadline(next, r.next_ms);
+        if (self.dirty and self.active and !self.dpms_off and !self.sleeping) {
+            // A frame queued by startup, PTY output, input or a VT switch must
+            // be drawn before sleeping; otherwise the initial login screen (or
+            // the last key echo) could stay unpainted until the next event.
+            if (self.render_retry_ms <= now) return now;
+            next = earlierDeadline(next, self.render_retry_ms);
+        }
+        if (self.active and self.pointer.autoScroll() != null and self.autoscroll_next_ms != 0) {
+            next = earlierDeadline(next, self.autoscroll_next_ms);
+        }
+        if (self.pointer.cursor.nextDeadlineMs()) |deadline| next = earlierDeadline(next, deadline);
+        if (self.cursorBlinkActive()) {
+            next = earlierDeadline(next, if (self.blink_next_ms != 0) self.blink_next_ms else now +| blink_period_ms);
+        }
+        if (self.last_activity_ms != 0 and !self.sleeping) {
+            const ccfg = &self.cfg.console;
+            if (self.login_mode and ccfg.lock_timeout > 0 and !self.locked and self.canLock()) {
+                next = earlierDeadline(next, self.last_activity_ms +| @as(u64, ccfg.lock_timeout) * 1000);
+            }
+            if (ccfg.dpms_timeout > 0 and !self.dpms_off and !self.dpms_blank_attempted) {
+                next = earlierDeadline(next, self.last_activity_ms +| @as(u64, ccfg.dpms_timeout) * 1000);
+            }
+        }
+        if (!self.logind.isActive() and self.logind_retry_ms != 0) {
+            next = earlierDeadline(next, self.logind_retry_ms);
+        }
+        if (self.logind.isActive() and self.sleep_inhibitor_fd < 0 and !self.sleeping and self.inhibit_retry_ms != 0) {
+            next = earlierDeadline(next, self.inhibit_retry_ms);
+        }
+        return next;
+    }
+
+    fn pollTimeoutMs(self: *DrmApp, now: u64) i32 {
+        const deadline = self.nextWakeMs(now) orelse return -1;
+        if (deadline <= now) return 0;
+        const delta = @min(deadline - now, 86_400_000);
+        return @intCast(delta);
+    }
+
     fn loop(self: *DrmApp) !void {
         log("seat {s} ({s}); control socket {s}", .{
             self.session.seatName(),
@@ -1555,13 +1621,28 @@ const DrmApp = struct {
                 n += 1;
             }
 
-            const rc = posix.poll(fds[0..n], poll_interval_ms) catch |err| switch (err) {
+            const timeout_ms = self.pollTimeoutMs(nowMs());
+            var ts: posix.timespec = undefined;
+            var timeout_ptr: ?*const posix.timespec = null;
+            if (timeout_ms >= 0) {
+                const ms: i64 = timeout_ms;
+                ts = .{
+                    .sec = @intCast(@divTrunc(ms, 1000)),
+                    .nsec = @intCast(@mod(ms, 1000) * std.time.ns_per_ms),
+                };
+                timeout_ptr = &ts;
+            }
+            var rc: usize = 0;
+            if (posix.ppoll(fds[0..n], timeout_ptr, null)) |ready| {
+                rc = ready;
+            } else |err| switch (err) {
+                error.SignalInterrupt => {},
                 error.SystemResources => {
                     std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
                     continue;
                 },
                 else => continue,
-            };
+            }
 
             // Seat events first: enable/disable callbacks may change `active`.
             if (sess_idx) |i| {
@@ -1648,32 +1729,44 @@ const DrmApp = struct {
                 self.blankDisplay();
             }
         }
-        // Cursor blink: toggle the phase; only redraw when the terminal's
-        // cursor actually blinks.
-        if (now >= self.blink_next_ms) {
-            self.blink_next_ms = now + blink_period_ms;
-            self.blink_on = !self.blink_on;
-            if (self.vt_snap.cursor.blinking and self.vt_snap.cursor.visible) self.dirty = true;
+        // Cursor blink: only run the blink timer while a blinking cursor is
+        // actually visible (never locked, DPMS-off or suspended), so an idle
+        // screen can sleep between events.
+        if (self.cursorBlinkActive()) {
+            if (self.blink_next_ms == 0) self.blink_next_ms = now + blink_period_ms;
+            if (now >= self.blink_next_ms) {
+                self.blink_next_ms = now + blink_period_ms;
+                self.blink_on = !self.blink_on;
+                self.dirty = true;
+            }
+        } else {
+            self.blink_next_ms = 0;
+            self.blink_on = true;
         }
 
-        // Software key autorepeat.
+        // Software key autorepeat (normal keys and repeatable hardware keys).
         if (self.repeat_key) |*r| {
             if (now >= r.next_ms) {
-                var consumed = false;
-                if (self.kbd) |*kbd| {
-                    const kev = kbd.processKey(r.code, .pressed);
-                    self.pointer_mods = toPointerMods(kev.mods);
-                    if (!kev.composing and self.handleKeybinding(&kev)) {
-                        consumed = true;
-                    } else {
-                        self.encodeKey(&kev, .repeat);
-                        self.stats.keys += 1;
+                if (system_keys.actionForEvdev(r.code)) |action| {
+                    self.performSystemAction(action);
+                    r.next_ms = now + r.interval_ms;
+                } else {
+                    var consumed = false;
+                    if (self.kbd) |*kbd| {
+                        const kev = kbd.processKey(r.code, .pressed);
+                        self.pointer_mods = toPointerMods(kev.mods);
+                        if (!kev.composing and self.handleKeybinding(&kev)) {
+                            consumed = true;
+                        } else {
+                            self.encodeKey(&kev, .repeat);
+                            self.stats.keys += 1;
+                        }
                     }
-                }
-                if (consumed) {
-                    self.repeat_key = null;
-                } else if (self.repeat_key) |*rr| {
-                    rr.next_ms = now + rr.interval_ms;
+                    if (consumed) {
+                        self.repeat_key = null;
+                    } else if (self.repeat_key) |*rr| {
+                        rr.next_ms = now + rr.interval_ms;
+                    }
                 }
             }
         }
@@ -1841,9 +1934,11 @@ const DrmApp = struct {
         var old_pty = self.pty;
         self.term = new_term;
         self.pty = new_pty;
+        // Publish the new PTY mapping before closing the old PTY (whose pts
+        // number the kernel may immediately reuse for another process).
+        self.publishControlPts();
         old_term.deinit();
         old_pty.deinit();
-        self.publishControlPts();
 
         // The previous login session is gone: clear its identity and any
         // lock state before showing the fresh login prompt.
@@ -2262,6 +2357,8 @@ const DrmApp = struct {
     /// falling back to an unrelated account.
     fn resolveLockUserFromUid(self: *DrmApp, uid: u32) void {
         self.lock_user_len = 0;
+        self.lock_gid = 0;
+        self.lock_home_len = 0;
         var pwd: csys.struct_passwd = undefined;
         var result: ?*csys.struct_passwd = null;
         var buf: [4096]u8 = undefined;
@@ -2271,6 +2368,14 @@ const DrmApp = struct {
         if (name.len == 0 or name.len > self.lock_user_buf.len) return;
         @memcpy(self.lock_user_buf[0..name.len], name);
         self.lock_user_len = name.len;
+        self.lock_gid = pwd.pw_gid;
+        if (pwd.pw_dir) |dir_ptr| {
+            const home = std.mem.span(@as([*:0]const u8, @ptrCast(dir_ptr)));
+            if (home.len > 0 and home.len <= self.lock_home_buf.len) {
+                @memcpy(self.lock_home_buf[0..home.len], home);
+                self.lock_home_len = home.len;
+            }
+        }
     }
 
     fn copyLockUserName(self: *DrmApp, name: []const u8) void {
@@ -2290,12 +2395,10 @@ const DrmApp = struct {
             return false;
         }
         self.session_uid = info.uid;
-        if (info.name.slice().len != 0) {
+        self.resolveLockUserFromUid(info.uid);
+        if (self.lock_user_len == 0 and info.name.slice().len != 0) {
             self.copyLockUserName(info.name.slice());
-        } else {
-            self.resolveLockUserFromUid(info.uid);
         }
-        if (self.lock_user_len == 0) self.resolveLockUserFromUid(info.uid);
         self.setSocketOwner(info.uid);
         self.syncLockedHint();
         log("login session {s} for {s} (uid {d})", .{ self.sessionPath(), self.lock_user_buf[0..self.lock_user_len], info.uid });
@@ -2829,6 +2932,97 @@ const DrmApp = struct {
     // Input: keyboard
     // -----------------------------------------------------------------------
 
+    fn performSystemAction(self: *DrmApp, action: system_keys.Action) void {
+        const inv = system_keys.invocation(action);
+        self.runSystemHelper(inv.program, inv.args);
+    }
+
+    /// Run an a-* hardware helper in the logged-in user's session context.
+    /// In `--login` mode the daemon is root, so use `setpriv` to drop to the
+    /// authenticated user (with their supplementary groups) and provide the
+    /// session environment needed by logind/PipeWire/MPRIS.
+    fn runSystemHelper(self: *DrmApp, program: []const u8, args: []const []const u8) void {
+        if (args.len > 6) return;
+        var argv_buf: [16][]const u8 = undefined;
+        var argc: usize = 0;
+        var env = std.process.Environ.Map.init(self.gpa);
+        defer env.deinit();
+        var env_ptr: ?*const std.process.Environ.Map = null;
+
+        if (self.login_mode) {
+            const uid = self.session_uid orelse {
+                self.logThrottled("system key ignored: no active login session", .{});
+                return;
+            };
+            if (self.lock_user_len == 0) {
+                self.logThrottled("system key ignored: cannot resolve session user", .{});
+                return;
+            }
+            var uid_buf: [16]u8 = undefined;
+            var gid_buf: [16]u8 = undefined;
+            var runtime_buf: [64]u8 = undefined;
+            var bus_buf: [128]u8 = undefined;
+            const uid_s = std.fmt.bufPrint(&uid_buf, "{d}", .{uid}) catch return;
+            const gid_s = std.fmt.bufPrint(&gid_buf, "{d}", .{self.lock_gid}) catch return;
+            const runtime = std.fmt.bufPrint(&runtime_buf, "/run/user/{d}", .{uid}) catch return;
+            const bus = std.fmt.bufPrint(&bus_buf, "unix:path=/run/user/{d}/bus", .{uid}) catch return;
+            const user = self.lock_user_buf[0..self.lock_user_len];
+
+            env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin") catch return;
+            env.put("USER", user) catch return;
+            env.put("LOGNAME", user) catch return;
+            if (self.lock_home_len > 0) env.put("HOME", self.lock_home_buf[0..self.lock_home_len]) catch return;
+            env.put("XDG_RUNTIME_DIR", runtime) catch return;
+            env.put("DBUS_SESSION_BUS_ADDRESS", bus) catch return;
+            if (self.session_path_len > 0) env.put("A_SESSION_PATH", self.sessionPath()) catch return;
+            env_ptr = &env;
+
+            argv_buf[argc] = "/usr/bin/setpriv";
+            argc += 1;
+            argv_buf[argc] = "--reuid";
+            argc += 1;
+            argv_buf[argc] = uid_s;
+            argc += 1;
+            argv_buf[argc] = "--regid";
+            argc += 1;
+            argv_buf[argc] = gid_s;
+            argc += 1;
+            argv_buf[argc] = "--init-groups";
+            argc += 1;
+            argv_buf[argc] = "--";
+            argc += 1;
+        }
+        argv_buf[argc] = program;
+        argc += 1;
+        for (args) |arg| {
+            argv_buf[argc] = arg;
+            argc += 1;
+        }
+
+        const result = std.process.run(self.gpa, self.io, .{
+            .argv = argv_buf[0..argc],
+            .environ_map = env_ptr,
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(1500), .clock = .awake } },
+        }) catch |err| {
+            self.logThrottled("system helper {s} failed to run ({s})", .{ program, @errorName(err) });
+            return;
+        };
+        defer {
+            self.gpa.free(result.stdout);
+            self.gpa.free(result.stderr);
+        }
+        if (!result.term.success()) {
+            const detail = std.mem.trim(u8, result.stderr, " \t\r\n");
+            if (detail.len > 0) {
+                self.logThrottled("system helper {s} failed: {s}", .{ program, detail[0..@min(detail.len, 160)] });
+            } else {
+                self.logThrottled("system helper {s} failed ({t})", .{ program, result.term });
+            }
+        }
+    }
+
     fn handleKey(self: *DrmApp, ev: li.KeyEvent, now_ms: u64) void {
         const kbd = if (self.kbd) |*k| k else return;
         const kev = kbd.processKey(ev.key_code, if (ev.pressed) .pressed else .released);
@@ -2852,6 +3046,28 @@ const DrmApp = struct {
                 self.consumed_keys[slot] = true;
                 return;
             }
+        }
+
+        // Hardware/system keys (brightness, keyboard backlight, volume,
+        // microphone mute, media transport) are handled by a itself and never
+        // forwarded to the PTY. They work on the lock screen too.
+        if (system_keys.actionForEvdev(ev.key_code)) |action| {
+            if (ev.pressed) {
+                self.performSystemAction(action);
+                const inv = system_keys.invocation(action);
+                if (inv.repeatable) {
+                    self.repeat_key = .{
+                        .code = ev.key_code,
+                        .next_ms = now_ms + self.cfg.keyboard.repeat_delay_ms,
+                        .interval_ms = self.cfg.keyboard.repeat_interval_ms,
+                    };
+                } else if (self.repeat_key) |r| {
+                    if (r.code == ev.key_code) self.repeat_key = null;
+                }
+            } else if (self.repeat_key) |r| {
+                if (r.code == ev.key_code) self.repeat_key = null;
+            }
+            return;
         }
 
         if (self.locked) {

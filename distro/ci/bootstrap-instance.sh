@@ -155,7 +155,15 @@ if [[ $KEY_SOURCE =~ ^https?:// ]]; then
 	key_file="$WORK_DIR/a-pubkey.asc"
 	require_cmds curl gpg
 	log "downloading public key: $KEY_SOURCE"
-	run curl -fsSL --proto '=https' --tlsv1.2 -o "$key_file" "$KEY_SOURCE"
+	if [[ $KEY_SOURCE == https://* ]]; then
+		run curl -fsSL --proto '=https' --tlsv1.2 -o "$key_file" "$KEY_SOURCE"
+	else
+		warn "fetching the repository key over plain HTTP is insecure: $KEY_SOURCE"
+		run curl -fsSL --proto '=http,https' -o "$key_file" "$KEY_SOURCE"
+	fi
+elif [[ $KEY_SOURCE == file://* ]]; then
+	key_file=${KEY_SOURCE#file://}
+	[[ -r $key_file ]] || die "public key file not readable: $key_file (from $KEY_SOURCE)"
 else
 	[[ -r $KEY_SOURCE ]] || die "public key file not readable: $KEY_SOURCE"
 	key_file=$KEY_SOURCE

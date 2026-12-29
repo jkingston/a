@@ -22,7 +22,7 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/jkingston/a"
 # Custom SPDX ref until the project LICENSE exists (see distro/README.md).
 license=('LicenseRef-a')
-depends=('a' 'a-base')
+depends=('a')
 makedepends=('zig' 'mise')
 optdepends=(
   'tmux: tmux theme template target'
