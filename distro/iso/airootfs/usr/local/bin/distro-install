@@ -685,22 +685,24 @@ prompt_configuration() {
 	fi
 
 	if [[ -z $USER_NAME ]]; then
-		if ((ASSUME_YES)); then
+		if ((DRY_RUN)); then
+			USER_NAME=distro
+		elif ((ASSUME_YES)); then
 			die "--user is required with --yes"
+		else
+			local uname
+			read -r -p "Username [distro]: " uname || die "no username given"
+			USER_NAME=${uname:-distro}
 		fi
-		local uname
-		read -r -p "Username [distro]: " uname || die "no username given"
-		USER_NAME=${uname:-distro}
 	fi
 	[[ $USER_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username '$USER_NAME'"
 	[[ $USER_NAME != root ]] || die "refusing to create the unprivileged user as 'root'"
 
 	if [[ -z $USER_PASSWORD ]]; then
-		if ((ASSUME_YES)); then
-			if ((!DRY_RUN)); then
-				die "--password (or DISTRO_USER_PASSWORD) is required with --yes"
-			fi
+		if ((DRY_RUN)); then
 			USER_PASSWORD="<dry-run-unset>"
+		elif ((ASSUME_YES)); then
+			die "--password (or DISTRO_USER_PASSWORD) is required with --yes"
 		else
 			local p1 p2
 			read -r -s -p "Password for $USER_NAME: " p1 || die "no password given"
@@ -887,6 +889,13 @@ write_fstab() {
 
 write_online_repo_config() {
 	local server
+	case $ONLINE_REPO_URL in
+	http://* | https://* | file://*) ;;
+	*) die "invalid online repository URL (must be http://, https:// or file://): '$ONLINE_REPO_URL'" ;;
+	esac
+	if [[ $ONLINE_REPO_URL == *[[:space:]]* ]]; then
+		die "invalid online repository URL (whitespace is not allowed)"
+	fi
 	if [[ $ONLINE_REPO_URL == *'$arch'* ]]; then
 		server=$ONLINE_REPO_URL
 	else

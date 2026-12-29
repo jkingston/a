@@ -860,7 +860,7 @@ fn clampTo(v: f32, lo: f32, hi: f32) f32 {
 fn firstButton(mask: u16) ?Button {
     var i: u4 = 0;
     while (i < 8) : (i += 1) {
-        if ((mask & (@as(u16, 1) << i)) != 0) return @fromBackingInt(@intCast(@as(u8, @intCast(i))));
+        if ((mask & (@as(u16, 1) << i)) != 0) return @fromBackingInt(@intCast(i));
     }
     return null;
 }

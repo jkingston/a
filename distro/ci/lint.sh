@@ -38,23 +38,43 @@ shell_files=(
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
 terminfo="$DISTRO_DIR/packages/a/xterm-a.terminfo"
 
-# --- bash -n -----------------------------------------------------------------
+# --- shell syntax + shellcheck per dialect -------------------------------------
+shell_dialect() {
+	case $(head -n1 "$1" 2>/dev/null || true) in
+	'#!/bin/sh' | *' sh') printf 'sh\n' ;;
+	*) printf 'bash\n' ;;
+	esac
+}
 for f in "${shell_files[@]}" "${pkgbuilds[@]}"; do
 	[[ -f $f ]] || continue
-	if bash -n "$f" 2>"$TMP/err"; then
-		pass "bash -n ${f#"$DISTRO_DIR"/}"
+	dialect=$(shell_dialect "$f")
+	# PKGBUILDs and .install files have no shebang; makepkg always runs them with bash.
+	if [[ $f == *PKGBUILD || $f == *.install ]]; then dialect=bash; fi
+	if [[ $dialect == sh ]]; then
+		checker=false
+		if command -v sh >/dev/null 2>&1; then checker=true; fi
+		if $checker && sh -n "$f" 2>"$TMP/err"; then
+			pass "sh -n ${f#"$DISTRO_DIR"/}"
+		else
+			fail "sh -n ${f#"$DISTRO_DIR"/}: $(cat "$TMP/err")"
+		fi
 	else
-		fail "bash -n ${f#"$DISTRO_DIR"/}: $(cat "$TMP/err")"
+		if bash -n "$f" 2>"$TMP/err"; then
+			pass "bash -n ${f#"$DISTRO_DIR"/}"
+		else
+			fail "bash -n ${f#"$DISTRO_DIR"/}: $(cat "$TMP/err")"
+		fi
 	fi
 done
 
-# --- shellcheck ----------------------------------------------------------------
 if have shellcheck; then
 	for f in "${shell_files[@]}" "${pkgbuilds[@]}"; do
 		[[ -f $f ]] || continue
+		dialect=$(shell_dialect "$f")
+		if [[ $f == *PKGBUILD || $f == *.install ]]; then dialect=bash; fi
 		# PKGBUILDs: makepkg runtime variables/functions are not visible to shellcheck.
 		if [[ $f == *PKGBUILD ]]; then
-			if shellcheck --shell=bash --external-sources --severity=warning \
+			if shellcheck --shell="$dialect" --external-sources --severity=warning \
 				-e SC2034,SC2154,SC1091 "$f" >"$TMP/err" 2>&1; then
 				pass "shellcheck ${f#"$DISTRO_DIR"/}"
 			else
@@ -62,7 +82,7 @@ if have shellcheck; then
 				sed 's/^/    /' "$TMP/err" >&2
 			fi
 		else
-			if shellcheck --shell=bash --external-sources --severity=warning "$f" >"$TMP/err" 2>&1; then
+			if shellcheck --shell="$dialect" --external-sources --severity=warning "$f" >"$TMP/err" 2>&1; then
 				pass "shellcheck ${f#"$DISTRO_DIR"/}"
 			else
 				fail "shellcheck ${f#"$DISTRO_DIR"/}"
@@ -116,6 +136,14 @@ for unit in "$DISTRO_DIR"/system/*.service "$DISTRO_DIR"/system/*.preset \
 			fail "drop-in missing [Service]: ${unit#"$DISTRO_DIR"/}"
 		fi
 		;;
+	*.preset)
+		bad_preset=$(grep -Ev '^[[:space:]]*(#|$)' "$unit" | grep -Ev '^[[:space:]]*(enable|disable|mask|unmask|ignore|revert)[[:space:]]+[^[:space:]]+' || true)
+		if [[ -n $bad_preset ]]; then
+			fail "preset has invalid directive: ${unit#"$DISTRO_DIR"/}: $bad_preset"
+		else
+			pass "preset directives ${unit#"$DISTRO_DIR"/}"
+		fi
+		;;
 	esac
 done
 
@@ -126,6 +154,7 @@ required_profile_files=(
 	profiledef.sh packages.x86_64 pacman.conf
 	airootfs/etc/pacman.conf
 	airootfs/etc/pacman.d/distro.conf
+	airootfs/etc/mkinitcpio.conf.d/archiso.conf
 	airootfs/usr/local/bin/distro-install
 	airootfs/usr/local/bin/distro-offline-repo
 	airootfs/etc/systemd/system/distro-live-init.service
@@ -177,6 +206,19 @@ if [[ -f $profile ]]; then
 	fi
 fi
 
+if [[ -L "$ISO_DIR/airootfs/etc/systemd/system/systemd-firstboot.service" ]] &&
+	[[ "$(readlink "$ISO_DIR/airootfs/etc/systemd/system/systemd-firstboot.service")" == /dev/null ]]; then
+	pass "live environment masks systemd-firstboot (unattended console)"
+else
+	fail "live environment should mask systemd-firstboot.service"
+fi
+
+if grep -Eq '^HOOKS=.*\barchiso\b' "$ISO_DIR/airootfs/etc/mkinitcpio.conf.d/archiso.conf" 2>/dev/null; then
+	pass "live initramfs includes the archiso hook"
+else
+	fail "live initramfs mkinitcpio drop-in lacks the archiso hook"
+fi
+
 if [[ -f $ISO_DIR/packages.x86_64 ]]; then
 	pkgs=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$ISO_DIR/packages.x86_64" | sed '/^$/d')
 	for need in mkinitcpio mkinitcpio-archiso syslinux linux a distro-base distro-keyring networkmanager iwd arch-install-scripts; do
@@ -212,6 +254,29 @@ if [[ -L $ISO_DIR/airootfs/etc/systemd/system/multi-user.target.wants/distro-liv
 	pass "distro-live-init.service enabled in live airootfs"
 else
 	fail "distro-live-init.service is not enabled (symlink missing)"
+fi
+
+# --- distro-appearance compile/tests (when a compatible Zig is available) -----------
+zig_cmd=()
+if command -v mise >/dev/null 2>&1; then
+	zig_cmd=(mise exec -- zig)
+elif command -v zig >/dev/null 2>&1; then
+	zig_v=$(zig version 2>/dev/null || true)
+	if [[ $zig_v == 0.17.* ]]; then zig_cmd=(zig); fi
+fi
+if ((${#zig_cmd[@]} > 0)); then
+	if (cd "$DISTRO_DIR/appearance" && "${zig_cmd[@]}" build test >"$TMP/err" 2>&1); then
+		pass "distro-appearance builds and tests (${zig_cmd[*]})"
+	else
+		fail "distro-appearance build/test failed:"
+		sed 's/^/    /' "$TMP/err" >&2
+	fi
+	if [[ ! -f "$DISTRO_DIR/packages/distro-themes/PKGBUILD" ]] ||
+		grep -q '^arch=('"'"'any'"'"')' "$DISTRO_DIR/packages/distro-themes/PKGBUILD"; then
+		fail "distro-themes PKGBUILD must not declare arch=('any') (it ships a compiled binary)"
+	fi
+else
+	skip "no compatible zig/mise for distro-appearance build check"
 fi
 
 # --- repo-add / keyring placeholder guard ------------------------------------------

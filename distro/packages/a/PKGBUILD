@@ -51,16 +51,21 @@ sha256sums=('SKIP')
 backup=('etc/skel/.config/a/config.toml')
 
 _zig() {
-  # Prefer the system zig when available, otherwise use the mise-pinned
-  # toolchain from mise.toml (mise exec -- zig ...). Set A_FORCE_MISE=1 to
-  # force mise even when a system zig exists (e.g. distro zig too old for
-  # build.zig.zon's minimum_zig_version).
+  # Prefer a system zig that satisfies build.zig.zon's minimum_zig_version
+  # (0.17.0); otherwise use the mise-pinned toolchain from mise.toml.
+  # A_FORCE_MISE=1 forces mise even when a compatible system zig exists.
+  local min=0.17.0 v
   if [[ ${A_FORCE_MISE:-0} != 1 ]] && command -v zig >/dev/null 2>&1; then
-    zig "$@"
-  elif command -v mise >/dev/null 2>&1; then
+    v=$(zig version 2>/dev/null || true)
+    if [[ $v == 0.17.* ]] || { [[ -n $v ]] && [[ $(printf '%s\n%s\n' "$min" "$v" | sort -V | head -n1) == "$min" ]]; }; then
+      zig "$@"
+      return $?
+    fi
+  fi
+  if command -v mise >/dev/null 2>&1; then
     mise exec -- zig "$@"
   else
-    error "neither zig nor mise is available; install makedepends"
+    error "neither zig >= $min nor mise is available; install makedepends"
     return 1
   fi
 }

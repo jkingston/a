@@ -42,8 +42,8 @@ pub const usage =
     \\
     \\Commands:
     \\  mode        Set the appearance mode. `auto` follows the local clock
-    \\              (light 07:00-19:00) until the portal backend lands. `toggle`
-    \\              flips the currently effective appearance explicitly.
+    \\              (light 07:00-19:00). `toggle` flips the currently effective
+    \\              appearance explicitly.
     \\  family list List catalog families and themes (user overrides shadow
     \\              system themes with the same meta.id).
     \\  family set  Select a family and apply. Fails if the family is unknown.

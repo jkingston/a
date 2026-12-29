@@ -201,7 +201,6 @@ else
 fi
 if [[ -n $SIGN_KEY ]]; then
 	require_cmds repo-add gpg
-	have repo-add || true
 else
 	warn "no signing key configured (DISTRO_SIGN_KEY / --sign-key); repository database will be UNSIGNED"
 fi
@@ -253,6 +252,21 @@ if [[ -n $work_pubkey ]] && have gpg; then
 		KEY_FINGERPRINT=$derived
 	elif [[ -n $derived && $derived != "$KEY_FINGERPRINT" ]]; then
 		die "public key fingerprint $derived does not match expected $KEY_FINGERPRINT"
+	fi
+fi
+if [[ -n $SIGN_KEY && -n $work_pubkey ]] && have gpg; then
+	signer_primary=$(
+		gpg --batch --with-colons --list-keys "$SIGN_KEY" 2>/dev/null |
+			awk -F: '$1 == "fpr" { print $10; exit }'
+	) || signer_primary=
+	pubkey_primary=$(
+		gpg --batch --with-colons --show-keys "$work_pubkey" 2>/dev/null |
+			awk -F: '$1 == "fpr" { print $10; exit }'
+	) || pubkey_primary=
+	if [[ -z $signer_primary || -z $pubkey_primary ]]; then
+		die "cannot resolve signing key '$SIGN_KEY' or public key '$work_pubkey' in GnuPG"
+	elif [[ $signer_primary != "$pubkey_primary" ]]; then
+		die "public key (primary $pubkey_primary) does not match signing key '$SIGN_KEY' (primary $signer_primary)"
 	fi
 fi
 if [[ -z $work_pubkey ]]; then
@@ -320,6 +334,8 @@ stage_package() {
 				--exclude=zig-out --exclude=.zig-cache --exclude=zig-cache \
 				-cf - . | tar -C "$tarroot/appearance" -xf -
 		fi
+		# mise-pinned Zig fallback (same as the `a` package).
+		[[ -e "$REPO_ROOT/mise.toml" ]] && cp -a -- "$REPO_ROOT/mise.toml" "$tarroot/mise.toml"
 		;;
 	*)
 		die "no staging rule for package '$pkg'"

@@ -1,4 +1,4 @@
-//! Time helpers for `mode = "auto"` (portal backend deferred, see portal.zig).
+//! Time helpers for `mode = "auto"` (local clock schedule).
 //!
 //! Auto schedule: light from 07:00 (inclusive) to 19:00 (exclusive) local
 //! time, dark otherwise. Local time comes from TZif data: `$TZ` (an absolute
@@ -91,7 +91,7 @@ fn localOffset(io: Io, allocator: std.mem.Allocator, unix_secs: i64, tz_env: ?[]
     return chosen.?.offset;
 }
 
-/// Exposed for tests and future portal integration.
+/// Exposed for tests and timezone handling.
 pub fn localOffsetForTest(io: Io, allocator: std.mem.Allocator, unix_secs: i64, tz_env: ?[]const u8) ?i64 {
     return localOffset(io, allocator, unix_secs, tz_env);
 }

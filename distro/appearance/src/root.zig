@@ -16,7 +16,6 @@ pub const manifest = @import("manifest.zig");
 pub const state = @import("state.zig");
 pub const btop_conf = @import("btop_conf.zig");
 pub const clock = @import("clock.zig");
-pub const portal = @import("portal.zig");
 pub const control = @import("control.zig");
 pub const shell_theme = @import("shell_theme.zig");
 pub const compile = @import("compile.zig");
@@ -35,7 +34,6 @@ test {
     _ = state;
     _ = btop_conf;
     _ = clock;
-    _ = portal;
     _ = control;
     _ = shell_theme;
     _ = compile;

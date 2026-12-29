@@ -796,6 +796,12 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqualStrings("", from_text.shell.command);
     try testing.expect(!from_text.shell.login);
     try testing.expectEqual(@as(usize, 0), from_text.keybindings.count());
+    try testing.expectEqualStrings("", from_text.keyboard.model);
+    try testing.expectEqualStrings("", from_text.keyboard.layout);
+    try testing.expectEqualStrings("", from_text.keyboard.variant);
+    try testing.expectEqualStrings("", from_text.keyboard.options);
+    try testing.expectEqual(@as(u32, 500), from_text.keyboard.repeat_delay_ms);
+    try testing.expectEqual(@as(u32, 33), from_text.keyboard.repeat_interval_ms);
 }
 
 test "parse overrides defaults and keeps unspecified values" {
@@ -917,6 +923,19 @@ test "XDG config discovery and fallback" {
     var env4 = try TestEnv.init(&.{});
     defer env4.deinit();
     try testing.expectError(error.HomeNotSet, configPath(testing.allocator, env4.environ()));
+}
+
+test "shipped distro config parses and validates" {
+    const io = testing.io;
+    const text = std.Io.Dir.cwd().readFileAlloc(io, "distro/packages/a/config.toml", testing.allocator, .limited(max_config_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer testing.allocator.free(text);
+    var cfg = try Config.parse(testing.allocator, text);
+    defer cfg.deinit();
+    try cfg.validate();
+    try testing.expectEqualStrings("", cfg.keyboard.layout);
 }
 
 test "load, seedDefault and reload roundtrip" {

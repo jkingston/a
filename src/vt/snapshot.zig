@@ -407,6 +407,19 @@ pub const Snapshot = struct {
         var rows_iter = src.rows_iter;
         var cells_iter = src.cells_iter;
         var images_iter = src.images_iter;
+        // If any getter or allocation fails midway, publish an empty snapshot
+        // instead of leaving new dimensions with a partially-filled cell
+        // array. Reusing the capacities is preserved.
+        errdefer {
+            self.cols = 0;
+            self.rows = 0;
+            self.dirty = .none;
+            self.dirty_rows.clearRetainingCapacity();
+            self.cells.clearRetainingCapacity();
+            self.graphemes.clearRetainingCapacity();
+            self.images.clearRetainingCapacity();
+            self.cursor = .{};
+        }
         // Keep allocations, reset contents.
         self.dirty_rows.clearRetainingCapacity();
         self.cells.clearRetainingCapacity();

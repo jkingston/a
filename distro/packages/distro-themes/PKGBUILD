@@ -32,12 +32,20 @@ source=("distro-themes-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 _zig() {
+  # Prefer a compatible system zig (>= 0.17.0); otherwise use the pinned
+  # mise toolchain staged from the repo's mise.toml.
+  local min=0.17.0 v
   if [[ ${A_FORCE_MISE:-0} != 1 ]] && command -v zig >/dev/null 2>&1; then
-    zig "$@"
-  elif command -v mise >/dev/null 2>&1; then
+    v=$(zig version 2>/dev/null || true)
+    if [[ $v == 0.17.* ]] || { [[ -n $v ]] && [[ $(printf '%s\n%s\n' "$min" "$v" | sort -V | head -n1) == "$min" ]]; }; then
+      zig "$@"
+      return $?
+    fi
+  fi
+  if command -v mise >/dev/null 2>&1; then
     mise exec -- zig "$@"
   else
-    error "neither zig nor mise is available; install makedepends"
+    error "neither zig >= $min nor mise is available; install makedepends"
     return 1
   fi
 }
@@ -55,17 +63,38 @@ build() {
   rm -rf -- "${genroot}"
   mkdir -p "${genroot}/config" "${genroot}/data" "${genroot}/state" "${genroot}/cache" "${genroot}/run"
   chmod 700 "${genroot}/run"
-  local scheme
+  local themes_root="${srcdir}/distro-themes-${pkgver}/themes"
+  local -a families=()
+  local famdir family scheme
+  for famdir in "${themes_root}"/*/; do
+    [[ -d $famdir ]] || continue
+    family=${famdir%/}; family=${family##*/}
+    [[ $family == templates ]] && continue
+    compgen -G "${famdir}*.toml" >/dev/null || continue
+    families+=("$family")
+  done
+  ((${#families[@]} > 0)) || { error "no theme families found in ${themes_root}"; return 1; }
   for scheme in dark light; do
-    env -i HOME="${genroot}" \
-      XDG_CONFIG_HOME="${genroot}/config" \
-      XDG_DATA_HOME="${genroot}/data" \
-      XDG_STATE_HOME="${genroot}/state" \
-      XDG_CACHE_HOME="${genroot}/cache" \
-      XDG_RUNTIME_DIR="${genroot}/run" \
-      XDG_DATA_DIRS="/usr/share" \
-      DISTRO_THEMES_DIR="${srcdir}/distro-themes-${pkgver}/themes" \
-      "${srcdir}/appearance-out/bin/appearance" mode "${scheme}" --no-reload --no-control >/dev/null
+    for family in "${families[@]}"; do
+      env -i HOME="${genroot}" \
+        XDG_CONFIG_HOME="${genroot}/config" \
+        XDG_DATA_HOME="${genroot}/data" \
+        XDG_STATE_HOME="${genroot}/state" \
+        XDG_CACHE_HOME="${genroot}/cache" \
+        XDG_RUNTIME_DIR="${genroot}/run" \
+        XDG_DATA_DIRS="/usr/share" \
+        DISTRO_THEMES_DIR="${themes_root}" \
+        "${srcdir}/appearance-out/bin/appearance" mode "${scheme}" --no-reload --no-control >/dev/null
+      env -i HOME="${genroot}" \
+        XDG_CONFIG_HOME="${genroot}/config" \
+        XDG_DATA_HOME="${genroot}/data" \
+        XDG_STATE_HOME="${genroot}/state" \
+        XDG_CACHE_HOME="${genroot}/cache" \
+        XDG_RUNTIME_DIR="${genroot}/run" \
+        XDG_DATA_DIRS="/usr/share" \
+        DISTRO_THEMES_DIR="${themes_root}" \
+        "${srcdir}/appearance-out/bin/appearance" family set "${family}" --no-reload --no-control >/dev/null
+    done
   done
   if ! compgen -G "${genroot}/data/a/themes/*.toml" >/dev/null; then
     error "appearance did not emit any flat shell themes"

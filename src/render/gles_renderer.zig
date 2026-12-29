@@ -272,6 +272,9 @@ pub const GlesRenderer = struct {
     u_image_opacity: c.GLint = -1,
 
     /// `GL_TEXTURE_2D_ARRAY` of `GL_R8` layers (alpha glyph pages).
+    /// `alpha_layers` is the allocated layer capacity, which is >= the live
+    /// page count and grows geometrically from the atlas soft limit to the
+    /// hard limit so ordinary page rollover never recreates the texture.
     alpha_tex: c.GLuint = 0,
     alpha_layers: u32 = 0,
     /// `GL_TEXTURE_2D_ARRAY` of `GL_RGBA8` layers (colour glyph pages).
@@ -895,6 +898,57 @@ pub const GlesRenderer = struct {
         self.stats.atlas_bytes += @as(usize, w) * @as(usize, h) * page.format.bytesPerPixel();
     }
 
+    /// Layer capacity for a format: starts at the atlas soft cap and doubles
+    /// up to the hard cap only when live pages exceed the current capacity.
+    /// Zero live pages means no GL texture is needed.
+    fn arrayCapacity(soft: u16, hard: u16, live: u32) u32 {
+        if (live == 0) return 0;
+        var cap: u32 = @max(@as(u32, soft), 1);
+        const max_cap: u32 = @max(@as(u32, hard), cap);
+        while (cap < live and cap < max_cap) {
+            cap = @min(max_cap, cap * 2);
+        }
+        // Defensive: if limits were set below the live page count, allocate
+        // at least the live count so no page points past the texture.
+        return @max(cap, live);
+    }
+
+    fn recreateFormatTexture(
+        self: *GlesRenderer,
+        atlas: *Atlas,
+        format: atlas_mod.GlyphFormat,
+        capacity: u32,
+    ) !void {
+        const aw: u32 = atlas.width;
+        const ah: u32 = atlas.height;
+        switch (format) {
+            .alpha => {
+                if (self.alpha_tex != 0) c.glDeleteTextures(1, &self.alpha_tex);
+                self.alpha_tex = 0;
+                self.alpha_layers = 0;
+                c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+                try createArrayTexture(&self.alpha_tex, @intCast(c.GL_R8), @intCast(c.GL_RED), aw, ah, capacity);
+                self.alpha_layers = capacity;
+            },
+            .rgba => {
+                if (self.color_tex != 0) c.glDeleteTextures(1, &self.color_tex);
+                self.color_tex = 0;
+                self.color_layers = 0;
+                c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+                try createArrayTexture(&self.color_tex, @intCast(c.GL_RGBA8), @intCast(c.GL_RGBA), aw, ah, capacity);
+                self.color_layers = capacity;
+            },
+        }
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), 0);
+        // Pages of this format must be uploaded into the new texture. The
+        // other format's texture and GPU contents are left untouched.
+        for (0..atlas.pageCount()) |i| {
+            if (atlas.pageAt(@intCast(i)).format == format and i < self.page_sync.items.len) {
+                self.page_sync.items[i].uploaded = false;
+            }
+        }
+    }
+
     fn syncAtlas(self: *GlesRenderer, atlas: *Atlas) !void {
         const aw: u32 = atlas.width;
         const ah: u32 = atlas.height;
@@ -902,45 +956,47 @@ pub const GlesRenderer = struct {
         const n_color: u32 = atlas.pageCountOf(.rgba);
         const n_pages = atlas.pageCount();
         const dims_changed = self.atlas_tex_w != aw or self.atlas_tex_h != ah;
-        const layers_changed = self.alpha_layers != n_alpha or self.color_layers != n_color;
 
-        if (!self.atlas_uploaded or dims_changed or layers_changed) {
+        if (!self.atlas_uploaded or dims_changed) {
             self.deleteAtlasTextures();
-            if (n_alpha > 0) {
-                c.glActiveTexture(@intCast(c.GL_TEXTURE0));
-                try createArrayTexture(&self.alpha_tex, @intCast(c.GL_R8), @intCast(c.GL_RED), aw, ah, n_alpha);
-                self.alpha_layers = n_alpha;
-            }
-            if (n_color > 0) {
-                c.glActiveTexture(@intCast(c.GL_TEXTURE1));
-                try createArrayTexture(&self.color_tex, @intCast(c.GL_RGBA8), @intCast(c.GL_RGBA), aw, ah, n_color);
-                self.color_layers = n_color;
-            }
             c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), 0);
             self.atlas_tex_w = aw;
             self.atlas_tex_h = ah;
             self.atlas_uploaded = true;
             self.page_sync.clearRetainingCapacity();
-            try self.page_sync.ensureTotalCapacity(self.allocator, n_pages);
-            for (0..n_pages) |i| {
-                const d = atlas.takePageDirty(@intCast(i));
-                self.uploadPageFull(atlas, @intCast(i));
-                self.page_sync.appendAssumeCapacity(.{ .uploaded = true, .generation = d.generation });
-            }
-            // If the page count shrank, drop stale sync entries.
-            self.page_sync.items.len = n_pages;
-            return;
         }
 
-        // Page array grew/shrank without layer-count changes is impossible
-        // (every page belongs to a format), but resizing page_sync keeps the
-        // indexing safe regardless.
         if (self.page_sync.items.len != n_pages) {
             try self.page_sync.ensureTotalCapacity(self.allocator, n_pages);
             while (self.page_sync.items.len < n_pages) {
                 self.page_sync.appendAssumeCapacity(.{});
             }
             self.page_sync.items.len = n_pages;
+        }
+
+        // Grow each format independently (and only when its live page count
+        // exceeds the allocated capacity). Texture arrays cannot be resized,
+        // so a growth recreates just that format and re-uploads its pages;
+        // the soft->hard headroom keeps this rare.
+        const want_alpha = arrayCapacity(atlas.limits.alpha_pages, atlas.limits.alpha_pages_hard, n_alpha);
+        if (want_alpha > self.alpha_layers or (want_alpha == 0 and self.alpha_tex != 0)) {
+            if (want_alpha == 0) {
+                if (self.alpha_tex != 0) c.glDeleteTextures(1, &self.alpha_tex);
+                self.alpha_tex = 0;
+                self.alpha_layers = 0;
+            } else {
+                try self.recreateFormatTexture(atlas, .alpha, want_alpha);
+            }
+        }
+        const want_color = arrayCapacity(atlas.limits.rgba_pages, atlas.limits.rgba_pages_hard, n_color);
+        if (want_color > self.color_layers or (want_color == 0 and self.color_tex != 0)) {
+            if (want_color == 0) {
+                if (self.color_tex != 0) c.glDeleteTextures(1, &self.color_tex);
+                self.color_tex = 0;
+                self.color_layers = 0;
+            } else {
+                try self.recreateFormatTexture(atlas, .rgba, want_color);
+            }
         }
 
         for (0..n_pages) |i| {

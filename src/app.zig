@@ -115,6 +115,49 @@ pub fn loadTheme(
 // Terminal construction
 // ---------------------------------------------------------------------------
 
+/// Convert decoded VT image pixels (RGB/RGBA/gray/gray-alpha, tightly packed)
+/// into straight-alpha RGBA8888. Used by both the GPU image uploader and the
+/// CPU/headless image compositor.
+pub fn imageToRgba(gpa: Allocator, img: vt.ImagePixels) ![]u8 {
+    const px_count = std.math.mul(usize, img.width, img.height) catch return error.InvalidImage;
+    const out_len = std.math.mul(usize, px_count, 4) catch return error.InvalidImage;
+    if (img.format.bytesPerPixel() == 0) return error.InvalidImage;
+    const need = std.math.mul(usize, px_count, img.format.bytesPerPixel()) catch return error.InvalidImage;
+    if (img.pixels.len < need) return error.InvalidImage;
+    const out = try gpa.alloc(u8, out_len);
+    errdefer gpa.free(out);
+    switch (img.format) {
+        .rgba => @memcpy(out, img.pixels[0 .. px_count * 4]),
+        .rgb => {
+            for (0..px_count) |i| {
+                out[i * 4 + 0] = img.pixels[i * 3 + 0];
+                out[i * 4 + 1] = img.pixels[i * 3 + 1];
+                out[i * 4 + 2] = img.pixels[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            }
+        },
+        .gray => {
+            for (0..px_count) |i| {
+                const v = img.pixels[i];
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = 255;
+            }
+        },
+        .gray_alpha => {
+            for (0..px_count) |i| {
+                const v = img.pixels[i * 2];
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = img.pixels[i * 2 + 1];
+            }
+        },
+    }
+    return out;
+}
+
 pub fn terminalOptions(
     cols: u16,
     rows: u16,
@@ -395,13 +438,55 @@ fn runHeadless(io: Io, gpa: Allocator, environ: std.process.Environ, cfg: *const
     var atlas = try render.atlas.Atlas.initDefault(gpa);
     defer atlas.deinit();
 
+    // Kitty graphics placements: decode once for the one-frame dump. CPU
+    // handles are indices into `cpu_images`.
+    var image_list = render.image_list.ImageList.init(gpa);
+    defer image_list.deinit();
+    var cpu_images: std.ArrayListUnmanaged(render.image_list.CpuImage) = .empty;
+    defer cpu_images.deinit(gpa);
+    var owned_pixels: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_pixels.items) |px| gpa.free(px);
+        owned_pixels.deinit(gpa);
+    }
+    for (vt_snap.images.items) |placement| {
+        const maybe_img = term.fetchSnapshotImagePixels(gpa, placement) catch continue;
+        var img = maybe_img orelse continue;
+        defer img.deinit(gpa);
+        if (img.width == 0 or img.height == 0) continue;
+        if (cpu_images.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        const rgba = try imageToRgba(gpa, img);
+        owned_pixels.append(gpa, rgba) catch |err| {
+            gpa.free(rgba);
+            return err;
+        };
+        cpu_images.append(gpa, .{ .pixels = rgba, .width = img.width, .height = img.height }) catch |err| {
+            _ = owned_pixels.pop();
+            gpa.free(rgba);
+            return err;
+        };
+        const handle: u32 = @intCast(cpu_images.items.len - 1);
+        if (render.image_list.quadFromPlacement(placement, m.cell_width, m.cell_height, handle, img.width, img.height)) |quad| {
+            image_list.append(quad);
+        }
+    }
+    if (image_list.oom) return error.OutOfMemory;
+
     var rtheme = renderTheme(&th);
     frame.fill(rtheme.background);
-    try grid.render(&frame, &built.snapshot, &font, &atlas, .{
-        .theme = &rtheme,
-        .cursor = built.cursor,
-        .selection = built.selection,
-    });
+    try render.cpu_layers.paintLayered(
+        &frame,
+        &built.snapshot,
+        &font,
+        &atlas,
+        .{
+            .theme = &rtheme,
+            .cursor = built.cursor,
+            .selection = built.selection,
+        },
+        &image_list,
+        cpu_images.items,
+    );
     try writePpm(io, dump_path, &frame, gpa);
 
     var out_buf: [256]u8 = undefined;

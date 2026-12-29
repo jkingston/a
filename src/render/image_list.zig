@@ -20,6 +20,7 @@
 //! packed straight-alpha RGBA8888 owned by the renderer once uploaded.
 
 const std = @import("std");
+const frame_mod = @import("frame.zig");
 
 pub const ImageLayer = enum(u8) {
     below_background = 0,
@@ -225,10 +226,41 @@ pub fn quadFromPlacement(
         .src_y = src_y,
         .src_w = src_w,
         .src_h = src_h,
-        .layer = @fromBackingInt(@intCast(@as(u8, layer_tag))),
+        .layer = @fromBackingInt(@intCast(layer_tag)),
         .z = placement.z,
         .opacity = 255,
     };
+}
+
+/// Decoded RGBA8888 pixels for a CPU-side image handle. `pixels` is tightly
+/// packed row-major (`width * height * 4` bytes), straight alpha, top-left
+/// origin. The caller owns the bytes and must keep them alive for the draw.
+pub const CpuImage = struct {
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+};
+
+/// Draw one CPU image placement into `frame`, applying default crop/size
+/// resolution, nearest-neighbor scaling and source-alpha opacity. Out-of-range
+/// crops or degenerate quads are skipped. Used by the CPU fallback/headless
+/// compositor (`cpu_layers.zig`).
+pub fn drawCpu(frame: *frame_mod.Frame, quad: ImageQuad, image: CpuImage) void {
+    const r = resolve(quad, image.width, image.height) orelse return;
+    frame.blendRgbaScaledNearest(
+        r.dst_x,
+        r.dst_y,
+        r.dst_w,
+        r.dst_h,
+        image.pixels,
+        image.width,
+        image.height,
+        r.src_x,
+        r.src_y,
+        r.src_w,
+        r.src_h,
+        r.opacity,
+    );
 }
 
 // ---------------------------------------------------------------------------

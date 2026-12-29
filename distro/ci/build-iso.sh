@@ -177,6 +177,8 @@ export DRY_RUN
 [[ $ARCH =~ ^[a-z0-9_]+$ ]] || die "invalid --arch '$ARCH'"
 [[ $ONLINE_REPO_URL =~ ^https?:// || $ONLINE_REPO_URL =~ ^file:// ]] ||
 	die "--online-repo must start with http://, https:// or file:// (got '$ONLINE_REPO_URL')"
+[[ $ONLINE_REPO_URL != *[[:space:]]* ]] ||
+	die "--online-repo must not contain whitespace or newlines"
 
 if ((!INSECURE)) && [[ -z $SIGN_KEY ]]; then
 	if [[ -n $OFFLINE_REPO_DIR ]]; then
@@ -327,7 +329,10 @@ Architecture = auto
 SigLevel = Required DatabaseOptional
 
 [distro]
-SigLevel = Optional TrustAll
+# The closure-resolution repo is local and still has an unsigned initial DB;
+# package signatures are checked again when the live environment imports the
+# final signed offline repo (keyring from distro-keyring).
+SigLevel = Never
 Server = file://$offline_dir
 
 [core]
@@ -423,6 +428,13 @@ stage_profile() {
 	mkdir -p -- "$live_repo"
 	cp -a -- "$OFFLINE_SOURCE/." "$live_repo/"
 	compgen -G "$live_repo/*.pkg.tar.zst" >/dev/null || die "offline repo is empty: $live_repo"
+
+	# mkarchiso resolves build-time `file://` repo URLs on the build host
+	# (pacman -r does not chroot local file paths), so point the profile's
+	# build-time pacman.conf at the staged host copy of the offline repo.
+	# The live environment's /etc/pacman.conf still uses /run/distro-repo.
+	live_repo_url="file://${live_repo}"
+	sed -i -E "s|^Server = file:///usr/share/distro/repo/\\\$arch\$|Server = ${live_repo_url}|" "$PROFILE/pacman.conf"
 
 	# Release settings for the installer.
 	cat >"$PROFILE/airootfs/etc/distro/release.conf" <<EOF

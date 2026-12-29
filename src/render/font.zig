@@ -584,34 +584,127 @@ fn renderGlyph(
         return renderColorGlyph(allocator, buf, width, rows, row_stride, metrics);
     }
 
-    // Greyscale coverage and 1-bit monochrome bitmaps. Other modes (LCD
-    // subpixel, GRAY2/GRAY4) are treated as blank rather than failing.
-    if (mode != c.FT_PIXEL_MODE_GRAY and mode != c.FT_PIXEL_MODE_MONO) {
+    const conv = convertCoverage(allocator, mode, width, rows, row_stride, buf, @intCast(bitmap.num_grays)) catch |conv_err| switch (conv_err) {
+        error.UnsupportedPixelMode => return .{ .width = 0, .height = 0, .left = left, .top = top, .advance = advance },
+        else => return conv_err,
+    };
+    if (conv.width == 0 or conv.height == 0) {
+        if (conv.coverage.len > 0) allocator.free(conv.coverage);
         return .{ .width = 0, .height = 0, .left = left, .top = top, .advance = advance };
     }
+    return .{
+        .width = conv.width,
+        .height = conv.height,
+        .left = left,
+        .top = top,
+        .advance = advance,
+        .coverage = conv.coverage,
+    };
+}
 
-    const coverage = try allocator.alloc(u8, @as(usize, width) * @as(usize, rows));
-    errdefer allocator.free(coverage);
+const ConvertedCoverage = struct {
+    width: u16,
+    height: u16,
+    coverage: []u8,
+};
+
+/// Convert any FreeType non-colour bitmap layout to a tightly packed 8-bit
+/// coverage mask. Supported modes: GRAY, MONO, GRAY2, GRAY4, LCD (horizontal
+/// RGB subpixel) and LCD_V (vertical RGB subpixel). Subpixel modes are folded
+/// to grayscale per pixel (maximum of the three channel coverages) because the
+/// atlas is a single-channel coverage texture; this preserves both glyph shape
+/// and crisp edges when fonts only ship embedded subpixel bitmaps.
+fn convertCoverage(
+    allocator: std.mem.Allocator,
+    mode: c_int,
+    width: u16,
+    rows: u16,
+    row_stride: usize,
+    buf: [*]const u8,
+    num_grays: u32,
+) error{ UnsupportedPixelMode, InvalidBitmap, OutOfMemory }!ConvertedCoverage {
+    const w: usize = width;
+    const h: usize = rows;
     switch (mode) {
         c.FT_PIXEL_MODE_GRAY => {
-            for (0..rows) |r| {
-                const src = buf + r * row_stride;
-                @memcpy(coverage[r * width ..][0..width], src[0..width]);
+            if (row_stride < w) return error.InvalidBitmap;
+            const coverage = try allocator.alloc(u8, w * h);
+            errdefer allocator.free(coverage);
+            for (0..h) |r| {
+                @memcpy(coverage[r * w ..][0..w], (buf + r * row_stride)[0..w]);
             }
+            return .{ .width = width, .height = rows, .coverage = coverage };
         },
         c.FT_PIXEL_MODE_MONO => {
-            for (0..rows) |r| {
+            const min_stride = (w + 7) / 8;
+            if (row_stride < min_stride) return error.InvalidBitmap;
+            const coverage = try allocator.alloc(u8, w * h);
+            errdefer allocator.free(coverage);
+            for (0..h) |r| {
                 const src = buf + r * row_stride;
-                for (0..width) |x| {
-                    const byte = src[x / 8];
-                    const bit = (byte >> @intCast(7 - (x % 8))) & 1;
-                    coverage[r * width + x] = if (bit != 0) 255 else 0;
+                for (0..w) |x| {
+                    const bit = (src[x / 8] >> @intCast(7 - (x % 8))) & 1;
+                    coverage[r * w + x] = if (bit != 0) 255 else 0;
                 }
             }
+            return .{ .width = width, .height = rows, .coverage = coverage };
         },
-        else => unreachable,
+        c.FT_PIXEL_MODE_GRAY2, c.FT_PIXEL_MODE_GRAY4 => {
+            const bits: usize = if (mode == c.FT_PIXEL_MODE_GRAY2) 2 else 4;
+            const min_stride = (w * bits + 7) / 8;
+            if (row_stride < min_stride) return error.InvalidBitmap;
+            const default_levels: u32 = if (bits == 2) 4 else 16;
+            const levels = if (num_grays > 1) num_grays else default_levels;
+            const coverage = try allocator.alloc(u8, w * h);
+            errdefer allocator.free(coverage);
+            for (0..h) |r| {
+                const src = buf + r * row_stride;
+                for (0..w) |x| {
+                    const bit_pos = x * bits;
+                    const byte = src[bit_pos / 8];
+                    const shift: u3 = @intCast(8 - bits - (bit_pos % 8));
+                    const mask: u8 = @intCast((@as(u16, 1) << @intCast(bits)) - 1);
+                    const v: u32 = (byte >> shift) & mask;
+                    coverage[r * w + x] = @intCast((v * 255 + (levels - 1) / 2) / (levels - 1));
+                }
+            }
+            return .{ .width = width, .height = rows, .coverage = coverage };
+        },
+        c.FT_PIXEL_MODE_LCD => {
+            // FreeType LCD bitmaps are `3 * pixel_width` bytes wide: three
+            // consecutive coverage bytes (R, G, B) per pixel.
+            const out_w = w / 3;
+            if (w % 3 != 0 or row_stride < w or out_w == 0) return error.InvalidBitmap;
+            const coverage = try allocator.alloc(u8, out_w * h);
+            errdefer allocator.free(coverage);
+            for (0..h) |r| {
+                const src = buf + r * row_stride;
+                for (0..out_w) |x| {
+                    const p = src[x * 3 ..][0..3];
+                    coverage[r * out_w + x] = @max(p[0], @max(p[1], p[2]));
+                }
+            }
+            return .{ .width = @intCast(out_w), .height = rows, .coverage = coverage };
+        },
+        c.FT_PIXEL_MODE_LCD_V => {
+            // Vertical subpixel bitmaps stack the three channel bytes in
+            // consecutive rows; `rows` is three times the pixel height.
+            const out_h = h / 3;
+            if (h % 3 != 0 or row_stride < w or out_h == 0) return error.InvalidBitmap;
+            const coverage = try allocator.alloc(u8, w * out_h);
+            errdefer allocator.free(coverage);
+            for (0..out_h) |y| {
+                const r0 = buf + (y * 3 + 0) * row_stride;
+                const r1 = buf + (y * 3 + 1) * row_stride;
+                const r2 = buf + (y * 3 + 2) * row_stride;
+                for (0..w) |x| {
+                    coverage[y * w + x] = @max(r0[x], @max(r1[x], r2[x]));
+                }
+            }
+            return .{ .width = width, .height = @intCast(out_h), .coverage = coverage };
+        },
+        else => return error.UnsupportedPixelMode,
     }
-    return .{ .width = width, .height = rows, .left = left, .top = top, .advance = advance, .coverage = coverage };
 }
 
 /// Average `src` (premultiplied RGBA8888, `sw x sh`) down to `dw x dh` with a
@@ -1155,4 +1248,60 @@ test "font weight mapping honours CSS weights and bold cells" {
     // Out-of-range values clamp instead of failing.
     try testing.expectEqual(@as(c_int, 0), fontWeightToFc(0, false));
     try testing.expectEqual(@as(c_int, 210), fontWeightToFc(5000, false));
+}
+
+test "bitmap coverage conversion handles MONO, GRAY2, GRAY4 and LCD/LCD_V" {
+    const alloc = testing.allocator;
+
+    {
+        const src = [_]u8{ 0x1B, 0x00 }; // 00 01 10 11 = 0,1,2,3
+        const conv = try convertCoverage(alloc, c.FT_PIXEL_MODE_GRAY2, 4, 1, 1, &src, 4);
+        defer alloc.free(conv.coverage);
+        try testing.expectEqual(@as(u16, 4), conv.width);
+        try testing.expectEqual(@as(u16, 1), conv.height);
+        try testing.expectEqualSlices(u8, &.{ 0, 85, 170, 255 }, conv.coverage);
+    }
+    {
+        const src = [_]u8{0xFA}; // 15, 10
+        const conv = try convertCoverage(alloc, c.FT_PIXEL_MODE_GRAY4, 2, 1, 1, &src, 16);
+        defer alloc.free(conv.coverage);
+        try testing.expectEqualSlices(u8, &.{ 255, 170 }, conv.coverage);
+    }
+    {
+        // 10 pixels: 1 0 1 0 0 0 0 0 | 0 1
+        const src = [_]u8{ 0xA0, 0x40 };
+        const conv = try convertCoverage(alloc, c.FT_PIXEL_MODE_MONO, 10, 1, 2, &src, 2);
+        defer alloc.free(conv.coverage);
+        try testing.expectEqualSlices(u8, &.{ 255, 0, 255, 0, 0, 0, 0, 0, 0, 255 }, conv.coverage);
+    }
+    {
+        // Two horizontal LCD pixels (six coverage bytes -> width two).
+        const src = [_]u8{ 10, 20, 30, 200, 100, 50 };
+        const conv = try convertCoverage(alloc, c.FT_PIXEL_MODE_LCD, 6, 1, 6, &src, 256);
+        defer alloc.free(conv.coverage);
+        try testing.expectEqual(@as(u16, 2), conv.width);
+        try testing.expectEqual(@as(u16, 1), conv.height);
+        try testing.expectEqualSlices(u8, &.{ 30, 200 }, conv.coverage);
+    }
+    {
+        // Two vertical LCD pixels: 6 rows x 2 columns, channels stacked in rows.
+        const src = [_]u8{
+            1,  2,
+            3,  4,
+            5,  6,
+            7,  8,
+            9,  10,
+            11, 12,
+        };
+        const conv = try convertCoverage(alloc, c.FT_PIXEL_MODE_LCD_V, 2, 6, 2, &src, 256);
+        defer alloc.free(conv.coverage);
+        try testing.expectEqual(@as(u16, 2), conv.width);
+        try testing.expectEqual(@as(u16, 2), conv.height);
+        try testing.expectEqualSlices(u8, &.{ 5, 6, 11, 12 }, conv.coverage);
+    }
+    {
+        const src = [_]u8{0};
+        try testing.expectError(error.UnsupportedPixelMode, convertCoverage(alloc, c.FT_PIXEL_MODE_BGRA, 1, 1, 4, &src, 256));
+        try testing.expectError(error.InvalidBitmap, convertCoverage(alloc, c.FT_PIXEL_MODE_GRAY4, 4, 1, 1, &src, 16));
+    }
 }

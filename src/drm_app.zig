@@ -524,6 +524,8 @@ const Stats = struct {
     scrolls: u64 = 0,
     pastes: u64 = 0,
     control_requests: u64 = 0,
+    /// Renderer counters for the most recent successfully rendered GPU frame.
+    last_frame: ?gles.FrameStats = null,
 };
 
 const RepeatState = struct {
@@ -544,47 +546,15 @@ const CachedImage = struct {
     last_frame: u64,
 };
 
-/// Convert decoded VT image pixels (RGB/RGBA/gray/gray-alpha, tightly packed)
-/// into straight-alpha RGBA8888 for the GPU image texture path.
-fn imageToRgba(gpa: Allocator, img: vt.ImagePixels) ![]u8 {
-    const px_count = std.math.mul(usize, img.width, img.height) catch return error.InvalidImage;
-    const out_len = std.math.mul(usize, px_count, 4) catch return error.InvalidImage;
-    if (img.format.bytesPerPixel() == 0) return error.InvalidImage;
-    const need = std.math.mul(usize, px_count, img.format.bytesPerPixel()) catch return error.InvalidImage;
-    if (img.pixels.len < need) return error.InvalidImage;
-    const out = try gpa.alloc(u8, out_len);
-    errdefer gpa.free(out);
-    switch (img.format) {
-        .rgba => @memcpy(out, img.pixels[0 .. px_count * 4]),
-        .rgb => {
-            for (0..px_count) |i| {
-                out[i * 4 + 0] = img.pixels[i * 3 + 0];
-                out[i * 4 + 1] = img.pixels[i * 3 + 1];
-                out[i * 4 + 2] = img.pixels[i * 3 + 2];
-                out[i * 4 + 3] = 255;
-            }
-        },
-        .gray => {
-            for (0..px_count) |i| {
-                const v = img.pixels[i];
-                out[i * 4 + 0] = v;
-                out[i * 4 + 1] = v;
-                out[i * 4 + 2] = v;
-                out[i * 4 + 3] = 255;
-            }
-        },
-        .gray_alpha => {
-            for (0..px_count) |i| {
-                const v = img.pixels[i * 2];
-                out[i * 4 + 0] = v;
-                out[i * 4 + 1] = v;
-                out[i * 4 + 2] = v;
-                out[i * 4 + 3] = img.pixels[i * 2 + 1];
-            }
-        },
-    }
-    return out;
-}
+/// Decoded straight-alpha RGBA pixels kept for the CPU fallback path. Stored
+/// out-of-line so references in `cpu_image_refs` stay valid across hash-map
+/// growth; entries are evicted together with their GPU counterparts.
+const CachedCpuImage = struct {
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    last_frame: u64,
+};
 
 const DrmApp = struct {
     gpa: Allocator,
@@ -618,6 +588,11 @@ const DrmApp = struct {
     render_list: render_list_mod.RenderList,
     image_list: image_list_mod.ImageList,
     image_cache: std.AutoHashMapUnmanaged(ImageKey, CachedImage) = .empty,
+    /// CPU-fallback pixel cache keyed by `(image id, generation)`, plus the
+    /// per-frame handle table (`texture` in the CPU `ImageList` is an index
+    /// into this list).
+    cpu_image_cache: std.AutoHashMapUnmanaged(ImageKey, *CachedCpuImage) = .empty,
+    cpu_image_refs: std.ArrayListUnmanaged(image_list_mod.CpuImage) = .empty,
     image_frame: u64 = 0,
     cpu_frame: render.frame.Frame = undefined,
     cpu_frame_ready: bool = false,
@@ -847,8 +822,11 @@ const DrmApp = struct {
         self.vt_snap.deinit();
         self.scratch.deinit(self.gpa);
         self.render_list.deinit();
+        self.clearImageCache();
         self.image_list.deinit();
         self.image_cache.deinit(self.gpa);
+        self.cpu_image_cache.deinit(self.gpa);
+        self.cpu_image_refs.deinit(self.gpa);
         if (self.cpu_frame_ready) {
             self.cpu_frame.deinit(self.gpa);
             self.cpu_frame_ready = false;
@@ -1467,13 +1445,24 @@ const DrmApp = struct {
             while (it.next()) |entry| g.destroyImageTexture(entry.value_ptr.handle);
         }
         self.image_cache.clearRetainingCapacity();
+        self.clearCpuImageCache();
         self.image_list.clear();
     }
 
-    /// Synchronise GPU image textures with the VT snapshot placements and build
-    /// the ordered image list for this frame. GPU-only; the CPU fallback keeps
-    /// text rendering and skips image placements.
-    fn buildImageList(self: *DrmApp) !void {
+    fn clearCpuImageCache(self: *DrmApp) void {
+        var it = self.cpu_image_cache.iterator();
+        while (it.next()) |entry| {
+            const img = entry.value_ptr.*;
+            self.gpa.free(img.pixels);
+            self.gpa.destroy(img);
+        }
+        self.cpu_image_cache.clearRetainingCapacity();
+        self.cpu_image_refs.clearRetainingCapacity();
+    }
+
+    /// Synchronise GPU image textures with the VT snapshot placements and
+    /// build the ordered image list for this frame.
+    fn buildGpuImageList(self: *DrmApp) !void {
         const gpu = if (self.gpu) |*g| g else return;
         self.image_list.clear();
         self.image_frame +%= 1;
@@ -1492,7 +1481,7 @@ const DrmApp = struct {
                     continue;
                 } orelse continue;
                 defer img.deinit(self.gpa);
-                const rgba = try imageToRgba(self.gpa, img);
+                const rgba = try app_mod.imageToRgba(self.gpa, img);
                 defer self.gpa.free(rgba);
                 const handle = gpu.createImageTexture(img.width, img.height, rgba) catch |err| {
                     self.logThrottled("image upload failed: {s}", .{@errorName(err)});
@@ -1532,6 +1521,85 @@ const DrmApp = struct {
                     gpu.destroyImageTexture(removed.value.handle);
                 }
             }
+        }
+    }
+
+    /// Build the ordered CPU image list from decoded RGBA pixels. Mirrors the
+    /// GPU cache lifetime and placement geometry, so the CPU fallback renders
+    /// Kitty graphics with the same layer ordering, cropping and scaling.
+    fn buildCpuImageList(self: *DrmApp) !void {
+        self.image_list.clear();
+        self.cpu_image_refs.clearRetainingCapacity();
+        self.image_frame +%= 1;
+        const frame_id = self.image_frame;
+        const m = self.font.metrics;
+
+        for (self.vt_snap.images.items) |placement| {
+            const key: ImageKey = .{ .id = placement.image_id, .generation = placement.image_generation };
+            var cached: *CachedCpuImage = undefined;
+            if (self.cpu_image_cache.get(key)) |ptr| {
+                ptr.last_frame = frame_id;
+                cached = ptr;
+            } else {
+                var img = self.term.fetchSnapshotImagePixels(self.gpa, placement) catch |err| {
+                    self.logThrottled("image fetch failed: {s}", .{@errorName(err)});
+                    continue;
+                } orelse continue;
+                defer img.deinit(self.gpa);
+                const rgba = try app_mod.imageToRgba(self.gpa, img);
+                errdefer self.gpa.free(rgba);
+                const ptr = try self.gpa.create(CachedCpuImage);
+                errdefer self.gpa.destroy(ptr);
+                ptr.* = .{ .pixels = rgba, .width = img.width, .height = img.height, .last_frame = frame_id };
+                self.cpu_image_cache.put(self.gpa, key, ptr) catch |err| return err;
+                cached = ptr;
+            }
+            if (self.cpu_image_refs.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+            const handle: u32 = @intCast(self.cpu_image_refs.items.len);
+            try self.cpu_image_refs.append(self.gpa, .{
+                .pixels = cached.pixels,
+                .width = cached.width,
+                .height = cached.height,
+            });
+            if (!self.image_list.oom) {
+                if (image_list_mod.quadFromPlacement(placement, m.cell_width, m.cell_height, handle, cached.width, cached.height)) |quad| {
+                    self.image_list.append(quad);
+                }
+            }
+        }
+
+        var expired_keys: std.ArrayList(ImageKey) = .empty;
+        defer expired_keys.deinit(self.gpa);
+        var expired_oom = false;
+        var it = self.cpu_image_cache.iterator();
+        while (it.next()) |entry| {
+            if (frame_id -| entry.value_ptr.*.last_frame > image_cache_grace_frames) {
+                expired_keys.append(self.gpa, entry.key_ptr.*) catch {
+                    expired_oom = true;
+                    break;
+                };
+            }
+        }
+        if (expired_oom) {
+            self.clearCpuImageCache();
+        } else {
+            for (expired_keys.items) |key| {
+                if (self.cpu_image_cache.fetchRemove(key)) |removed| {
+                    const img = removed.value;
+                    self.gpa.free(img.pixels);
+                    self.gpa.destroy(img);
+                }
+            }
+        }
+    }
+
+    /// Draw one image layer into the CPU frame using the list built by
+    /// `buildCpuImageList`. Kept as a thin wrapper for the shared CPU
+    /// compositor (which calls back at the paint-pass boundaries).
+    fn drawCpuImages(self: *DrmApp, frame: *render.frame.Frame, layer: image_list_mod.ImageLayer) void {
+        for (self.image_list.layerItems(layer)) |raw| {
+            if (raw.texture >= self.cpu_image_refs.items.len) continue;
+            image_list_mod.drawCpu(frame, raw, self.cpu_image_refs.items[raw.texture]);
         }
     }
 
@@ -1575,9 +1643,14 @@ const DrmApp = struct {
                 };
                 if (self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
 
-                self.buildImageList() catch |err| {
+                self.buildGpuImageList() catch |err| {
                     self.logThrottled("image list build failed: {s}", .{@errorName(err)});
+                    self.image_list.clear();
                 };
+                if (self.image_list.oom) {
+                    self.logThrottled("image list allocation failed; skipping images", .{});
+                    self.image_list.clear();
+                }
                 self.presenter.beginFrame();
                 gpu.renderFrame(.{
                     .list = &self.render_list,
@@ -1591,6 +1664,7 @@ const DrmApp = struct {
                     self.fallbackToCpu();
                     return;
                 };
+                self.stats.last_frame = gpu.stats;
                 self.presenter.present(&self.out) catch |err| {
                     self.renderFailed("present failed", err);
                     return;
@@ -1608,7 +1682,23 @@ const DrmApp = struct {
         }
         const frame = &self.cpu_frame;
         frame.fill(self.rtheme.background);
-        grid.render(frame, &built.snapshot, &self.font, &self.atlas, opts) catch |err| {
+        self.buildCpuImageList() catch |err| {
+            self.logThrottled("CPU image list build failed: {s}", .{@errorName(err)});
+            self.image_list.clear();
+        };
+        if (self.image_list.oom) {
+            self.logThrottled("CPU image list allocation failed; skipping images", .{});
+            self.image_list.clear();
+        }
+        render.cpu_layers.paintLayered(
+            frame,
+            &built.snapshot,
+            &self.font,
+            &self.atlas,
+            opts,
+            &self.image_list,
+            self.cpu_image_refs.items,
+        ) catch |err| {
             self.renderFailed("CPU render failed", err);
             return;
         };
@@ -2060,6 +2150,7 @@ const DrmApp = struct {
             .scrolls = self.stats.scrolls,
             .pastes = self.stats.pastes,
             .control_requests = self.stats.control_requests,
+            .last_frame = self.stats.last_frame,
         });
     }
 

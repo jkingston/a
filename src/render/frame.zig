@@ -296,6 +296,59 @@ pub const Frame = struct {
         }
     }
 
+    /// Composite a straight-alpha RGBA8888 source region (`src_w x src_h` at
+    /// `src_x`, `src_y` inside a `tex_w x tex_h` texture) into the destination
+    /// rectangle (`dst_x`, `dst_y`, `dst_w`, `dst_h`), clipped to the frame.
+    /// Scaling uses nearest-neighbor sampling (matching the GPU renderer's
+    /// `GL_NEAREST` image filtering) and `opacity` multiplies source alpha.
+    pub fn blendRgbaScaledNearest(
+        self: *Frame,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+        pixels: []const u8,
+        tex_w: u32,
+        tex_h: u32,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        opacity: u8,
+    ) void {
+        if (opacity == 0 or dst_w == 0 or dst_h == 0 or src_w == 0 or src_h == 0) return;
+        if (tex_w == 0 or tex_h == 0) return;
+        if (@as(u64, src_x) + src_w > tex_w or @as(u64, src_y) + src_h > tex_h) return;
+        const need = std.math.mul(usize, @as(usize, tex_w) * @as(usize, tex_h), 4) catch return;
+        if (pixels.len < need) return;
+        const c = clipRectI64(dst_x, dst_y, dst_w, dst_h, self.width, self.height) orelse return;
+        const off_x: u64 = @intCast(@as(i64, c.x) - @as(i64, dst_x));
+        const off_y: u64 = @intCast(@as(i64, c.y) - @as(i64, dst_y));
+        const stride_bytes = @as(usize, tex_w) * 4;
+        for (0..c.h) |r| {
+            const dy: u64 = off_y + r;
+            const sy_rel: u32 = @intCast(@min(
+                @as(u128, src_h) - 1,
+                ((@as(u128, dy) * 2 + 1) * @as(u128, src_h)) / (@as(u128, dst_h) * 2),
+            ));
+            const src_row = @as(usize, src_y + sy_rel) * stride_bytes;
+            const dst_row = @as(usize, c.y + @as(u32, @intCast(r))) * self.stride + c.x;
+            for (0..c.w) |i| {
+                const dx: u64 = off_x + i;
+                const sx_rel: u32 = @intCast(@min(
+                    @as(u128, src_w) - 1,
+                    ((@as(u128, dx) * 2 + 1) * @as(u128, src_w)) / (@as(u128, dst_w) * 2),
+                ));
+                const s = pixels[src_row + (@as(usize, src_x) + sx_rel) * 4 ..][0..4];
+                const a = if (opacity == 255) s[3] else color.mul255(s[3], opacity);
+                if (a == 0) continue;
+                const rgb: Rgb = .{ .r = s[0], .g = s[1], .b = s[2] };
+                const dst = &self.pixels[dst_row + i];
+                dst.* = if (a == 255) rgb.toXrgb() else color.blendRgbOverXrgb(dst.*, rgb, a);
+            }
+        }
+    }
+
     /// Copy pixels from `src` (top-left `dst_x`, `dst_y`), clipped. Overlapping
     /// regions of the same frame are handled with memmove semantics.
     pub fn blit(self: *Frame, dst_x: i32, dst_y: i32, src: *const Frame) void {
@@ -659,4 +712,57 @@ test "row accessors" {
     frame.rowSlice(1)[1] = 0xFF445566;
     try testing.expectEqual(@as(u32, 0xFF445566), frame.pixels[5 + 1]);
     try testing.expectEqual(@as(u32, 0xFF445566), frame.rowSliceConst(1)[1]);
+}
+
+test "blendRgbaScaledNearest matches GPU nearest sampling, crops, opacity and clipping" {
+    const allocator = testing.allocator;
+    // 2x2 texture: red, green / blue, white (all opaque).
+    const tex = [_]u8{
+        255, 0,   0,   255,
+        0,   255, 0,   255,
+        0,   0,   255, 255,
+        255, 255, 255, 255,
+    };
+    var frame = try Frame.init(allocator, 8, 6);
+    defer frame.deinit(allocator);
+    frame.fill(Rgb.black);
+
+    // 1:1 top-left at (0,0).
+    frame.blendRgbaScaledNearest(0, 0, 2, 2, &tex, 2, 2, 0, 0, 2, 2, 255);
+    try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame.getPixel(0, 0).?);
+    try testing.expectEqual(Rgb.fromHex(0x00FF00).toXrgb(), frame.getPixel(1, 0).?);
+    try testing.expectEqual(Rgb.fromHex(0x0000FF).toXrgb(), frame.getPixel(0, 1).?);
+    try testing.expectEqual(Rgb.fromHex(0xFFFFFF).toXrgb(), frame.getPixel(1, 1).?);
+
+    // Crop top-left texel and scale to 2x2 at (3,0): all red.
+    frame.blendRgbaScaledNearest(3, 0, 2, 2, &tex, 2, 2, 0, 0, 1, 1, 255);
+    for (0..2) |y| for (0..2) |x| {
+        try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame.getPixel(@intCast(3 + x), @intCast(y)).?);
+    };
+
+    // Scaled 2x2 -> 4x4 at (0,2): nearest duplicates each texel into 2x2.
+    frame.blendRgbaScaledNearest(0, 2, 4, 4, &tex, 2, 2, 0, 0, 2, 2, 255);
+    try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame.getPixel(0, 2).?);
+    try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame.getPixel(1, 2).?);
+    try testing.expectEqual(Rgb.fromHex(0x00FF00).toXrgb(), frame.getPixel(2, 2).?);
+    try testing.expectEqual(Rgb.fromHex(0x0000FF).toXrgb(), frame.getPixel(0, 4).?);
+    try testing.expectEqual(Rgb.fromHex(0xFFFFFF).toXrgb(), frame.getPixel(3, 5).?);
+
+    // 50% opacity white over black -> 127/128 gray (matches blend rounding).
+    frame.blendRgbaScaledNearest(6, 0, 1, 1, &tex, 2, 2, 1, 1, 1, 1, 128);
+    const p = frame.getPixel(6, 0).?;
+    const r = (p >> 16) & 0xFF;
+    try testing.expect(r >= 127 and r <= 128);
+
+    // Negative destination clips: the bottom-right white texel lands at (0,0).
+    frame.fill(Rgb.black);
+    frame.blendRgbaScaledNearest(-1, -1, 2, 2, &tex, 2, 2, 0, 0, 2, 2, 255);
+    try testing.expectEqual(Rgb.fromHex(0xFFFFFF).toXrgb(), frame.getPixel(0, 0).?);
+
+    // Degenerate / out-of-range sources and zero opacity are no-ops.
+    frame.fill(Rgb.black);
+    frame.blendRgbaScaledNearest(0, 0, 2, 2, &tex, 2, 2, 2, 0, 1, 1, 255);
+    frame.blendRgbaScaledNearest(0, 0, 2, 2, &tex, 2, 2, 0, 0, 2, 2, 0);
+    frame.blendRgbaScaledNearest(0, 0, 0, 2, &tex, 2, 2, 0, 0, 2, 2, 255);
+    try testing.expectEqual(@as(u32, 0xFF000000), frame.getPixel(0, 0).?);
 }
