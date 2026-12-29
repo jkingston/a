@@ -1,34 +1,56 @@
 //! Production GLES 3.0 instanced quad renderer for the terminal.
 //!
-//! Consumes a `render_list.RenderList` (one ordered list of 36-byte quads:
-//! opaque fills and R8 glyph-coverage masks) plus the glyph `atlas.Atlas`, and
-//! draws it into whatever framebuffer/surface is current with a single
-//! `glDrawArraysInstanced` call:
+//! Consumes a `render_list.RenderList` (one ordered list of 40-byte quads:
+//! opaque fills, R8 coverage glyphs and straight-alpha RGBA colour glyphs),
+//! the glyph `atlas.Atlas` (multi-page, mixed alpha/RGBA pages) and an optional
+//! ordered `image_list.ImageList` (Kitty graphics placements), and draws them
+//! into whatever framebuffer/surface is current.
 //!
-//!   * one shader program (GLSL ES 3.00; vertex expands a 4-vertex corner
-//!     template by the per-instance rect, UV rect and colour; fragment returns
-//!     `vec4(color.rgb, color.a * coverage)` where coverage is 1.0 for solid
-//!     quads and `texture(u_atlas, uv).r` for glyph quads);
+//! Cell pipeline:
+//!   * one shader program (GLSL ES 3.00): the vertex shader expands a
+//!     4-vertex corner template by `a_rect`, `a_uv` and `a_color`, passing the
+//!     per-instance `a_meta` (`kind`, `layer`) flat to the fragment shader;
+//!   * fragment paths: solid -> `v_color`; alpha glyph -> `vec4(rgb, a *
+//!     texture(u_atlas_alpha, vec3(uv, layer)).r)`; RGBA colour glyph ->
+//!     `vec4(t.rgb, t.a * v_color.a)` from `u_atlas_color` (own colours, not
+//!     tinted by the cell foreground);
+//!   * two `GL_TEXTURE_2D_ARRAY` atlases: `GL_R8` layers for `.alpha` pages
+//!     and `GL_RGBA8` layers for `.rgba` pages. Atlas pages keep a stable
+//!     `layer` within their format, so a page evicted/reused in place only
+//!     changes its contents (generation bump -> full-layer re-upload);
+//!   * per-page synchronisation via `atlas.takePageDirty(i)`: a generation
+//!     mismatch (fresh page, eviction/clear) re-uploads that layer whole with
+//!     `glTexSubImage3D`; otherwise the dirty rectangle is uploaded as a
+//!     sub-rectangle (`GL_UNPACK_ROW_LENGTH`). Pinned-page eviction guarantees
+//!     no layer referenced by the current list was overwritten after lookup;
 //!   * one VAO, a static 4-vertex corner VBO (`divisor 0`) and a streaming
-//!     instance VBO (`a_rect`, `a_uv`, `a_color`; `divisor 1`);
-//!   * one `GL_R8`/`GL_RED` atlas texture uploaded incrementally: the dirty
-//!     texel rectangle via `glTexSubImage2D` + `GL_UNPACK_ROW_LENGTH`, or the
-//!     whole page when the atlas was cleared (`takeDirty().generation` differs
-//!     from the uploaded generation);
-//!   * straight-alpha blending in the same sRGB-encoded byte space as the CPU
-//!     `grid.render` reference (`GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA`,
-//!     `GL_FUNC_ADD`, no sRGB framebuffer), so solid fills are bit-exact and
-//!     anti-aliased glyph edges differ by at most ~1 LSB (CPU blend rounding).
+//!     instance VBO (`a_rect`, `a_uv`, `a_color`, `a_meta`; `divisor 1`);
+//!     the whole list draws in one `glDrawArraysInstanced` call unless image
+//!     layers require splitting the list at the painter's boundaries.
+//!
+//! Images (`renderFrame` with an `image_list.ImageList`):
+//!   * the renderer owns RGBA8 2D textures created/updated/freed through
+//!     `createImageTexture`, `updateImageTexture` and `destroyImageTexture`
+//!     (handles are opaque `u32`s; source pixels are copied to the GPU);
+//!   * `renderFrame` splits the cell list at `RenderList.clear_end` /
+//!     `backgrounds_end` and draws image placements in layer order:
+//!     `.below_background` after the grid background fill, `.below_text`
+//!     after cell backgrounds, `.above_text` after all cell output;
+//!   * a small dedicated image program draws one textured quad per placement
+//!     (integer pixel destination rect + integer source crop, GL_NEAREST
+//!     sampling for exact texel crops, straight-alpha blend, constant
+//!     opacity). Placements with unknown handles or degenerate crops are
+//!     skipped.
 //!
 //! Ownership boundary: this file owns only GL objects. It does not create an
-//! EGL context/surface, swap buffers, talk to DRM, rasterize glyphs, or own a
-//! `Font`/`Atlas`/`RenderList`. The caller (app, or the offscreen EGL test
-//! harness) makes a GLES3 context current and a framebuffer bound, builds the
-//! list with `render_list.build`, calls `render`, then presents via the
-//! EGL/GBM presenter in `src/platform/drm/egl.zig` (or reads back pixels in
-//! tests). On context loss / VT switch, destroy the renderer before the
-//! context and `init` a new one after the new context is current; the CPU
-//! atlas stays valid and is uploaded whole on the first render.
+//! EGL context/surface, swap buffers, talk to DRM, rasterize glyphs, own a
+//! `Font`/`Atlas`/`RenderList`/`ImageList`, or depend on libghostty. The
+//! caller makes a GLES3 context current and a framebuffer bound, builds the
+//! list with `render_list.build` and images with `image_list`, calls
+//! `renderFrame` (or `render` for text only), then presents. On context loss /
+//! VT switch, destroy the renderer before the context and `init` a new one
+//! after the new context is current; the CPU atlas stays valid and every page
+//! is uploaded whole on the first render.
 //!
 //! The module imports the translated GLES/EGL bindings as `c_gles` (see
 //! `build.zig` in this directory for the translate-c wiring; no C sources).
@@ -38,10 +60,14 @@ const c = @import("c_gles");
 const color = @import("color.zig");
 const atlas_mod = @import("atlas.zig");
 const render_list = @import("render_list.zig");
+const image_list = @import("image_list.zig");
 
 const Rgb = color.Rgb;
 const Atlas = atlas_mod.Atlas;
 const Quad = render_list.Quad;
+const QuadKind = render_list.QuadKind;
+const ImageList = image_list.ImageList;
+const ImageLayer = image_list.ImageLayer;
 
 const vertex_shader_src: [*:0]const u8 =
     \\#version 300 es
@@ -50,10 +76,12 @@ const vertex_shader_src: [*:0]const u8 =
     \\layout(location = 1) in vec4 a_rect;
     \\layout(location = 2) in vec4 a_uv;
     \\layout(location = 3) in vec4 a_color;
+    \\layout(location = 4) in vec4 a_meta;
     \\uniform vec2 u_viewport;
     \\out vec2 v_uv;
     \\out vec4 v_color;
-    \\flat out float v_tex;
+    \\flat out float v_kind;
+    \\flat out float v_layer;
     \\void main() {
     \\    vec2 p = a_rect.xy + a_corner * a_rect.zw;
     \\    vec2 ndc = vec2(p.x / u_viewport.x * 2.0 - 1.0,
@@ -61,21 +89,62 @@ const vertex_shader_src: [*:0]const u8 =
     \\    gl_Position = vec4(ndc, 0.0, 1.0);
     \\    v_uv = mix(a_uv.xy, a_uv.zw, a_corner);
     \\    v_color = a_color;
-    \\    v_tex = step(0.0, a_uv.x);
+    \\    v_kind = a_meta.x;
+    \\    v_layer = a_meta.y;
     \\}
 ;
 
 const fragment_shader_src: [*:0]const u8 =
     \\#version 300 es
     \\precision highp float;
+    \\precision highp sampler2DArray;
     \\in vec2 v_uv;
     \\in vec4 v_color;
-    \\flat in float v_tex;
-    \\uniform sampler2D u_atlas;
+    \\flat in float v_kind;
+    \\flat in float v_layer;
+    \\uniform sampler2DArray u_atlas_alpha;
+    \\uniform sampler2DArray u_atlas_color;
     \\out vec4 out_color;
     \\void main() {
-    \\    float cov = mix(1.0, texture(u_atlas, v_uv).r, v_tex);
-    \\    out_color = vec4(v_color.rgb, v_color.a * cov);
+    \\    if (v_kind < 0.5) {
+    \\        out_color = v_color;
+    \\    } else if (v_kind < 1.5) {
+    \\        float cov = texture(u_atlas_alpha, vec3(v_uv, v_layer)).r;
+    \\        out_color = vec4(v_color.rgb, v_color.a * cov);
+    \\    } else {
+    \\        vec4 t = texture(u_atlas_color, vec3(v_uv, v_layer));
+    \\        out_color = vec4(t.rgb, t.a * v_color.a);
+    \\    }
+    \\}
+;
+
+const image_vertex_shader_src: [*:0]const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec2 a_corner;
+    \\uniform vec2 u_viewport;
+    \\uniform vec4 u_rect;
+    \\uniform vec4 u_uv;
+    \\out vec2 v_uv;
+    \\void main() {
+    \\    vec2 p = u_rect.xy + a_corner * u_rect.zw;
+    \\    vec2 ndc = vec2(p.x / u_viewport.x * 2.0 - 1.0,
+    \\                    1.0 - p.y / u_viewport.y * 2.0);
+    \\    gl_Position = vec4(ndc, 0.0, 1.0);
+    \\    v_uv = mix(u_uv.xy, u_uv.zw, a_corner);
+    \\}
+;
+
+const image_fragment_shader_src: [*:0]const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_uv;
+    \\uniform sampler2D u_image;
+    \\uniform float u_opacity;
+    \\out vec4 out_color;
+    \\void main() {
+    \\    vec4 t = texture(u_image, v_uv);
+    \\    out_color = vec4(t.rgb, t.a * u_opacity);
     \\}
 ;
 
@@ -112,10 +181,10 @@ fn compileShader(kind: c.GLenum, src: [*:0]const u8) !c.GLuint {
     return sh;
 }
 
-fn linkProgram() !c.GLuint {
-    const vs = try compileShader(c.GL_VERTEX_SHADER, vertex_shader_src);
+fn linkProgram(vs_src: [*:0]const u8, fs_src: [*:0]const u8) !c.GLuint {
+    const vs = try compileShader(c.GL_VERTEX_SHADER, vs_src);
     defer _ = c.glDeleteShader(vs);
-    const fs = try compileShader(c.GL_FRAGMENT_SHADER, fragment_shader_src);
+    const fs = try compileShader(c.GL_FRAGMENT_SHADER, fs_src);
     defer _ = c.glDeleteShader(fs);
     const prog = c.glCreateProgram();
     if (prog == 0) return error.CreateProgramFailed;
@@ -157,14 +226,31 @@ pub const FrameStats = struct {
     quad_count: usize = 0,
     solid_quads: usize = 0,
     glyph_quads: usize = 0,
+    color_glyph_quads: usize = 0,
     draw_calls: usize = 0,
-    /// Bytes uploaded to the instance VBO this frame (36 B/quad).
+    /// Bytes uploaded to the instance VBO this frame (40 B/quad).
     geometry_bytes: usize = 0,
-    /// Bytes uploaded to the atlas texture this frame (dirty rect or full page).
+    /// Bytes uploaded to atlas layers this frame (dirty rects, whole layers
+    /// for new/evicted pages, or all layers when the atlas was resized).
     atlas_bytes: usize = 0,
-    /// True when this frame re-uploaded the whole atlas page (first use, clear,
-    /// or atlas replacement after `invalidateAtlas`).
+    /// True when at least one atlas layer was uploaded whole this frame.
     atlas_full_upload: bool = false,
+    /// Number of atlas layers that received a whole-layer upload this frame.
+    atlas_full_pages: usize = 0,
+    /// Number of image placements drawn this frame (after skipping invalid).
+    image_count: usize = 0,
+    /// Draw calls issued for images (one per placement).
+    image_draws: usize = 0,
+};
+
+const PageSync = struct {
+    uploaded: bool = false,
+    generation: u32 = 0,
+};
+
+const ImageTextureInfo = struct {
+    width: u32,
+    height: u32,
 };
 
 pub const GlesRenderer = struct {
@@ -174,28 +260,55 @@ pub const GlesRenderer = struct {
     corner_vbo: c.GLuint = 0,
     instance_vbo: c.GLuint = 0,
     u_viewport: c.GLint = -1,
-    u_atlas: c.GLint = -1,
+    u_atlas_alpha: c.GLint = -1,
+    u_atlas_color: c.GLint = -1,
 
-    atlas_tex: c.GLuint = 0,
+    image_program: c.GLuint = 0,
+    image_vao: c.GLuint = 0,
+    u_image_viewport: c.GLint = -1,
+    u_image_rect: c.GLint = -1,
+    u_image_uv: c.GLint = -1,
+    u_image_sampler: c.GLint = -1,
+    u_image_opacity: c.GLint = -1,
+
+    /// `GL_TEXTURE_2D_ARRAY` of `GL_R8` layers (alpha glyph pages).
+    alpha_tex: c.GLuint = 0,
+    alpha_layers: u32 = 0,
+    /// `GL_TEXTURE_2D_ARRAY` of `GL_RGBA8` layers (colour glyph pages).
+    color_tex: c.GLuint = 0,
+    color_layers: u32 = 0,
     atlas_tex_w: u32 = 0,
     atlas_tex_h: u32 = 0,
     atlas_uploaded: bool = false,
-    uploaded_generation: u32 = 0,
+    page_sync: std.ArrayListUnmanaged(PageSync) = .empty,
 
-    /// Counters for the most recent `render` call.
+    /// Caller-visible RGBA8 image textures owned by this renderer.
+    image_textures: std.AutoHashMapUnmanaged(u32, ImageTextureInfo) = .empty,
+
+    /// Counters for the most recent `render`/`renderFrame` call.
     stats: FrameStats = .{},
 
-    /// Create the shader program, VAO and buffers. A GLES 3.0 context must be
-    /// current on the calling thread; the caller's framebuffer/texture
+    /// Create the shader programs, VAOs and buffers. A GLES 3.0 context must
+    /// be current on the calling thread; the caller's framebuffer/texture
     /// bindings are restored (only the VAO binding is reset to 0 on return).
     pub fn init(allocator: std.mem.Allocator) !GlesRenderer {
         var self: GlesRenderer = .{ .allocator = allocator };
         errdefer self.deinit();
 
-        self.program = try linkProgram();
+        self.program = try linkProgram(vertex_shader_src, fragment_shader_src);
         self.u_viewport = c.glGetUniformLocation(self.program, "u_viewport");
-        self.u_atlas = c.glGetUniformLocation(self.program, "u_atlas");
-        if (self.u_viewport < 0 or self.u_atlas < 0) return error.MissingUniform;
+        self.u_atlas_alpha = c.glGetUniformLocation(self.program, "u_atlas_alpha");
+        self.u_atlas_color = c.glGetUniformLocation(self.program, "u_atlas_color");
+        if (self.u_viewport < 0 or self.u_atlas_alpha < 0 or self.u_atlas_color < 0) return error.MissingUniform;
+
+        self.image_program = try linkProgram(image_vertex_shader_src, image_fragment_shader_src);
+        self.u_image_viewport = c.glGetUniformLocation(self.image_program, "u_viewport");
+        self.u_image_rect = c.glGetUniformLocation(self.image_program, "u_rect");
+        self.u_image_uv = c.glGetUniformLocation(self.image_program, "u_uv");
+        self.u_image_sampler = c.glGetUniformLocation(self.image_program, "u_image");
+        self.u_image_opacity = c.glGetUniformLocation(self.image_program, "u_opacity");
+        if (self.u_image_viewport < 0 or self.u_image_rect < 0 or self.u_image_uv < 0 or
+            self.u_image_sampler < 0 or self.u_image_opacity < 0) return error.MissingUniform;
 
         c.glGenVertexArrays(1, &self.vao);
         if (self.vao == 0) return error.GenVertexArrayFailed;
@@ -226,52 +339,216 @@ pub const GlesRenderer = struct {
         c.glEnableVertexAttribArray(3);
         c.glVertexAttribPointer(3, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(32));
         c.glVertexAttribDivisor(3, 1);
+        c.glEnableVertexAttribArray(4);
+        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(36));
+        c.glVertexAttribDivisor(4, 1);
+        c.glBindVertexArray(0);
+
+        // Second VAO: same static corner buffer, no instance attributes, for
+        // the standalone textured-image program.
+        c.glGenVertexArrays(1, &self.image_vao);
+        if (self.image_vao == 0) return error.GenVertexArrayFailed;
+        c.glBindVertexArray(self.image_vao);
+        c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), self.corner_vbo);
+        c.glEnableVertexAttribArray(0);
+        c.glVertexAttribPointer(0, 2, @intCast(c.GL_FLOAT), @intCast(c.GL_FALSE), 2 * @sizeOf(f32), null);
+        c.glVertexAttribDivisor(0, 0);
         c.glBindVertexArray(0);
 
         c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
         c.glUseProgram(self.program);
-        c.glUniform1i(self.u_atlas, 0);
+        c.glUniform1i(self.u_atlas_alpha, 0);
+        c.glUniform1i(self.u_atlas_color, 1);
+        c.glUseProgram(self.image_program);
+        c.glUniform1i(self.u_image_sampler, 0);
         c.glUseProgram(0);
         try checkGl("init");
         return self;
     }
 
-    /// Delete GL objects. The owning GLES context must be current; call this
-    /// before destroying the EGL context (and before `output.deinit()` when the
-    /// GBM surface is still being scanned out). Idempotent.
+    /// Delete GL objects, atlas texture arrays and owned image textures. The
+    /// owning GLES context must be current; call this before destroying the
+    /// EGL context. Idempotent.
     pub fn deinit(self: *GlesRenderer) void {
         if (self.program != 0) c.glDeleteProgram(self.program);
+        if (self.image_program != 0) c.glDeleteProgram(self.image_program);
         if (self.vao != 0) c.glDeleteVertexArrays(1, &self.vao);
+        if (self.image_vao != 0) c.glDeleteVertexArrays(1, &self.image_vao);
         if (self.corner_vbo != 0) c.glDeleteBuffers(1, &self.corner_vbo);
         if (self.instance_vbo != 0) c.glDeleteBuffers(1, &self.instance_vbo);
-        if (self.atlas_tex != 0) c.glDeleteTextures(1, &self.atlas_tex);
+        if (self.alpha_tex != 0) c.glDeleteTextures(1, &self.alpha_tex);
+        if (self.color_tex != 0) c.glDeleteTextures(1, &self.color_tex);
+        var key_it = self.image_textures.keyIterator();
+        while (key_it.next()) |tex| {
+            var t: c.GLuint = tex.*;
+            c.glDeleteTextures(1, &t);
+        }
+        self.image_textures.deinit(self.allocator);
+        self.page_sync.deinit(self.allocator);
         self.program = 0;
+        self.image_program = 0;
         self.vao = 0;
+        self.image_vao = 0;
         self.corner_vbo = 0;
         self.instance_vbo = 0;
-        self.atlas_tex = 0;
+        self.alpha_tex = 0;
+        self.alpha_layers = 0;
+        self.color_tex = 0;
+        self.color_layers = 0;
         self.atlas_tex_w = 0;
         self.atlas_tex_h = 0;
         self.atlas_uploaded = false;
-        self.uploaded_generation = 0;
+        self.page_sync = .empty;
+        self.image_textures = .empty;
         self.stats = .{};
     }
 
-    /// Forget the uploaded atlas state so the next `render` re-uploads the
-    /// whole page. Call after replacing the `Atlas` with a different instance
-    /// (or after `Atlas.clear()` if you need an explicit resync; clears that
-    /// happen through the painter are already detected via `generation`).
+    /// Forget the uploaded atlas state so the next render re-uploads every
+    /// page whole. Call after replacing the `Atlas` with a different instance
+    /// (swapping atlases with the same dimensions needs this; per-page
+    /// generations detect clears/evictions automatically).
     pub fn invalidateAtlas(self: *GlesRenderer) void {
         self.atlas_uploaded = false;
+        self.page_sync.clearRetainingCapacity();
     }
 
-    /// Upload atlas changes and draw `list` into the currently bound
-    /// framebuffer with viewport `viewport_w x viewport_h` (pixels,
-    /// top-left origin). Clears the framebuffer to `clear_rgb` first. Does not
-    /// bind a framebuffer, swap buffers or call `glFinish`.
-    ///
-    /// `atlas` must be the same `Atlas` that was passed to `render_list.build`
-    /// for this frame; its pending dirty rect/generation are consumed here.
+    // -- RGBA image textures (Kitty graphics) -------------------------------
+
+    pub const ImageError = error{
+        InvalidImageSize,
+        InvalidImageData,
+        UnknownImageTexture,
+        OutOfMemory,
+        GlError,
+    };
+
+    /// Upload a new `width x height` straight-alpha RGBA8888 image (`pixels`
+    /// is tightly packed row-major, row 0 = top, `width * height * 4` bytes;
+    /// the bytes are copied into a GPU `RGBA8` texture owned by this
+    /// renderer). Returns a handle for `ImageQuad.texture`; free it with
+    /// `destroyImageTexture` when the VT image generation is replaced/removed.
+    pub fn createImageTexture(
+        self: *GlesRenderer,
+        width: u32,
+        height: u32,
+        pixels: []const u8,
+    ) ImageError!u32 {
+        if (width == 0 or height == 0) return error.InvalidImageSize;
+        const need = std.math.mul(usize, @as(usize, width) * @as(usize, height), 4) catch return error.InvalidImageSize;
+        if (pixels.len < need) return error.InvalidImageData;
+        try checkGl("createImageTexture.pre");
+        var tex: c.GLuint = 0;
+        c.glGenTextures(1, &tex);
+        if (tex == 0) return error.GlError;
+        errdefer c.glDeleteTextures(1, &tex);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), tex);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), 0);
+        c.glTexImage2D(
+            @intCast(c.GL_TEXTURE_2D),
+            0,
+            @intCast(c.GL_RGBA8),
+            @intCast(width),
+            @intCast(height),
+            0,
+            @intCast(c.GL_RGBA),
+            @intCast(c.GL_UNSIGNED_BYTE),
+            pixels.ptr,
+        );
+        // Nearest sampling keeps integer crops exact and avoids bleeding
+        // neighbouring texels into a scaled crop.
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MIN_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MAG_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_S), @intCast(c.GL_CLAMP_TO_EDGE));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_T), @intCast(c.GL_CLAMP_TO_EDGE));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
+        self.image_textures.put(self.allocator, tex, .{ .width = width, .height = height }) catch {
+            c.glDeleteTextures(1, &tex);
+            return error.OutOfMemory;
+        };
+        try checkGl("createImageTexture");
+        return tex;
+    }
+
+    /// Replace the whole texture contents with new tightly-packed RGBA8888
+    /// pixels of the same dimensions (convenience wrapper over
+    /// `updateImageTextureRect(id, 0, 0, width, height, pixels)`).
+    pub fn updateImageTexture(
+        self: *GlesRenderer,
+        handle: u32,
+        pixels: []const u8,
+    ) ImageError!void {
+        const info = self.image_textures.get(handle) orelse return error.UnknownImageTexture;
+        return self.updateImageTextureRect(handle, 0, 0, info.width, info.height, pixels);
+    }
+
+    /// Update the `w x h` sub-rectangle at (`x`, `y`) of an image texture.
+    /// `pixels` is tightly packed (row stride = `w * 4` bytes), straight-alpha
+    /// RGBA8888, row-major from the top. Requires `x + w <= width`,
+    /// `y + h <= height`.
+    pub fn updateImageTextureRect(
+        self: *GlesRenderer,
+        handle: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        pixels: []const u8,
+    ) ImageError!void {
+        const info = self.image_textures.get(handle) orelse return error.UnknownImageTexture;
+        if (w == 0 or h == 0) return error.InvalidImageSize;
+        if (@as(u64, x) + w > info.width or @as(u64, y) + h > info.height) return error.InvalidImageSize;
+        const need = @as(usize, w) * @as(usize, h) * 4;
+        if (pixels.len < need) return error.InvalidImageData;
+        try checkGl("updateImageTextureRect.pre");
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), @intCast(handle));
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), 0);
+        c.glTexSubImage2D(
+            @intCast(c.GL_TEXTURE_2D),
+            0,
+            @intCast(x),
+            @intCast(y),
+            @intCast(w),
+            @intCast(h),
+            @intCast(c.GL_RGBA),
+            @intCast(c.GL_UNSIGNED_BYTE),
+            pixels.ptr,
+        );
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
+        try checkGl("updateImageTextureRect");
+    }
+
+    /// Delete an image texture and forget its handle. Placements still
+    /// referencing the handle are skipped by the renderer.
+    pub fn destroyImageTexture(self: *GlesRenderer, handle: u32) void {
+        if (self.image_textures.fetchRemove(handle) == null) return;
+        var tex: c.GLuint = @intCast(handle);
+        c.glDeleteTextures(1, &tex);
+    }
+
+    /// Pixel dimensions of a live image texture handle, or null.
+    pub fn imageTextureSize(self: *const GlesRenderer, handle: u32) ?ImageTextureInfo {
+        return self.image_textures.get(handle);
+    }
+
+    // -- frame description --------------------------------------------------
+
+    /// Everything one `renderFrame` call needs. `images` may be null for a
+    /// text-only frame; `list` may be empty while images still draw (e.g. a
+    /// full-screen image over cleared background).
+    pub const Frame = struct {
+        list: *const render_list.RenderList,
+        atlas: *Atlas,
+        clear_rgb: Rgb,
+        viewport_w: u32,
+        viewport_h: u32,
+        images: ?*const ImageList = null,
+    };
+
+    /// Text-only convenience wrapper: draw `list` with no image layers.
     pub fn render(
         self: *GlesRenderer,
         list: *const render_list.RenderList,
@@ -280,9 +557,37 @@ pub const GlesRenderer = struct {
         viewport_w: u32,
         viewport_h: u32,
     ) !void {
+        return self.renderFrame(.{
+            .list = list,
+            .atlas = atlas,
+            .clear_rgb = clear_rgb,
+            .viewport_w = viewport_w,
+            .viewport_h = viewport_h,
+        });
+    }
+
+    /// Upload atlas changes and draw one frame into the currently bound
+    /// framebuffer with viewport `viewport_w x viewport_h` (pixels, top-left
+    /// origin). Clears the framebuffer to `clear_rgb` first. Does not bind a
+    /// framebuffer, swap buffers or call `glFinish`.
+    ///
+    /// `list.atlas` must be the same `Atlas` passed to `render_list.build`
+    /// for this frame; its pending per-page dirty rects/generations are
+    /// consumed here. Image placements in `frame.images` are drawn at their
+    /// layer boundaries (`.below_background` after the grid background fill,
+    /// `.below_text` after cell backgrounds, `.above_text` after all quads)
+    /// using textures created via `createImageTexture`.
+    pub fn renderFrame(self: *GlesRenderer, frame: Frame) !void {
         self.stats = .{};
+        const list = frame.list;
+        const atlas = frame.atlas;
+        const viewport_w = frame.viewport_w;
+        const viewport_h = frame.viewport_h;
         if (viewport_w == 0 or viewport_h == 0) return error.InvalidViewport;
         if (list.oom) return error.OutOfMemory;
+        if (frame.images) |imgs| {
+            if (imgs.oom) return error.OutOfMemory;
+        }
 
         c.glViewport(0, 0, @intCast(viewport_w), @intCast(viewport_h));
         // Set the state this pipeline depends on explicitly: the host app may
@@ -295,9 +600,9 @@ pub const GlesRenderer = struct {
         c.glBlendFunc(@intCast(c.GL_SRC_ALPHA), @intCast(c.GL_ONE_MINUS_SRC_ALPHA));
         c.glColorMask(@intCast(c.GL_TRUE), @intCast(c.GL_TRUE), @intCast(c.GL_TRUE), @intCast(c.GL_TRUE));
         c.glClearColor(
-            @as(f32, @floatFromInt(clear_rgb.r)) / 255.0,
-            @as(f32, @floatFromInt(clear_rgb.g)) / 255.0,
-            @as(f32, @floatFromInt(clear_rgb.b)) / 255.0,
+            @as(f32, @floatFromInt(frame.clear_rgb.r)) / 255.0,
+            @as(f32, @floatFromInt(frame.clear_rgb.g)) / 255.0,
+            @as(f32, @floatFromInt(frame.clear_rgb.b)) / 255.0,
             1.0,
         );
         c.glClear(@intCast(c.GL_COLOR_BUFFER_BIT));
@@ -308,121 +613,343 @@ pub const GlesRenderer = struct {
         self.stats.quad_count = quads.len;
         self.stats.solid_quads = list.solid_count;
         self.stats.glyph_quads = list.glyph_count;
-        if (quads.len == 0) {
-            c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
-            try checkGl("render");
-            return;
+        self.stats.color_glyph_quads = list.color_glyph_count;
+
+        // Upload the instance buffer once; ranges are selected by re-pointing
+        // the instance attributes at `range_start * sizeof(Quad)`.
+        if (quads.len > 0) {
+            c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), self.instance_vbo);
+            const bytes = quads.len * @sizeOf(Quad);
+            c.glBufferData(
+                @intCast(c.GL_ARRAY_BUFFER),
+                @intCast(bytes),
+                @ptrCast(quads.ptr),
+                @intCast(c.GL_STREAM_DRAW),
+            );
+            c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), 0);
+            self.stats.geometry_bytes = bytes;
         }
 
-        c.glUseProgram(self.program);
-        c.glUniform2f(self.u_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
-        c.glUniform1i(self.u_atlas, 0);
-        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
-        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), self.atlas_tex);
-
-        c.glBindVertexArray(self.vao);
-        c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), self.instance_vbo);
-        const bytes = quads.len * @sizeOf(Quad);
-        c.glBufferData(
-            @intCast(c.GL_ARRAY_BUFFER),
-            @intCast(bytes),
-            @ptrCast(quads.ptr),
-            @intCast(c.GL_STREAM_DRAW),
-        );
-        c.glDrawArraysInstanced(@intCast(c.GL_TRIANGLE_STRIP), 0, 4, @intCast(quads.len));
+        const has_images = if (frame.images) |imgs| imgs.count() > 0 else false;
+        if (!has_images) {
+            try self.drawQuadRange(0, quads.len, viewport_w, viewport_h);
+        } else {
+            const n = quads.len;
+            const clear_end: usize = @min(list.clear_end orelse 0, n);
+            const bg_end: usize = @min(@max(list.backgrounds_end orelse 0, clear_end), n);
+            const imgs = frame.images.?;
+            try self.drawQuadRange(0, clear_end, viewport_w, viewport_h);
+            try self.drawImages(imgs, .below_background, viewport_w, viewport_h);
+            try self.drawQuadRange(clear_end, bg_end, viewport_w, viewport_h);
+            try self.drawImages(imgs, .below_text, viewport_w, viewport_h);
+            try self.drawQuadRange(bg_end, n, viewport_w, viewport_h);
+            try self.drawImages(imgs, .above_text, viewport_w, viewport_h);
+        }
 
         // Leave shared-context bindings tidy for the presenter/other GL code.
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), 0);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), 0);
         c.glBindVertexArray(0);
         c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), 0);
-        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
         c.glUseProgram(0);
-
-        self.stats.geometry_bytes = bytes;
-        self.stats.draw_calls = 1;
         try checkGl("render");
     }
 
-    fn syncAtlas(self: *GlesRenderer, atlas: *Atlas) !void {
-        const d = atlas.takeDirty();
-        const aw: u32 = atlas.width;
-        const ah: u32 = atlas.height;
+    /// Draw instances `[start, end)` of the uploaded quad list using the cell
+    /// program. Re-points the instance attributes at the range start (GLES 3.0
+    /// has no base-instance draw) and re-binds cell state each call, so it can
+    /// be interleaved with `drawImages`.
+    fn drawQuadRange(
+        self: *GlesRenderer,
+        start: usize,
+        end: usize,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) !void {
+        if (end <= start) return;
+        const count = end - start;
+        const base: usize = start * @sizeOf(Quad);
+        c.glUseProgram(self.program);
+        c.glUniform2f(self.u_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
+        c.glUniform1i(self.u_atlas_alpha, 0);
+        c.glUniform1i(self.u_atlas_color, 1);
 
-        // First use, page clear (generation bump) or a different atlas
-        // dimension: (re)allocate the R8 texture storage and upload everything.
-        const dims_changed = self.atlas_tex_w != aw or self.atlas_tex_h != ah;
-        if (!self.atlas_uploaded or d.generation != self.uploaded_generation or dims_changed) {
-            if (self.atlas_tex == 0 or dims_changed) {
-                if (self.atlas_tex == 0) c.glGenTextures(1, &self.atlas_tex);
-                if (self.atlas_tex == 0) return error.GenTextureFailed;
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.alpha_tex);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.color_tex);
+
+        c.glBindVertexArray(self.vao);
+        c.glBindBuffer(@intCast(c.GL_ARRAY_BUFFER), self.instance_vbo);
+        c.glVertexAttribPointer(1, 4, @intCast(c.GL_FLOAT), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base));
+        c.glVertexAttribPointer(2, 4, @intCast(c.GL_FLOAT), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base + 16));
+        c.glVertexAttribPointer(3, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(base + 32));
+        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base + 36));
+        c.glDrawArraysInstanced(@intCast(c.GL_TRIANGLE_STRIP), 0, 4, @intCast(count));
+        self.stats.draw_calls += 1;
+    }
+
+    fn drawImages(
+        self: *GlesRenderer,
+        images: *const ImageList,
+        layer: ImageLayer,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) !void {
+        const items = images.layerItems(layer);
+        if (items.len == 0) return;
+        for (items) |raw| {
+            const info = self.image_textures.get(raw.texture) orelse continue;
+            const resolved = image_list.resolve(raw, info.width, info.height) orelse continue;
+            try self.drawImage(resolved, info.width, info.height, viewport_w, viewport_h);
+        }
+    }
+
+    fn drawImage(
+        self: *GlesRenderer,
+        quad: image_list.ResolvedQuad,
+        tex_w: u32,
+        tex_h: u32,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) !void {
+        const fw: f32 = @floatFromInt(tex_w);
+        const fh: f32 = @floatFromInt(tex_h);
+        // Integer texel crop mapped linearly across the destination quad.
+        // Image textures use GL_NEAREST (see createImageTexture), so a 1:1
+        // placement is texel-exact and scaled crops never bleed neighbouring
+        // texels into the crop.
+        const uv_left = @as(f32, @floatFromInt(quad.src_x)) / fw;
+        const uv_top = @as(f32, @floatFromInt(quad.src_y)) / fh;
+        const uv_right = @as(f32, @floatFromInt(quad.src_x + quad.src_w)) / fw;
+        const uv_bottom = @as(f32, @floatFromInt(quad.src_y + quad.src_h)) / fh;
+
+        c.glUseProgram(self.image_program);
+        c.glUniform2f(self.u_image_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
+        c.glUniform4f(
+            self.u_image_rect,
+            @floatFromInt(quad.dst_x),
+            @floatFromInt(quad.dst_y),
+            @floatFromInt(quad.dst_w),
+            @floatFromInt(quad.dst_h),
+        );
+        c.glUniform4f(self.u_image_uv, uv_left, uv_top, uv_right, uv_bottom);
+        c.glUniform1f(self.u_image_opacity, @as(f32, @floatFromInt(quad.opacity)) / 255.0);
+        c.glUniform1i(self.u_image_sampler, 0);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), @intCast(quad.texture));
+        c.glBindVertexArray(self.image_vao);
+        c.glDrawArrays(@intCast(c.GL_TRIANGLE_STRIP), 0, 4);
+
+        self.stats.draw_calls += 1;
+        self.stats.image_draws += 1;
+        self.stats.image_count += 1;
+    }
+
+    // -- atlas synchronisation ----------------------------------------------
+
+    fn deleteAtlasTextures(self: *GlesRenderer) void {
+        if (self.alpha_tex != 0) c.glDeleteTextures(1, &self.alpha_tex);
+        if (self.color_tex != 0) c.glDeleteTextures(1, &self.color_tex);
+        self.alpha_tex = 0;
+        self.color_tex = 0;
+        self.alpha_layers = 0;
+        self.color_layers = 0;
+    }
+
+    fn createArrayTexture(
+        tex: *c.GLuint,
+        internal: c.GLint,
+        format: c.GLenum,
+        w: u32,
+        h: u32,
+        layers: u32,
+    ) !void {
+        c.glGenTextures(1, tex);
+        if (tex.* == 0) return error.GenTextureFailed;
+        errdefer c.glDeleteTextures(1, tex);
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), tex.*);
+        c.glTexImage3D(
+            @intCast(c.GL_TEXTURE_2D_ARRAY),
+            0,
+            internal,
+            @intCast(w),
+            @intCast(h),
+            @intCast(layers),
+            0,
+            format,
+            @intCast(c.GL_UNSIGNED_BYTE),
+            null,
+        );
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D_ARRAY), @intCast(c.GL_TEXTURE_MIN_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D_ARRAY), @intCast(c.GL_TEXTURE_MAG_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D_ARRAY), @intCast(c.GL_TEXTURE_WRAP_S), @intCast(c.GL_CLAMP_TO_EDGE));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D_ARRAY), @intCast(c.GL_TEXTURE_WRAP_T), @intCast(c.GL_CLAMP_TO_EDGE));
+    }
+
+    fn uploadPageFull(self: *GlesRenderer, atlas: *Atlas, page_index: u16) void {
+        const page = atlas.pageAt(page_index);
+        const w: u32 = atlas.width;
+        const h: u32 = atlas.height;
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), 0);
+        switch (page.format) {
+            .alpha => {
                 c.glActiveTexture(@intCast(c.GL_TEXTURE0));
-                c.glBindTexture(@intCast(c.GL_TEXTURE_2D), self.atlas_tex);
-                c.glTexImage2D(
-                    @intCast(c.GL_TEXTURE_2D),
+                c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.alpha_tex);
+                c.glTexSubImage3D(
+                    @intCast(c.GL_TEXTURE_2D_ARRAY),
                     0,
-                    @intCast(c.GL_R8),
-                    @intCast(aw),
-                    @intCast(ah),
                     0,
+                    0,
+                    @intCast(page.layer),
+                    @intCast(w),
+                    @intCast(h),
+                    1,
                     @intCast(c.GL_RED),
                     @intCast(c.GL_UNSIGNED_BYTE),
-                    null,
+                    page.pixels.ptr,
                 );
-                c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MIN_FILTER), @intCast(c.GL_NEAREST));
-                c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MAG_FILTER), @intCast(c.GL_NEAREST));
-                c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_S), @intCast(c.GL_CLAMP_TO_EDGE));
-                c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_T), @intCast(c.GL_CLAMP_TO_EDGE));
-                self.atlas_tex_w = aw;
-                self.atlas_tex_h = ah;
-            }
-            c.glActiveTexture(@intCast(c.GL_TEXTURE0));
-            c.glBindTexture(@intCast(c.GL_TEXTURE_2D), self.atlas_tex);
-            c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
-            c.glTexSubImage2D(
-                @intCast(c.GL_TEXTURE_2D),
-                0,
-                0,
-                0,
-                @intCast(aw),
-                @intCast(ah),
-                @intCast(c.GL_RED),
-                @intCast(c.GL_UNSIGNED_BYTE),
-                atlas.pixels.ptr,
-            );
-            self.atlas_uploaded = true;
-            self.uploaded_generation = d.generation;
-            self.stats.atlas_bytes = @as(usize, aw) * @as(usize, ah);
-            self.stats.atlas_full_upload = true;
-            return;
+            },
+            .rgba => {
+                c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+                c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.color_tex);
+                c.glTexSubImage3D(
+                    @intCast(c.GL_TEXTURE_2D_ARRAY),
+                    0,
+                    0,
+                    0,
+                    @intCast(page.layer),
+                    @intCast(w),
+                    @intCast(h),
+                    1,
+                    @intCast(c.GL_RGBA),
+                    @intCast(c.GL_UNSIGNED_BYTE),
+                    page.pixels.ptr,
+                );
+            },
         }
+        self.stats.atlas_bytes += page.pixels.len;
+        self.stats.atlas_full_upload = true;
+        self.stats.atlas_full_pages += 1;
+    }
 
-        const r = d.rect orelse return;
-        // Clamp defensively to the page; `Atlas` only records in-bounds rects.
-        const x0: u32 = @min(r.x0, aw);
-        const y0: u32 = @min(r.y0, ah);
-        const x1: u32 = @min(r.x1, aw);
-        const y1: u32 = @min(r.y1, ah);
+    fn uploadPageRect(self: *GlesRenderer, atlas: *Atlas, page_index: u16, rect: atlas_mod.Rect) void {
+        const page = atlas.pageAt(page_index);
+        const aw: u32 = atlas.width;
+        const ah: u32 = atlas.height;
+        const x0: u32 = @min(rect.x0, aw);
+        const y0: u32 = @min(rect.y0, ah);
+        const x1: u32 = @min(rect.x1, aw);
+        const y1: u32 = @min(rect.y1, ah);
         if (x1 <= x0 or y1 <= y0) return;
         const w = x1 - x0;
         const h = y1 - y0;
-        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
-        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), self.atlas_tex);
         c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
-        // Sub-rectangle upload straight from the atlas page: row stride is the
-        // atlas width, so tell GLES to skip the pixels after each row.
         c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), @intCast(aw));
-        c.glTexSubImage2D(
-            @intCast(c.GL_TEXTURE_2D),
-            0,
-            @intCast(x0),
-            @intCast(y0),
-            @intCast(w),
-            @intCast(h),
-            @intCast(c.GL_RED),
-            @intCast(c.GL_UNSIGNED_BYTE),
-            @ptrCast(&atlas.pixels[@as(usize, y0) * aw + x0]),
-        );
+        switch (page.format) {
+            .alpha => {
+                c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+                c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.alpha_tex);
+                c.glTexSubImage3D(
+                    @intCast(c.GL_TEXTURE_2D_ARRAY),
+                    0,
+                    @intCast(x0),
+                    @intCast(y0),
+                    @intCast(page.layer),
+                    @intCast(w),
+                    @intCast(h),
+                    1,
+                    @intCast(c.GL_RED),
+                    @intCast(c.GL_UNSIGNED_BYTE),
+                    @ptrCast(&page.pixels[@as(usize, y0) * aw + x0]),
+                );
+            },
+            .rgba => {
+                c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+                c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.color_tex);
+                c.glTexSubImage3D(
+                    @intCast(c.GL_TEXTURE_2D_ARRAY),
+                    0,
+                    @intCast(x0),
+                    @intCast(y0),
+                    @intCast(page.layer),
+                    @intCast(w),
+                    @intCast(h),
+                    1,
+                    @intCast(c.GL_RGBA),
+                    @intCast(c.GL_UNSIGNED_BYTE),
+                    @ptrCast(&page.pixels[(@as(usize, y0) * aw + x0) * 4]),
+                );
+            },
+        }
         c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), 0);
-        self.stats.atlas_bytes = @as(usize, w) * @as(usize, h);
-        self.stats.atlas_full_upload = false;
+        self.stats.atlas_bytes += @as(usize, w) * @as(usize, h) * page.format.bytesPerPixel();
+    }
+
+    fn syncAtlas(self: *GlesRenderer, atlas: *Atlas) !void {
+        const aw: u32 = atlas.width;
+        const ah: u32 = atlas.height;
+        const n_alpha: u32 = atlas.pageCountOf(.alpha);
+        const n_color: u32 = atlas.pageCountOf(.rgba);
+        const n_pages = atlas.pageCount();
+        const dims_changed = self.atlas_tex_w != aw or self.atlas_tex_h != ah;
+        const layers_changed = self.alpha_layers != n_alpha or self.color_layers != n_color;
+
+        if (!self.atlas_uploaded or dims_changed or layers_changed) {
+            self.deleteAtlasTextures();
+            if (n_alpha > 0) {
+                c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+                try createArrayTexture(&self.alpha_tex, @intCast(c.GL_R8), @intCast(c.GL_RED), aw, ah, n_alpha);
+                self.alpha_layers = n_alpha;
+            }
+            if (n_color > 0) {
+                c.glActiveTexture(@intCast(c.GL_TEXTURE1));
+                try createArrayTexture(&self.color_tex, @intCast(c.GL_RGBA8), @intCast(c.GL_RGBA), aw, ah, n_color);
+                self.color_layers = n_color;
+            }
+            c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), 0);
+            self.atlas_tex_w = aw;
+            self.atlas_tex_h = ah;
+            self.atlas_uploaded = true;
+            self.page_sync.clearRetainingCapacity();
+            try self.page_sync.ensureTotalCapacity(self.allocator, n_pages);
+            for (0..n_pages) |i| {
+                const d = atlas.takePageDirty(@intCast(i));
+                self.uploadPageFull(atlas, @intCast(i));
+                self.page_sync.appendAssumeCapacity(.{ .uploaded = true, .generation = d.generation });
+            }
+            // If the page count shrank, drop stale sync entries.
+            self.page_sync.items.len = n_pages;
+            return;
+        }
+
+        // Page array grew/shrank without layer-count changes is impossible
+        // (every page belongs to a format), but resizing page_sync keeps the
+        // indexing safe regardless.
+        if (self.page_sync.items.len != n_pages) {
+            try self.page_sync.ensureTotalCapacity(self.allocator, n_pages);
+            while (self.page_sync.items.len < n_pages) {
+                self.page_sync.appendAssumeCapacity(.{});
+            }
+            self.page_sync.items.len = n_pages;
+        }
+
+        for (0..n_pages) |i| {
+            const idx: u16 = @intCast(i);
+            const d = atlas.takePageDirty(idx);
+            const st = &self.page_sync.items[i];
+            if (!st.uploaded or st.generation != d.generation) {
+                self.uploadPageFull(atlas, idx);
+                st.uploaded = true;
+                st.generation = d.generation;
+            } else if (d.rect) |r| {
+                self.uploadPageRect(atlas, idx, r);
+            }
+        }
     }
 };

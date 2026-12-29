@@ -21,7 +21,8 @@ pub const Error = error{
     NoValue,
     /// A callback or formatter I/O operation failed.
     IoError,
-    /// Output accounting overflowed inside libghostty-vt.
+    /// Output accounting overflowed inside libghostty-vt, or an image size
+    /// computation overflowed `usize`.
     LimitExceeded,
     /// A paste was refused because it could inject commands (pass
     /// `allow_unsafe = true` after confirming with the user).

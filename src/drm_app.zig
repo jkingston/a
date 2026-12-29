@@ -42,6 +42,7 @@ const vt = @import("vt/root.zig");
 const render = @import("render/render.zig");
 const grid = render.grid;
 const render_list_mod = render.render_list;
+const image_list_mod = render.image_list;
 const font_mod = @import("render/font.zig");
 const gles = @import("render/gles_renderer.zig");
 const session = @import("platform/drm/session.zig");
@@ -484,6 +485,56 @@ const RepeatState = struct {
     interval_ms: u64,
 };
 
+const ImageKey = struct {
+    id: u32,
+    generation: u64,
+};
+
+const CachedImage = struct {
+    handle: u32,
+    width: u32,
+    height: u32,
+    last_frame: u64,
+};
+
+/// Convert decoded VT image pixels (RGB/RGBA/gray/gray-alpha, tightly packed)
+/// into straight-alpha RGBA8888 for the GPU image texture path.
+fn imageToRgba(gpa: Allocator, img: vt.ImagePixels) ![]u8 {
+    const px_count = @as(usize, img.width) * @as(usize, img.height);
+    const out = try gpa.alloc(u8, px_count * 4);
+    errdefer gpa.free(out);
+    switch (img.format) {
+        .rgba => @memcpy(out, img.pixels[0 .. px_count * 4]),
+        .rgb => {
+            for (0..px_count) |i| {
+                out[i * 4 + 0] = img.pixels[i * 3 + 0];
+                out[i * 4 + 1] = img.pixels[i * 3 + 1];
+                out[i * 4 + 2] = img.pixels[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            }
+        },
+        .gray => {
+            for (0..px_count) |i| {
+                const v = img.pixels[i];
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = 255;
+            }
+        },
+        .gray_alpha => {
+            for (0..px_count) |i| {
+                const v = img.pixels[i * 2];
+                out[i * 4 + 0] = v;
+                out[i * 4 + 1] = v;
+                out[i * 4 + 2] = v;
+                out[i * 4 + 3] = img.pixels[i * 2 + 1];
+            }
+        },
+    }
+    return out;
+}
+
 const DrmApp = struct {
     gpa: Allocator,
     io: Io,
@@ -514,6 +565,9 @@ const DrmApp = struct {
     atlas: render.atlas.Atlas,
     scratch: app_mod.RenderScratch,
     render_list: render_list_mod.RenderList,
+    image_list: image_list_mod.ImageList,
+    image_cache: std.AutoHashMapUnmanaged(ImageKey, CachedImage) = .empty,
+    image_frame: u64 = 0,
     cpu_frame: render.frame.Frame = undefined,
     cpu_frame_ready: bool = false,
 
@@ -627,6 +681,8 @@ const DrmApp = struct {
         var atlas = try render.atlas.Atlas.initDefault(gpa);
         errdefer atlas.deinit();
         const render_list = render_list_mod.RenderList.init(gpa);
+        var image_list = image_list_mod.ImageList.init(gpa);
+        errdefer image_list.deinit();
 
         var kbd: ?kb.Keyboard = kb.Keyboard.init(.{
             .keymap = .environment,
@@ -705,6 +761,7 @@ const DrmApp = struct {
             .atlas = atlas,
             .scratch = scratch,
             .render_list = render_list,
+            .image_list = image_list,
             .presenter = .{ .allocator = gpa },
             .pointer = pointer,
             .key_enc = key_enc,
@@ -744,6 +801,8 @@ const DrmApp = struct {
         self.vt_snap.deinit();
         self.scratch.deinit(self.gpa);
         self.render_list.deinit();
+        self.image_list.deinit();
+        self.image_cache.deinit(self.gpa);
         if (self.cpu_frame_ready) {
             self.cpu_frame.deinit(self.gpa);
             self.cpu_frame_ready = false;
@@ -806,6 +865,7 @@ const DrmApp = struct {
     fn teardownSession(self: *DrmApp) void {
         self.active = false;
         if (self.input_ctx) |*ctx| ctx.pause();
+        self.clearImageCache();
         if (self.gpu) |*g| {
             g.deinit();
             self.gpu = null;
@@ -926,6 +986,7 @@ const DrmApp = struct {
     }
 
     fn fallbackToCpu(self: *DrmApp) void {
+        self.clearImageCache();
         if (self.gpu) |*g| {
             g.deinit();
             self.gpu = null;
@@ -1350,6 +1411,69 @@ const DrmApp = struct {
     // Rendering
     // -----------------------------------------------------------------------
 
+    fn clearImageCache(self: *DrmApp) void {
+        if (self.gpu) |*g| {
+            var it = self.image_cache.iterator();
+            while (it.next()) |entry| g.destroyImageTexture(entry.value_ptr.handle);
+        }
+        self.image_cache.clearRetainingCapacity();
+        self.image_list.clear();
+    }
+
+    /// Synchronise GPU image textures with the VT snapshot placements and build
+    /// the ordered image list for this frame. GPU-only; the CPU fallback keeps
+    /// text rendering and skips image placements.
+    fn buildImageList(self: *DrmApp) !void {
+        const gpu = if (self.gpu) |*g| g else return;
+        self.image_list.clear();
+        self.image_frame +%= 1;
+        const frame_id = self.image_frame;
+        const m = self.font.metrics;
+
+        for (self.vt_snap.images.items) |placement| {
+            const key: ImageKey = .{ .id = placement.image_id, .generation = placement.image_generation };
+            var cached: CachedImage = undefined;
+            if (self.image_cache.getPtr(key)) |ptr| {
+                ptr.last_frame = frame_id;
+                cached = ptr.*;
+            } else {
+                var img = self.term.fetchSnapshotImagePixels(self.gpa, placement) catch |err| {
+                    self.logThrottled("image fetch failed: {s}", .{@errorName(err)});
+                    continue;
+                } orelse continue;
+                defer img.deinit(self.gpa);
+                const rgba = try imageToRgba(self.gpa, img);
+                defer self.gpa.free(rgba);
+                const handle = gpu.createImageTexture(img.width, img.height, rgba) catch |err| {
+                    self.logThrottled("image upload failed: {s}", .{@errorName(err)});
+                    continue;
+                };
+                cached = .{ .handle = handle, .width = img.width, .height = img.height, .last_frame = frame_id };
+                self.image_cache.put(self.gpa, key, cached) catch |err| {
+                    gpu.destroyImageTexture(handle);
+                    return err;
+                };
+            }
+            if (image_list_mod.quadFromPlacement(placement, m.cell_width, m.cell_height, cached.handle, cached.width, cached.height)) |quad| {
+                self.image_list.append(quad);
+            }
+        }
+
+        var expired_keys: std.ArrayList(ImageKey) = .empty;
+        defer expired_keys.deinit(self.gpa);
+        var it = self.image_cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.last_frame != frame_id) {
+                expired_keys.append(self.gpa, entry.key_ptr.*) catch {};
+            }
+        }
+        for (expired_keys.items) |key| {
+            if (self.image_cache.fetchRemove(key)) |removed| {
+                gpu.destroyImageTexture(removed.value.handle);
+            }
+        }
+    }
+
     fn renderFrame(self: *DrmApp) !void {
         if (!self.active) {
             self.dirty = false;
@@ -1380,8 +1504,18 @@ const DrmApp = struct {
                 };
                 if (self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
 
+                self.buildImageList() catch |err| {
+                    self.logThrottled("image list build failed: {s}", .{@errorName(err)});
+                };
                 self.presenter.beginFrame();
-                gpu.render(&self.render_list, &self.atlas, self.rtheme.background, self.presenter.width, self.presenter.height) catch |err| {
+                gpu.renderFrame(.{
+                    .list = &self.render_list,
+                    .atlas = &self.atlas,
+                    .clear_rgb = self.rtheme.background,
+                    .viewport_w = self.presenter.width,
+                    .viewport_h = self.presenter.height,
+                    .images = &self.image_list,
+                }) catch |err| {
                     log("GPU render failed ({s}); switching to CPU renderer", .{@errorName(err)});
                     self.fallbackToCpu();
                     return;

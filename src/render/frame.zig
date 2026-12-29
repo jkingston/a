@@ -247,6 +247,55 @@ pub const Frame = struct {
         }
     }
 
+    /// Blend a straight-alpha RGBA8888 source region over the frame.
+    ///
+    /// `pixels` is a row-major RGBA8 buffer with `pixels_stride` pixels per
+    /// row (pass the image/atlas width). The `w x h` region at (`src_x`,
+    /// `src_y`) is composited at top-left (`x`, `y`) with a constant `opacity`
+    /// multiplier (0 = skip, 255 = use source alpha as-is). Fully clipped, so
+    /// negative destinations are fine. Used for colour glyphs (atlas pages in
+    /// RGBA format) and CPU image reference drawing.
+    pub fn blendRgbaRegion(
+        self: *Frame,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        pixels: []const u8,
+        pixels_stride: u32,
+        src_x: u32,
+        src_y: u32,
+        opacity: u8,
+    ) void {
+        if (opacity == 0 or w == 0 or h == 0) return;
+        if (pixels_stride < w or @as(u64, src_x) + w > pixels_stride) return;
+        const stride_bytes = @as(usize, pixels_stride) * 4;
+        if (pixels.len < stride_bytes * @as(usize, h)) return;
+        if (@as(usize, src_y) + h > pixels.len / stride_bytes) return;
+        const c = clipRect(x, y, @intCast(w), @intCast(h), self.width, self.height) orelse return;
+        const cw: usize = c.w;
+        const ch: usize = c.h;
+        const off_x: usize = @intCast(@as(i64, c.x) - @as(i64, x));
+        const off_y: usize = @intCast(@as(i64, c.y) - @as(i64, y));
+        for (0..ch) |r| {
+            const src_row = @as(usize, src_y + off_y + @as(u32, @intCast(r))) * stride_bytes +
+                (@as(usize, src_x) + off_x) * 4;
+            const dst_row = @as(usize, c.y + @as(u32, @intCast(r))) * self.stride + c.x;
+            for (0..cw) |i| {
+                const s = pixels[src_row + i * 4 ..][0..4];
+                const a = if (opacity == 255) s[3] else color.mul255(s[3], opacity);
+                if (a == 0) continue;
+                const dst = &self.pixels[dst_row + i];
+                const src_rgb: Rgb = .{ .r = s[0], .g = s[1], .b = s[2] };
+                if (a == 255) {
+                    dst.* = src_rgb.toXrgb();
+                } else {
+                    dst.* = color.blendRgbOverXrgb(dst.*, src_rgb, a);
+                }
+            }
+        }
+    }
+
     /// Copy pixels from `src` (top-left `dst_x`, `dst_y`), clipped. Overlapping
     /// regions of the same frame are handled with memmove semantics.
     pub fn blit(self: *Frame, dst_x: i32, dst_y: i32, src: *const Frame) void {

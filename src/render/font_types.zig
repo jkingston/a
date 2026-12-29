@@ -60,9 +60,32 @@ pub const Metrics = struct {
     strike_thickness: f32,
 };
 
-/// A single rasterized glyph: 8-bit coverage bitmap plus placement relative to
-/// the pen position on the baseline. `coverage` is owned by the caller
-/// (allocated with the allocator passed to `rasterizeGlyph`).
+/// Pixel format of one rasterized glyph / atlas page / GPU atlas layer.
+///
+/// * `alpha` — 1 byte per texel, 8-bit coverage (monochrome / greyscale text).
+/// * `rgba`  — 4 bytes per texel, straight-alpha `R, G, B, A` row-major
+///   (FreeType `FT_PIXEL_MODE_BGRA` color glyphs: emoji, COLR, CBDT, ...).
+pub const GlyphFormat = enum(u8) {
+    alpha,
+    rgba,
+
+    pub fn bytesPerPixel(self: GlyphFormat) u8 {
+        return switch (self) {
+            .alpha => 1,
+            .rgba => 4,
+        };
+    }
+};
+
+/// A single rasterized glyph: pixel data plus placement relative to the pen
+/// position on the baseline. `coverage` is owned by the caller (allocated with
+/// the allocator passed to `rasterizeGlyph`).
+///
+/// Despite its historical name, `coverage` holds the glyph's pixels:
+///   * `format == .alpha`: `width * height` bytes, 0 = transparent, 255 = opaque.
+///   * `format == .rgba`: `width * height * 4` bytes, straight-alpha RGBA8888
+///     (not premultiplied; glyph colours are used as-is, not tinted by the
+///     cell foreground).
 pub const GlyphMask = struct {
     width: u16 = 0,
     height: u16 = 0,
@@ -73,8 +96,11 @@ pub const GlyphMask = struct {
     top: i16 = 0,
     /// Horizontal advance in pixels.
     advance: f32 = 0,
-    /// `width * height` bytes, row-major, 0 = transparent, 255 = opaque.
+    /// Row-major pixel data in `format`; see the struct docs.
     coverage: []const u8 = &.{},
+    /// Pixel format of `coverage`. Defaults to `.alpha` so all existing
+    /// coverage-only producers keep working unchanged.
+    format: GlyphFormat = .alpha,
 
     pub fn deinit(self: *GlyphMask, allocator: std.mem.Allocator) void {
         if (self.coverage.len != 0) allocator.free(self.coverage);
@@ -83,6 +109,23 @@ pub const GlyphMask = struct {
 
     pub fn isEmpty(self: *const GlyphMask) bool {
         return self.width == 0 or self.height == 0;
+    }
+
+    /// Number of bytes required for a `width x height` mask in `format`.
+    pub fn pixelLen(width: u16, height: u16, format: GlyphFormat) usize {
+        return @as(usize, width) * @as(usize, height) * @as(usize, format.bytesPerPixel());
+    }
+
+    /// Expected byte length of `coverage` for this mask.
+    pub fn expectedLen(self: *const GlyphMask) usize {
+        return pixelLen(self.width, self.height, self.format);
+    }
+
+    /// True when `coverage` holds exactly/at least the pixels this mask
+    /// describes. Callers of `rasterizeGlyph` may check this defensively.
+    pub fn isValid(self: *const GlyphMask) bool {
+        if (self.isEmpty()) return true;
+        return self.coverage.len >= self.expectedLen();
     }
 };
 
@@ -155,9 +198,24 @@ pub const Config = struct {
         "Arial Unicode MS",
         "monospace",
     },
+    /// Tried (after `fallback_families`, before generic `monospace`) for
+    /// codepoints missing from the primary face, to find colour emoji faces
+    /// (Noto Color Emoji, Apple Color Emoji, ...). A candidate is only used
+    /// when it actually maps the requested codepoint.
+    emoji_families: []const []const u8 = &.{
+        "Noto Color Emoji",
+        "Apple Color Emoji",
+        "Segoe UI Emoji",
+        "Twemoji",
+        "Noto Emoji",
+    },
     /// TrueType hinting: `false` requests `FT_LOAD_NO_HINTING` (unhinted,
     /// fractional advances), `true` uses FreeType's default bytecode hinting.
     hinting: bool = true,
+    /// Load colour glyphs (`FT_LOAD_COLOR`): colour emoji / COLR / CBDT
+    /// bitmaps are rasterized into straight-alpha RGBA `GlyphMask`s (and RGBA
+    /// atlas pages). When false, colour glyphs rasterize as blank/fallback.
+    color_glyphs: bool = true,
 };
 
 test "Style index round trip" {
@@ -172,6 +230,32 @@ test "Style index round trip" {
         try testing.expectEqual(i, s.index());
         try testing.expect(Style.fromIndex(i).eql(s));
     }
+}
+
+test "GlyphFormat byte sizes and GlyphMask validity" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(u8, 1), GlyphFormat.alpha.bytesPerPixel());
+    try testing.expectEqual(@as(u8, 4), GlyphFormat.rgba.bytesPerPixel());
+    try testing.expectEqual(@as(usize, 12), GlyphMask.pixelLen(3, 4, .alpha));
+    try testing.expectEqual(@as(usize, 48), GlyphMask.pixelLen(3, 4, .rgba));
+
+    const alpha_bytes = [_]u8{ 1, 2, 3, 4 };
+    const a: GlyphMask = .{ .width = 2, .height = 2, .coverage = &alpha_bytes };
+    try testing.expectEqual(GlyphFormat.alpha, a.format);
+    try testing.expect(a.isValid());
+    try testing.expectEqual(@as(usize, 4), a.expectedLen());
+    const short: GlyphMask = .{ .width = 2, .height = 2, .coverage = alpha_bytes[0..3] };
+    try testing.expect(!short.isValid());
+
+    // RGBA needs 4 bytes per pixel.
+    const bad_rgba: GlyphMask = .{ .width = 2, .height = 2, .format = .rgba, .coverage = &alpha_bytes };
+    try testing.expect(!bad_rgba.isValid());
+    const rgba_bytes: [16]u8 = @splat(255);
+    const c: GlyphMask = .{ .width = 2, .height = 2, .format = .rgba, .coverage = &rgba_bytes };
+    try testing.expect(c.isValid());
+    // Empty masks are always valid (no pixels required).
+    const empty: GlyphMask = .{ .width = 0, .height = 0, .format = .rgba };
+    try testing.expect(empty.isValid());
 }
 
 test "GlyphKey distinguishes kinds and styles" {

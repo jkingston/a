@@ -304,7 +304,7 @@ fn benchFont(
     std.debug.print(
         \\
         \\== [{s}] {d}x{d} cells ({d}x{d} px)  {d} frames  GL: {s} | {s} ==
-        \\  quads/frame: {d} (solid {d}, glyph {d})  draw calls: {d}  geometry: {d} B/frame (36 B/quad)
+        \\  quads/frame: {d} (solid {d}, glyph {d})  draw calls: {d}  geometry: {d} B/frame (40 B/quad)
         \\  atlas {d}x{d}: avg {d} B/frame uploaded, full-upload frames {d}/{d}, cached glyphs {d}
         \\
     , .{

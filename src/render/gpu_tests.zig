@@ -23,6 +23,9 @@ const gles = @import("gles_renderer.zig");
 
 const testing = std.testing;
 const Rgb = color.Rgb;
+const Rgba = color.Rgba;
+const GlyphKey = render.font_types.GlyphKey;
+const image_list = @import("image_list.zig");
 const Atlas = atlas_mod.Atlas;
 const Cell = grid.Cell;
 const Frame = render.frame.Frame;
@@ -436,21 +439,22 @@ test "atlas sync: full upload, dirty sub-rect, idle frame, mid-frame clear retry
     defer cpu_atlas.deinit();
     var font = FallbackFont.init();
 
-    // 1. First frame: whole page uploaded (16 KiB) even though no glyph exists.
+    // 1. First frame: no atlas page exists yet, so nothing is uploaded.
     var blank = try Scene.init(allocator, 2, 2);
     defer blank.deinit();
     {
         const px = try gpuReference(allocator, &off, &renderer, &list, &blank, &font, &gpu_atlas);
         defer allocator.free(px);
-        try testing.expect(renderer.stats.atlas_full_upload);
-        try testing.expectEqual(@as(usize, 128 * 128), renderer.stats.atlas_bytes);
+        try testing.expect(!renderer.stats.atlas_full_upload);
+        try testing.expectEqual(@as(usize, 0), renderer.stats.atlas_bytes);
         // A blank grid still emits one background-fill quad (no glyph quads).
         try testing.expectEqual(@as(usize, 1), renderer.stats.draw_calls);
-        try testing.expectEqual(@as(usize, 36), renderer.stats.geometry_bytes);
+        try testing.expectEqual(@as(usize, 40), renderer.stats.geometry_bytes);
         try testing.expectEqual(@as(usize, 0), renderer.stats.glyph_quads);
     }
 
-    // 2. Test card: new glyphs arrive through a dirty sub-rectangle upload.
+    // 2. Test card: the first page is created and uploaded whole; the result
+    //    matches the CPU reference exactly.
     var card = Scene.fromCard(allocator, try grid.makeTestCard(allocator, 40, 8));
     defer card.deinit();
     {
@@ -460,9 +464,10 @@ test "atlas sync: full upload, dirty sub-rect, idle frame, mid-frame clear retry
         defer allocator.free(gpu_px);
         const d = diffXrgb(cpu_px, gpu_px, off.width, off.height);
         try testing.expectEqual(@as(usize, 0), d.mismatched);
-        try testing.expect(!renderer.stats.atlas_full_upload);
-        try testing.expect(renderer.stats.atlas_bytes > 0);
-        try testing.expect(renderer.stats.atlas_bytes < 128 * 128);
+        try testing.expect(renderer.stats.atlas_full_upload);
+        try testing.expectEqual(@as(usize, 1), renderer.stats.atlas_full_pages);
+        try testing.expectEqual(@as(usize, 128 * 128), renderer.stats.atlas_bytes);
+        try testing.expect(gpu_atlas.pageCount() >= 1);
     }
 
     // 3. Same scene again: nothing new in the atlas, zero atlas bytes, one draw.
@@ -472,49 +477,96 @@ test "atlas sync: full upload, dirty sub-rect, idle frame, mid-frame clear retry
         try testing.expect(!renderer.stats.atlas_full_upload);
         try testing.expectEqual(@as(usize, 0), renderer.stats.atlas_bytes);
         try testing.expectEqual(@as(usize, 1), renderer.stats.draw_calls);
-        try testing.expectEqual(@as(usize, 36), renderer.stats.geometry_bytes / list.count());
+        try testing.expectEqual(@as(usize, 40), renderer.stats.geometry_bytes / list.count());
     }
 
-    // 4. Fresh 128x128 page: fill it with ~300 unique codepoint keys, then
-    //    paint a card needing ~100 new glyphs. The atlas clears mid-frame,
-    //    build() retries against the fresh page, the renderer uploads the
-    //    whole page and the result still matches the CPU reference exactly.
+    // 4. Multi-page rollover and LRU eviction on a small 64x32 atlas: a page
+    //    holds 10 columns x 4 shelves = 40 fallback glyphs.
     {
-        var prefill = try Scene.init(allocator, 20, 15);
-        defer prefill.deinit();
-        for (prefill.cells, 0..) |*cell, i| cell.* = .{ .codepoint = 0x0400 + @as(u21, @intCast(i)), .fg = .fromPalette(@intCast(1 + i % 14)) };
-        var clear_atlas = try Atlas.init(allocator, 128, 128);
-        defer clear_atlas.deinit();
-        renderer.invalidateAtlas(); // replacing the Atlas instance: force full upload
+        // 4a. Frame A fills page 0 with 40 distinct glyphs.
+        var scene_a = try Scene.init(allocator, 10, 4);
+        defer scene_a.deinit();
+        for (scene_a.cells, 0..) |*cell, i| cell.* = .{ .codepoint = 0x0400 + @as(u21, @intCast(i)), .fg = .fromPalette(@intCast(1 + i % 14)) };
+        var atlas_mp = try Atlas.initWithLimits(allocator, 64, 32, .{
+            .alpha_pages = 1,
+            .alpha_pages_hard = 2,
+            .rgba_pages = 1,
+            .rgba_pages_hard = 1,
+        });
+        defer atlas_mp.deinit();
+        renderer.invalidateAtlas();
+        var cpu_mp = try Atlas.initWithLimits(allocator, 64, 32, .{
+            .alpha_pages = 1,
+            .alpha_pages_hard = 2,
+            .rgba_pages = 1,
+            .rgba_pages_hard = 1,
+        });
+        defer cpu_mp.deinit();
         {
-            const px = try gpuReference(allocator, &off, &renderer, &list, &prefill, &font, &clear_atlas);
-            defer allocator.free(px);
-            try testing.expectEqual(@as(u32, 0), clear_atlas.generation);
-            try testing.expect(clear_atlas.count() > 250);
-        }
-        {
-            // CPU reference with a fresh 128x128 atlas (the card's glyphs fit).
-            var fresh_cpu_atlas = try Atlas.init(allocator, 128, 128);
-            defer fresh_cpu_atlas.deinit();
-            const cpu_px = try cpuReference(allocator, off.width, off.height, &card, &font, &fresh_cpu_atlas);
-            defer allocator.free(cpu_px);
-            const gpu_px = try gpuReference(allocator, &off, &renderer, &list, &card, &font, &clear_atlas);
-            defer allocator.free(gpu_px);
-            const d = diffXrgb(cpu_px, gpu_px, off.width, off.height);
-            logErr("mid-frame clear retry: mismatched={d} max_diff={d} atlas_gen={d} full_upload={}", .{ d.mismatched, d.max_channel_diff, clear_atlas.generation, renderer.stats.atlas_full_upload });
-            try testing.expectEqual(@as(u32, 1), clear_atlas.generation);
+            const d = try checkScene(allocator, &off, &renderer, &list, &scene_a, &font, &atlas_mp, &cpu_mp, "mp-page0", 0);
             try testing.expectEqual(@as(usize, 0), d.mismatched);
+            try testing.expectEqual(@as(usize, 1), atlas_mp.pageCount());
+            try testing.expect(renderer.stats.atlas_full_pages == 1);
+        }
+        // 4b. Frame B with 40 new glyphs evicts and reuses page 0: full-layer
+        //     re-upload (generation bump), still one layer, bit-exact.
+        {
+            var scene_b = try Scene.init(allocator, 10, 4);
+            defer scene_b.deinit();
+            for (scene_b.cells, 0..) |*cell, i| cell.* = .{ .codepoint = 0x0500 + @as(u21, @intCast(i)), .fg = .fromPalette(@intCast(1 + i % 14)) };
+            const d = try checkScene(allocator, &off, &renderer, &list, &scene_b, &font, &atlas_mp, &cpu_mp, "mp-evict-reuse", 0);
+            try testing.expectEqual(@as(usize, 0), d.mismatched);
+            try testing.expectEqual(@as(usize, 1), atlas_mp.pageCount());
             try testing.expect(renderer.stats.atlas_full_upload);
+            try testing.expectEqual(@as(usize, 1), renderer.stats.atlas_full_pages);
+        }
+        // 4c. Frame C needs 60 distinct glyphs at once: page 0 is pinned, so a
+        //     second layer (hard-cap growth) is appended and both upload whole.
+        {
+            var scene_c = try Scene.init(allocator, 10, 6);
+            defer scene_c.deinit();
+            for (scene_c.cells, 0..) |*cell, i| cell.* = .{ .codepoint = 0x0600 + @as(u21, @intCast(i)), .fg = .fromPalette(@intCast(1 + i % 14)) };
+            const d = try checkScene(allocator, &off, &renderer, &list, &scene_c, &font, &atlas_mp, &cpu_mp, "mp-two-pages", 0);
+            try testing.expectEqual(@as(usize, 0), d.mismatched);
+            try testing.expectEqual(@as(usize, 2), atlas_mp.pageCount());
+            try testing.expectEqual(@as(usize, 2), renderer.stats.atlas_full_pages);
+            var layers_seen = [_]bool{ false, false };
+            for (list.quads.items) |q| {
+                if (q.kind == .alpha) layers_seen[q.layer] = true;
+            }
+            try testing.expect(layers_seen[0] and layers_seen[1]);
+        }
+        // 4d. Next frame touches only page 1's glyphs plus one new glyph:
+        //     page 0 (LRU, unpinned) is evicted/reused with a full-layer upload,
+        //     page 1 stays valid (no upload of layer 1).
+        {
+            var scene_d = try Scene.init(allocator, 41, 1);
+            defer scene_d.deinit();
+            scene_d.cells[0] = .{ .codepoint = 0x0600 + 45, .fg = .fromPalette(2) }; // lives on page 1
+            for (scene_d.cells[1..], 0..) |*cell, i| cell.* = .{ .codepoint = 0x0700 + @as(u21, @intCast(i)), .fg = .fromPalette(@intCast(3 + i % 10)) };
+            const d = try checkScene(allocator, &off, &renderer, &list, &scene_d, &font, &atlas_mp, &cpu_mp, "mp-lru-pinned", 0);
+            try testing.expectEqual(@as(usize, 0), d.mismatched);
+            try testing.expectEqual(@as(usize, 2), atlas_mp.pageCount());
+            try testing.expectEqual(@as(usize, 1), renderer.stats.atlas_full_pages);
+            try testing.expect(renderer.stats.atlas_full_upload);
+            try testing.expect(atlas_mp.contains(GlyphKey.forCodepoint(0x0600 + 45, .{})));
         }
     }
 
-    // 5. A page too small for one frame's glyphs fails loudly during build.
+    // 5. One pinned hard-capped page cannot hold one frame's glyphs: build
+    //    fails loudly with GlyphAtlasOverflow and never clears referenced texels.
     {
-        var tiny = try Atlas.init(allocator, 64, 64);
+        var tiny = try Atlas.initWithLimits(allocator, 64, 64, .{
+            .alpha_pages = 1,
+            .alpha_pages_hard = 1,
+            .rgba_pages = 1,
+            .rgba_pages_hard = 1,
+        });
         defer tiny.deinit();
         var big = Scene.fromCard(allocator, try grid.makeTestCard(allocator, 80, 24));
         defer big.deinit();
         try testing.expectError(error.GlyphAtlasOverflow, rl.build(&list, &big.snap, &font, &tiny, big.options()));
+        try testing.expectEqual(@as(u32, 0), tiny.pageAt(0).generation);
     }
 }
 
@@ -539,4 +591,368 @@ test "empty list clears to clear_rgb without issuing a draw" {
 
     // Invalid viewport is rejected before touching GL state.
     try testing.expectError(error.InvalidViewport, renderer.render(&list, &atlas, Rgb.fromHex(0), 0, 10));
+}
+
+// ---------------------------------------------------------------------------
+// Color glyphs and image layers
+// ---------------------------------------------------------------------------
+
+const ColorGlyphFont = struct {
+    metrics: render.font_types.Metrics = @import("fallback_font.zig").default_metrics,
+    fallback: FallbackFont = .init(),
+
+    pub fn init() ColorGlyphFont {
+        return .{};
+    }
+
+    pub fn rasterizeGlyph(self: *ColorGlyphFont, allocator: std.mem.Allocator, codepoint: u21, style: render.font_types.Style) !render.font_types.GlyphMask {
+        if (codepoint == 0x1F600) {
+            // 3x3 straight-alpha RGBA: red/green/blue/white plus a 50% alpha
+            // pixel and a fully transparent hole.
+            const px = [_]u8{
+                255, 0,   0, 255, 0,   255, 0,   255, 0,   0, 255, 255,
+                255, 255, 0, 255, 0,   0,   0,   0,   255, 0, 255, 128,
+                0,   0,   0, 255, 255, 255, 255, 255, 0,   0, 0,   0,
+            };
+            const buf = try allocator.dupe(u8, &px);
+            return .{ .width = 3, .height = 3, .left = 0, .top = 7, .advance = 9, .coverage = buf, .format = .rgba };
+        }
+        return self.fallback.rasterizeGlyph(allocator, codepoint, style);
+    }
+};
+
+test "GLES3 color glyphs: synthetic RGBA masks match CPU reference" {
+    const allocator = testing.allocator;
+    var font = ColorGlyphFont.init();
+    var off = try Offscreen.init(allocator, 96, 36);
+    defer off.deinit();
+    var renderer = try gles.GlesRenderer.init(allocator);
+    defer renderer.deinit();
+    var list = rl.RenderList.init(allocator);
+    defer list.deinit();
+    var gpu_atlas = try Atlas.init(allocator, 128, 128);
+    defer gpu_atlas.deinit();
+    var cpu_atlas = try Atlas.init(allocator, 128, 128);
+    defer cpu_atlas.deinit();
+
+    var s = try Scene.init(allocator, 8, 2);
+    defer s.deinit();
+    s.text(0, 0, "A", .{ .fg = .fromHex(0xFFFFFF), .bg = .fromHex(0x102030) });
+    s.text(0, 1, "B", .{ .fg = .fromPalette(10), .bg = .fromHex(0x332211) });
+    s.at(1, 0).* = .{ .codepoint = 0x1F600, .width = 2, .fg = .fromPalette(14), .bg = .fromHex(0x203040) };
+    s.at(2, 0).* = Cell.continuationOf(s.at(1, 0).*);
+    s.text(4, 0, "C", .{ .fg = .fromHex(0xFFFFFF), .bg = .fromHex(0x000000) });
+
+    const d = try checkScene(allocator, &off, &renderer, &list, &s, &font, &gpu_atlas, &cpu_atlas, "color-glyph-synth", 2);
+    logErr("color glyph synthetic: mismatched={d}/{d} max_diff={d}", .{ d.mismatched, d.total, d.max_channel_diff });
+    try testing.expect(d.max_channel_diff <= 2);
+    try testing.expectEqual(@as(usize, 0), d.gt2);
+    try testing.expectEqual(@as(usize, 1), renderer.stats.color_glyph_quads);
+    try testing.expectEqual(@as(usize, 1), gpu_atlas.pageCountOf(.rgba));
+    try testing.expectEqual(@as(usize, 1), gpu_atlas.pageCountOf(.alpha));
+    const emoji_entry = gpu_atlas.lookup(GlyphKey.forCodepoint(0x1F600, .{})).?;
+    try testing.expectEqual(@as(u16, 1), emoji_entry.page);
+    try testing.expectEqual(render.font_types.GlyphFormat.rgba, gpu_atlas.entryFormat(emoji_entry));
+
+    // One draw call for the whole cell list (backgrounds + alpha + RGBA).
+    try testing.expectEqual(@as(usize, 1), renderer.stats.draw_calls);
+}
+
+fn readPixel(px: []const u32, width: u32, x: i32, y: i32) Rgb {
+    const ux: usize = @intCast(x);
+    const uy: usize = @intCast(y);
+    return Rgb.fromXrgb(px[uy * width + ux]);
+}
+
+fn expectPixel(px: []const u32, width: u32, x: i32, y: i32, want: Rgb) !void {
+    const got = readPixel(px, width, x, y);
+    if (!got.eql(want)) {
+        logErr("pixel ({d},{d}): got #{x:0>2}{x:0>2}{x:0>2} want #{x:0>2}{x:0>2}{x:0>2}", .{
+            x, y, got.r, got.g, got.b, want.r, want.g, want.b,
+        });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "GLES3 images: texture upload, blending, crop, scale, update and z-order" {
+    const allocator = testing.allocator;
+    var off = try Offscreen.init(allocator, 64, 32);
+    defer off.deinit();
+    var renderer = try gles.GlesRenderer.init(allocator);
+    defer renderer.deinit();
+    var list = rl.RenderList.init(allocator);
+    defer list.deinit();
+    var atlas = try Atlas.init(allocator, 32, 32);
+    defer atlas.deinit();
+    var images = image_list.ImageList.init(allocator);
+    defer images.deinit();
+
+    const black = Rgb.fromHex(0x000000);
+    const red = Rgba.init(255, 0, 0, 255);
+    const green_half = Rgba.init(0, 255, 0, 128);
+    const blue = Rgba.init(0, 0, 255, 255);
+    const white = Rgba.init(255, 255, 255, 255);
+    const yellow = Rgba.init(255, 255, 0, 255);
+    const magenta = Rgba.init(255, 0, 255, 255);
+
+    // 2x2 RGBA texture: row 0 = opaque red, 50% green; row 1 = blue, white.
+    const px2x2 = [_]u8{
+        255, 0, 0,   255, 0,   255, 0,   128,
+        0,   0, 255, 255, 255, 255, 255, 255,
+    };
+    const tex = try renderer.createImageTexture(2, 2, &px2x2);
+    try testing.expect((renderer.imageTextureSize(tex) orelse unreachable).width == 2);
+    try testing.expectError(error.InvalidImageData, renderer.createImageTexture(2, 2, px2x2[0..15]));
+    try testing.expectError(error.InvalidImageSize, renderer.createImageTexture(0, 2, &px2x2));
+
+    // 1:1 full texture at (2,1): straight-alpha blending over black.
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 2, .dst_y = 1, .layer = .above_text });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    var out = try off.readXrgb(allocator);
+    defer allocator.free(out);
+    try expectPixel(out, off.width, 2, 1, red.toRgb());
+    try expectPixel(out, off.width, 3, 1, Rgb.fromXrgb(color.blendOverXrgb(black.toXrgb(), green_half)));
+    try expectPixel(out, off.width, 2, 2, blue.toRgb());
+    try expectPixel(out, off.width, 3, 2, white.toRgb());
+    try expectPixel(out, off.width, 1, 1, black);
+    try testing.expectEqual(@as(usize, 1), renderer.stats.image_draws);
+    try testing.expectEqual(@as(usize, 0), renderer.stats.draw_calls - renderer.stats.image_draws); // no cell quads
+
+    // Constant opacity multiplies source alpha.
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 6, .dst_y = 1, .opacity = 128, .layer = .above_text });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 6, 1, Rgb.fromXrgb(color.blendOverXrgb(black.toXrgb(), Rgba.init(255, 0, 0, 128))));
+    try expectPixel(out, off.width, 7, 1, Rgb.fromXrgb(color.blendOverXrgb(black.toXrgb(), Rgba.init(0, 255, 0, color.mul255(128, 128)))));
+
+    // Integer crop + scaling: crop the 1x1 red texel to 4x4; crop blue 1x1 1:1.
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 10, .dst_y = 4, .dst_w = 4, .dst_h = 4, .src_x = 0, .src_y = 0, .src_w = 1, .src_h = 1 });
+    images.append(.{ .texture = tex, .dst_x = 16, .dst_y = 4, .src_x = 0, .src_y = 1, .src_w = 1, .src_h = 1 });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    for (0..4) |dy| {
+        for (0..4) |dx| try expectPixel(out, off.width, 10 + @as(i32, @intCast(dx)), 4 + @as(i32, @intCast(dy)), red.toRgb());
+    }
+    try expectPixel(out, off.width, 16, 4, blue.toRgb());
+    try expectPixel(out, off.width, 17, 4, black); // crop is exactly 1x1
+
+    // Sub-rectangle texture update: repaint the red texel yellow.
+    const yellow_px = [_]u8{ 255, 255, 0, 255 };
+    try renderer.updateImageTextureRect(tex, 0, 0, 1, 1, &yellow_px);
+    try testing.expectError(error.UnknownImageTexture, renderer.updateImageTexture(999_999, &yellow_px));
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 20, .dst_y = 5, .src_x = 0, .src_y = 0, .src_w = 1, .src_h = 1 });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 20, 5, yellow.toRgb());
+
+    // Whole-texture update: 2x2 all blue.
+    const all_blue = [_]u8{
+        0, 0, 255, 255, 0, 0, 255, 255,
+        0, 0, 255, 255, 0, 0, 255, 255,
+    };
+    try renderer.updateImageTexture(tex, &all_blue);
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 24, .dst_y = 5 });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 24, 5, blue.toRgb());
+    try expectPixel(out, off.width, 25, 6, blue.toRgb());
+
+    // Z-order within a layer: higher z draws later (regardless of append order),
+    // equal z keeps append order. Unknown handles are skipped.
+    const px_mag = [_]u8{ 255, 0, 255, 255 };
+    const px_cyan = [_]u8{ 0, 255, 255, 255 };
+    const tex_mag = try renderer.createImageTexture(1, 1, &px_mag);
+    const tex_cyan = try renderer.createImageTexture(1, 1, &px_cyan);
+    images.clear();
+    images.append(.{ .texture = tex, .dst_x = 28, .dst_y = 8, .z = 5 }); // yellow (updated) on top
+    images.append(.{ .texture = tex_mag, .dst_x = 28, .dst_y = 8, .z = 0 });
+    images.append(.{ .texture = 999_999, .dst_x = 40, .dst_y = 8, .z = 9 });
+    images.append(.{ .texture = tex_cyan, .dst_x = 30, .dst_y = 8, .z = 1 });
+    images.append(.{ .texture = tex_mag, .dst_x = 30, .dst_y = 8, .z = 1 }); // same z: drawn after cyan
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 28, 8, blue.toRgb());
+    try expectPixel(out, off.width, 30, 8, magenta.toRgb());
+    try testing.expectEqual(@as(usize, 4), renderer.stats.image_draws);
+
+    // Destroyed handles are skipped and the texture is gone.
+    renderer.destroyImageTexture(tex_mag);
+    try testing.expect(renderer.imageTextureSize(tex_mag) == null);
+    images.clear();
+    images.append(.{ .texture = tex_mag, .dst_x = 44, .dst_y = 8 });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 44, 8, black);
+    try testing.expectEqual(@as(usize, 0), renderer.stats.image_draws);
+}
+
+test "GLES3 color glyphs: real emoji font matches CPU reference when installed" {
+    const allocator = testing.allocator;
+    const families = [_][]const u8{ "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Twemoji" };
+    var font: ?font_mod.Font = null;
+    var picked: []const u8 = "";
+    // Prefer the normal terminal font (exercises the emoji fallback face +
+    // scaling to the primary cell box); fall back to an emoji family alone.
+    {
+        var f = try font_mod.Font.init(allocator, .{ .size_px = 14.0 });
+        if (!f.using_bitmap_fallback) {
+            var probe = f.rasterizeGlyph(allocator, 0x1F600, .{}) catch font_mod.GlyphMask{};
+            const ok = probe.format == .rgba and !probe.isEmpty();
+            probe.deinit(allocator);
+            if (ok) {
+                font = f;
+                picked = "default terminal font fallback";
+            } else f.deinit();
+        } else f.deinit();
+    }
+    if (font == null) for (families) |family| {
+        var f = try font_mod.Font.init(allocator, .{ .family = family, .size_px = 16.0 });
+        if (f.using_bitmap_fallback) {
+            f.deinit();
+            continue;
+        }
+        var probe = f.rasterizeGlyph(allocator, 0x1F600, .{}) catch {
+            f.deinit();
+            continue;
+        };
+        const ok = probe.format == .rgba and !probe.isEmpty();
+        probe.deinit(allocator);
+        if (!ok) {
+            f.deinit();
+            continue;
+        }
+        font = f;
+        picked = family;
+        break;
+    };
+    var real_font = font orelse return error.SkipZigTest;
+    defer real_font.deinit();
+    std.debug.print("\ngpu_tests: real color emoji font {s} cell={d:.2}x{d:.2}\n", .{ picked, real_font.metrics.cell_width, real_font.metrics.cell_height });
+
+    const vw: u32 = @max(640, @as(u32, @intFromFloat(@ceil(real_font.metrics.cell_width * 4.0))) + 16);
+    const vh: u32 = @max(360, @as(u32, @intFromFloat(@ceil(real_font.metrics.cell_height * 4.0))) + 16);
+    var off = try Offscreen.init(allocator, vw, vh);
+    defer off.deinit();
+    var renderer = try gles.GlesRenderer.init(allocator);
+    defer renderer.deinit();
+    var list = rl.RenderList.init(allocator);
+    defer list.deinit();
+    var gpu_atlas = try Atlas.init(allocator, 1024, 1024);
+    defer gpu_atlas.deinit();
+    var cpu_atlas = try Atlas.init(allocator, 1024, 1024);
+    defer cpu_atlas.deinit();
+
+    var s = try Scene.init(allocator, 4, 2);
+    defer s.deinit();
+    s.at(0, 0).* = .{ .codepoint = 0x1F600, .width = 2, .fg = .fromPalette(15), .bg = .fromHex(0x203040) };
+    s.at(1, 0).* = Cell.continuationOf(s.at(0, 0).*);
+    s.at(2, 1).* = .{ .codepoint = 0x1F680, .width = 2, .fg = .fromPalette(14), .bg = .fromHex(0x402030) };
+    s.at(3, 1).* = Cell.continuationOf(s.at(2, 1).*);
+
+    const d = try checkScene(allocator, &off, &renderer, &list, &s, &real_font, &gpu_atlas, &cpu_atlas, "real-emoji", 2);
+    logErr("real emoji: mismatched={d}/{d} max_diff={d}", .{ d.mismatched, d.total, d.max_channel_diff });
+    try testing.expect(d.max_channel_diff <= 2);
+    try testing.expectEqual(@as(usize, 0), d.gt2);
+    try testing.expect(renderer.stats.color_glyph_quads >= 1);
+    try testing.expect(gpu_atlas.pageCountOf(.rgba) >= 1);
+}
+
+test "GLES3 image layers interleave with cell backgrounds and text" {
+    const allocator = testing.allocator;
+    var off = try Offscreen.init(allocator, 32, 18);
+    defer off.deinit();
+    var renderer = try gles.GlesRenderer.init(allocator);
+    defer renderer.deinit();
+    var list = rl.RenderList.init(allocator);
+    defer list.deinit();
+    var atlas = try Atlas.init(allocator, 64, 64);
+    defer atlas.deinit();
+    var images = image_list.ImageList.init(allocator);
+    defer images.deinit();
+
+    const black = Rgb.fromHex(0x000000);
+    const red = Rgb.fromHex(0xFF0000);
+    const yellow_px = [_]u8{ 255, 255, 0, 255 };
+    const cyan_px = [_]u8{ 0, 255, 255, 255 };
+    const blue_px = [_]u8{ 0, 0, 255, 255 };
+    const yellow = try renderer.createImageTexture(1, 1, &yellow_px);
+    const cyan = try renderer.createImageTexture(1, 1, &cyan_px);
+    const blue = try renderer.createImageTexture(1, 1, &blue_px);
+
+    // Manual list with explicit painter boundaries:
+    //   quad 0: grid background (black 8x8),          clear_end = 1
+    //   quad 1: cell background fill (red 4x4),       backgrounds_end = 2
+    list.clear();
+    list.appendSolid(0, 0, 8, 8, black);
+    list.clear_end = list.quads.items.len;
+    list.appendSolid(0, 0, 4, 4, red);
+    list.backgrounds_end = list.quads.items.len;
+
+    // below_background at (0,0) is covered by the cell background; at (6,6)
+    // it stays visible over the grid background.
+    // below_text at (0,2) draws over the cell background.
+    // above_text at (0,0) draws over the cell background.
+    images.clear();
+    images.append(.{ .texture = yellow, .dst_x = 0, .dst_y = 0, .layer = .below_background });
+    images.append(.{ .texture = yellow, .dst_x = 6, .dst_y = 6, .layer = .below_background });
+    images.append(.{ .texture = cyan, .dst_x = 0, .dst_y = 2, .layer = .below_text });
+    images.append(.{ .texture = blue, .dst_x = 0, .dst_y = 0, .layer = .above_text });
+
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = Rgb.fromHex(0xFFFFFF), .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    var out = try off.readXrgb(allocator);
+    defer allocator.free(out);
+    try expectPixel(out, off.width, 0, 0, Rgb.fromHex(0x0000FF)); // above_text wins
+    try expectPixel(out, off.width, 0, 1, red); // cell bg over below_background
+    try expectPixel(out, off.width, 0, 2, Rgb.fromHex(0x00FFFF)); // below_text over cell bg
+    try expectPixel(out, off.width, 1, 3, red); // 1x1 below_text covers only (0,2)
+    try expectPixel(out, off.width, 1, 1, red);
+    try expectPixel(out, off.width, 6, 6, Rgb.fromHex(0xFFFF00)); // below_background outside cell bg
+    try expectPixel(out, off.width, 7, 7, black); // grid background
+    try testing.expectEqual(@as(usize, 4), renderer.stats.image_draws);
+    // 2 quad ranges + 4 image placements (below_bg has 2) = 6 draw calls.
+    try testing.expectEqual(@as(usize, 6), renderer.stats.draw_calls);
+
+    // Real painter output: cell bg red + fallback 'A' white on top of a
+    // below_text opaque green image; an above_text magenta pixel covers part
+    // of the glyph ink.
+    var font = FallbackFont.init();
+    var scene = try Scene.init(allocator, 4, 2);
+    defer scene.deinit();
+    scene.text(0, 0, "A", .{ .fg = .fromHex(0xFFFFFF), .bg = .fromHex(0xFF0000) });
+    try rl.build(&list, &scene.snap, &font, &atlas, scene.options());
+    const green_px = [_]u8{ 0, 255, 0, 255 };
+    const mag_px = [_]u8{ 255, 0, 255, 255 };
+    const green = try renderer.createImageTexture(1, 1, &green_px);
+    const mag = try renderer.createImageTexture(1, 1, &mag_px);
+    images.clear();
+    images.append(.{ .texture = green, .dst_x = 0, .dst_y = 0, .dst_w = 6, .dst_h = 9, .layer = .below_text });
+    images.append(.{ .texture = mag, .dst_x = 1, .dst_y = 0, .layer = .above_text });
+    off.begin();
+    try renderer.renderFrame(.{ .list = &list, .atlas = &atlas, .clear_rgb = black, .viewport_w = off.width, .viewport_h = off.height, .images = &images });
+    allocator.free(out);
+    out = try off.readXrgb(allocator);
+    try expectPixel(out, off.width, 0, 0, Rgb.fromHex(0x00FF00)); // below_text covers cell bg, no glyph ink
+    try expectPixel(out, off.width, 1, 0, Rgb.fromHex(0xFF00FF)); // above_text over glyph ink
+    try expectPixel(out, off.width, 2, 0, Rgb.fromHex(0xFFFFFF)); // 'A' row0 " .###." -> x=2 ink
+    try expectPixel(out, off.width, 6, 0, scene.theme.background); // outside cell, grid background
+    try testing.expectEqual(@as(usize, 2), renderer.stats.image_draws);
 }

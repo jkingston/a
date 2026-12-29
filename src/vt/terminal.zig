@@ -52,6 +52,9 @@ const Point = types.Point;
 const Selection = types.Selection;
 
 pub const Snapshot = snapshot_mod.Snapshot;
+pub const ImagePixels = snapshot_mod.ImagePixels;
+pub const ImageFormat = snapshot_mod.ImageFormat;
+pub const ImagePlacement = snapshot_mod.ImagePlacement;
 
 fn opt(comptime v: c_int) c.GhosttyTerminalOption {
     return @intCast(v);
@@ -63,6 +66,12 @@ fn scrollTag(comptime v: c_int) c.GhosttyTerminalScrollViewportTag {
     return @intCast(v);
 }
 fn fmtOpt(comptime v: c_int) c.GhosttyFormatterOption {
+    return @intCast(v);
+}
+fn gfxData(comptime v: c_int) c.GhosttyKittyGraphicsData {
+    return @intCast(v);
+}
+fn imgData(comptime v: c_int) c.GhosttyKittyGraphicsImageData {
     return @intCast(v);
 }
 
@@ -241,6 +250,17 @@ const Impl = struct {
 
     fn mode(self: *const Impl, m: c.GhosttyMode) bool {
         return self.queryMode(m) orelse false;
+    }
+
+    /// Borrowed Kitty graphics storage handle for the active screen, or null
+    /// when the library has none. `error.Unsupported` when libghostty-vt was
+    /// built without Kitty graphics.
+    fn kittyGraphics(self: *const Impl) Error!c.GhosttyKittyGraphics {
+        var gfx: c.GhosttyKittyGraphics = null;
+        const res = c.ghostty_terminal_get(self.handle, tdata(c.GHOSTTY_TERMINAL_DATA_KITTY_GRAPHICS), @ptrCast(&gfx));
+        if (res == c.GHOSTTY_UNSUPPORTED) return error.Unsupported;
+        try types.check(res);
+        return gfx;
     }
 
     fn freeHandles(self: *Impl) void {
@@ -665,6 +685,132 @@ pub const Terminal = struct {
     /// `updateRenderState` succeeded and nothing mutated the terminal since).
     pub fn renderStateReady(self: *const Terminal) bool {
         return self.impl.updated;
+    }
+
+    // -- Kitty graphics pixels -------------------------------------------------
+
+    /// Storage-level change counter for the active screen's Kitty graphics
+    /// (`GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION`). It changes whenever a
+    /// program sends, replaces, places or deletes an image, and is 0 before
+    /// anything has changed the storage. Values are never reused (not across
+    /// screens, resets or terminals). It does not change when scrolling or
+    /// resizing only moves placements; use the render state for positions.
+    ///
+    /// Useful for retrying a fetch that returned null because the pixels were
+    /// still arriving (that case does not bump the image's generation).
+    pub fn kittyGraphicsGeneration(self: *const Terminal) Error!u64 {
+        const gfx = try self.impl.kittyGraphics() orelse return 0;
+        var gen: u64 = 0;
+        try types.check(c.ghostty_kitty_graphics_get(gfx, gfxData(c.GHOSTTY_KITTY_GRAPHICS_DATA_GENERATION), @ptrCast(&gen)));
+        return gen;
+    }
+
+    /// Current content generation of the Kitty image `image_id` on the
+    /// active screen, or null when no such image is stored (never sent,
+    /// evicted by the storage limit, deleted, disabled, or removed by reset).
+    /// Nonzero for every stored image; compares equal to
+    /// `ImagePlacement.image_generation` and `ImagePixels.generation`.
+    pub fn kittyImageGeneration(self: *const Terminal, image_id: u32) Error!?u64 {
+        const gfx = try self.impl.kittyGraphics() orelse return null;
+        const img = c.ghostty_kitty_graphics_image(gfx, image_id) orelse return null;
+        var gen: u64 = 0;
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION), @ptrCast(&gen)));
+        return gen;
+    }
+
+    /// Copy a Kitty graphics image's pixels out of libghostty-vt's storage.
+    ///
+    /// Looks up `image_id` on the active screen. Returns null (not an error)
+    /// when the image does not exist (missing, deleted, evicted, graphics
+    /// disabled), when `expected_generation` is non-null and no longer matches
+    /// the image's current generation (the image was replaced or an animation
+    /// advanced), or when the library reports that the pixels have not
+    /// arrived yet. Pass `null` for `expected_generation` to fetch whatever is
+    /// stored now. When fetching from a `Snapshot.images` placement, prefer
+    /// `fetchSnapshotImagePixels`, which passes the placement's generation so
+    /// a frame can never pair old geometry with new pixels.
+    ///
+    /// On success the pixels are copied into memory allocated from `gpa`
+    /// before returning, so the result is independent of later terminal
+    /// mutations and of the terminal's lifetime. Free it with
+    /// `ImagePixels.deinit(gpa)` (or let an arena release it). The copy is
+    /// always fully decoded and uncompressed, tightly packed row-major, with
+    /// `format` `.rgb`/`.rgba`/`.gray`/`.gray_alpha`; PNG payloads only decode
+    /// when the host installed `GHOSTTY_SYS_OPT_DECODE_PNG` via
+    /// `ghostty_sys_set`, and otherwise PNG transfers are rejected by the
+    /// terminal (see NOTES.md). Unknown/future formats, or pixel lengths that
+    /// disagree with the reported dimensions, return `error.Unsupported` /
+    /// `error.Unexpected`. Allocation failure returns `error.OutOfMemory`.
+    pub fn fetchImagePixels(
+        self: *const Terminal,
+        gpa: Allocator,
+        image_id: u32,
+        expected_generation: ?u64,
+    ) Error!?ImagePixels {
+        const gfx = try self.impl.kittyGraphics() orelse return null;
+        const img = c.ghostty_kitty_graphics_image(gfx, image_id) orelse return null;
+
+        var gen: u64 = 0;
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_GENERATION), @ptrCast(&gen)));
+        if (expected_generation) |want| {
+            if (want != gen) return null;
+        }
+
+        var width: u32 = 0;
+        var height: u32 = 0;
+        var format_c: c.GhosttyKittyImageFormat = @intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_RGBA);
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_WIDTH), @ptrCast(&width)));
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_HEIGHT), @ptrCast(&height)));
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_FORMAT), @ptrCast(&format_c)));
+        const format = try ImageFormat.fromC(format_c);
+
+        const stride = std.math.mul(usize, @as(usize, width), format.bytesPerPixel()) catch return error.LimitExceeded;
+        const expected_len = std.math.mul(usize, stride, @as(usize, height)) catch return error.LimitExceeded;
+        var reported_len: usize = 0;
+        try types.check(c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_EXPECTED_LEN), @ptrCast(&reported_len)));
+        if (reported_len != expected_len) return error.Unexpected;
+
+        // PIXELS returns NO_VALUE while a chunked transmission is still in
+        // flight (EXPECTED_LEN is already known then), and for images whose
+        // pixels otherwise are not available.
+        var px: c.GhosttyString = .{ .ptr = null, .len = 0 };
+        const px_res = c.ghostty_kitty_graphics_image_get(img, imgData(c.GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS), @ptrCast(&px));
+        if (px_res == c.GHOSTTY_NO_VALUE) return null;
+        try types.check(px_res);
+        if (px.len != expected_len) return error.Unexpected;
+        if (expected_len > 0 and px.ptr == null) return error.Unexpected;
+
+        var out: ImagePixels = .{
+            .width = width,
+            .height = height,
+            .format = format,
+            .stride = stride,
+            .expected_len = expected_len,
+            .generation = gen,
+        };
+        if (expected_len > 0) {
+            const buf = try gpa.alloc(u8, expected_len);
+            errdefer gpa.free(buf);
+            @memcpy(buf, px.ptr[0..expected_len]);
+            out.pixels = buf;
+        }
+        return out;
+    }
+
+    /// Fetch the pixels for a placement from `Snapshot.images`. The
+    /// placement's `image_generation` is checked: if the image was replaced or
+    /// advanced since the snapshot was captured, returns null rather than
+    /// mixing stale geometry with new pixels. Returns null when the image is
+    /// gone (deleted/evicted/reset); otherwise the same ownership and format
+    /// rules as `fetchImagePixels` apply. Does not mutate render state, so it
+    /// is safe to call between `captureSnapshot` and the next
+    /// `updateRenderState`.
+    pub fn fetchSnapshotImagePixels(
+        self: *const Terminal,
+        gpa: Allocator,
+        placement: ImagePlacement,
+    ) Error!?ImagePixels {
+        return self.fetchImagePixels(gpa, placement.image_id, placement.image_generation);
     }
 
     // -- Colours ---------------------------------------------------------------

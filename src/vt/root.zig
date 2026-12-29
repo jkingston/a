@@ -37,6 +37,8 @@ pub const Colors = snapshot.Colors;
 pub const ImagePlacement = snapshot.ImagePlacement;
 pub const ImageProtocol = snapshot.ImageProtocol;
 pub const ImageLayer = snapshot.ImageLayer;
+pub const ImageFormat = snapshot.ImageFormat;
+pub const ImagePixels = snapshot.ImagePixels;
 pub const KittyPlacementKind = snapshot.KittyPlacementKind;
 pub const RowRange = snapshot.RowRange;
 

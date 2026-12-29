@@ -153,6 +153,96 @@ pub const ImageProtocol = enum {
     }
 };
 
+/// Pixel format of a Kitty graphics image returned by
+/// `Terminal.fetchImagePixels` / `Terminal.fetchSnapshotImagePixels`.
+///
+/// The library stores images fully decoded and uncompressed: PNG payloads
+/// become `.rgba` (when a PNG decoder is installed), zlib payloads are
+/// inflated, and the format reported here is the in-memory layout of the
+/// pixels. `.gray` and `.gray_alpha` can only come from a decoder that
+/// produced them; raw Kitty transfers are `.rgb` or `.rgba`.
+///
+/// Pixels are row-major starting at the top-left corner, tightly packed
+/// (`stride == width * bytesPerPixel()`, no row padding).
+pub const ImageFormat = enum {
+    /// 3 bytes per pixel: R, G, B.
+    rgb,
+    /// 4 bytes per pixel: R, G, B, A (straight, non-premultiplied alpha).
+    rgba,
+    /// 1 byte per pixel: luminance.
+    gray,
+    /// 2 bytes per pixel: luminance, alpha.
+    gray_alpha,
+
+    /// Number of bytes per pixel in this format.
+    pub fn bytesPerPixel(self: ImageFormat) u8 {
+        return switch (self) {
+            .rgb => 3,
+            .rgba => 4,
+            .gray => 1,
+            .gray_alpha => 2,
+        };
+    }
+
+    /// Map a libghostty-vt `GhosttyKittyImageFormat`. `PNG` is never reported
+    /// for stored images (the library decodes PNG before storage); it and any
+    /// future format return `error.Unsupported`.
+    pub fn fromC(v: c.GhosttyKittyImageFormat) Error!ImageFormat {
+        return switch (v) {
+            c.GHOSTTY_KITTY_IMAGE_FORMAT_RGB => .rgb,
+            c.GHOSTTY_KITTY_IMAGE_FORMAT_RGBA => .rgba,
+            c.GHOSTTY_KITTY_IMAGE_FORMAT_GRAY => .gray,
+            c.GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA => .gray_alpha,
+            else => error.Unsupported,
+        };
+    }
+};
+
+/// Owned copy of one Kitty graphics image's pixels, returned by
+/// `Terminal.fetchImagePixels` / `Terminal.fetchSnapshotImagePixels`.
+///
+/// `pixels` is copied into memory from `gpa` before the call returns, so it
+/// stays valid across later feeds, resizes, image replacements, animation
+/// ticks and even after the terminal is destroyed. Free it with
+/// `deinit(gpa)`; callers using an arena for `gpa` can let the arena release
+/// it instead.
+///
+/// The layout is tightly packed row-major pixels starting at the top-left:
+/// `pixels.len == expected_len == stride * height` and
+/// `stride == width * format.bytesPerPixel()`. There is no row padding.
+pub const ImagePixels = struct {
+    /// Image width in pixels.
+    width: u32 = 0,
+    /// Image height in pixels.
+    height: u32 = 0,
+    /// Layout of `pixels`.
+    format: ImageFormat = .rgba,
+    /// Bytes per row in `pixels` (`width * bytesPerPixel()`).
+    stride: usize = 0,
+    /// Expected pixel byte length reported by the library
+    /// (`stride * height`, checked against `pixels.len`).
+    expected_len: usize = 0,
+    /// Row-major, top-left-origin pixel bytes owned by this value.
+    pixels: []u8 = &.{},
+    /// Image content generation these pixels came from (matching
+    /// `ImagePlacement.image_generation` at fetch time; never 0 for a stored
+    /// image). Changes when the image is replaced or an animation advances.
+    generation: u64 = 0,
+
+    /// Bytes per pixel of `format`.
+    pub fn bytesPerPixel(self: *const ImagePixels) u8 {
+        return self.format.bytesPerPixel();
+    }
+
+    /// Free the owned pixel buffer and reset all fields. The allocator must
+    /// be the one passed to `fetchImagePixels` /
+    /// `fetchSnapshotImagePixels`. Safe to call on a zero/default value.
+    pub fn deinit(self: *ImagePixels, gpa: Allocator) void {
+        if (self.pixels.len > 0) gpa.free(self.pixels);
+        self.* = .{};
+    }
+};
+
 /// Layer an image is drawn in (`GhosttyImageLayer`).
 pub const ImageLayer = enum(u8) {
     below_background = 0,
@@ -187,12 +277,15 @@ pub const KittyPlacementKind = enum {
 
 /// One image placement to draw over/under the cell grid.
 ///
-/// This is geometry only. Image pixels are owned by libghostty-vt's Kitty
-/// graphics storage (`DATA_KITTY_GRAPHICS` + `ghostty_kitty_graphics_image`)
-/// and identified by `image_id` / `image_generation`; a renderer caches
-/// textures keyed on `(protocol, image_id, image_generation)` and re-reads
-/// pixels when the generation changes. Positions are viewport cells and may
-/// be negative for placements that start off-screen, so clip when drawing.
+/// This is geometry only. Image pixels live in libghostty-vt's Kitty
+/// graphics storage and are identified by `image_id` / `image_generation`;
+/// fetch an owned copy with `Terminal.fetchSnapshotImagePixels(gpa, placement)`
+/// (or `Terminal.fetchImagePixels(gpa, image_id, expected_generation)`). A
+/// renderer caches textures keyed on `(protocol, image_id, image_generation)`
+/// and re-reads pixels only when the generation changes. Positions are
+/// viewport cells and may be negative for placements that start off-screen,
+/// so clip when drawing. `source_*` is the sub-rectangle of the image to
+/// sample; `pixel_width/height` is the size to draw it at.
 pub const ImagePlacement = struct {
     protocol: ImageProtocol = .kitty,
     image_id: u32 = 0,
@@ -246,7 +339,9 @@ pub const Snapshot = struct {
     cells: std.ArrayList(Cell) = .empty,
     /// Concatenated UTF-8 grapheme bytes referenced by `Cell.grapheme_off`.
     graphemes: std.ArrayList(u8) = .empty,
-    /// Image placements in draw order (layer, then z as reported).
+    /// Image placements reported by the render state for this frame. This is
+    /// *not* draw order: sort by `layer` (`.below_background`, `.below_text`,
+    /// `.above_text`) and then by ascending `z` before drawing.
     images: std.ArrayList(ImagePlacement) = .empty,
     cursor: Cursor = .{},
     colors: Colors = .{},

@@ -51,6 +51,37 @@ fn updateAndCapture(term: *vt.Terminal, snap: *vt.Snapshot) !vt.Dirty {
     return dirty;
 }
 
+/// Transmit-and-display a raw Kitty graphics image (`a=T`) with one direct
+/// chunk (`t=d`, implicit), one cell per pixel. `format_code` is Kitty's `f`:
+/// 24 for RGB, 32 for RGBA, 100 for PNG.
+fn transmitKittyImage(
+    term: *vt.Terminal,
+    image_id: u32,
+    format_code: u8,
+    width: u32,
+    height: u32,
+    pixels: []const u8,
+) !void {
+    var b64: [256]u8 = undefined;
+    const enc_len = std.base64.standard.Encoder.calcSize(pixels.len);
+    try testing.expect(enc_len <= b64.len);
+    _ = std.base64.standard.Encoder.encode(b64[0..enc_len], pixels);
+    var seq_buf: [512]u8 = undefined;
+    const seq = try std.fmt.bufPrint(
+        &seq_buf,
+        "\x1b_Ga=T,f={d},s={d},v={d},c={d},r={d},i={d},q=2;{s}\x1b\\",
+        .{ format_code, width, height, width, height, image_id, b64[0..enc_len] },
+    );
+    try term.feed(seq);
+}
+
+fn placementById(snap: *const vt.Snapshot, image_id: u32) ?vt.ImagePlacement {
+    for (snap.images.items) |img| {
+        if (img.image_id == image_id) return img;
+    }
+    return null;
+}
+
 test "options validation and library version" {
     try testing.expectError(error.InvalidValue, vt.Terminal.init(testing.allocator, .{ .cols = 0, .rows = 24 }));
     try testing.expectError(error.InvalidValue, vt.Terminal.init(testing.allocator, .{ .cols = 80, .rows = 0 }));
@@ -1523,4 +1554,235 @@ test "deterministic scenario digest" {
 
     const got = d.hex();
     try testing.expectEqualStrings(EXPECTED_SCENARIO_DIGEST, &got);
+}
+
+// The Kitty graphics tests below transmit images, which advances
+// libghostty-vt's process-global monotonic generation ids. They live after
+// the deterministic scenario above so the pinned digest (which hashes one
+// image generation) stays stable; keep new image tests after this point.
+test "Kitty graphics: fetch pixels RGB/RGBA, snapshot pairing, missing image" {
+    // Format mapping covers layouts raw Kitty transfers cannot request
+    // directly (gray/gray_alpha only come from a decoder), PNG (never stored,
+    // decoded before storage) and unknown future values.
+    try testing.expectEqual(vt.ImageFormat.rgb, try vt.ImageFormat.fromC(@intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_RGB)));
+    try testing.expectEqual(vt.ImageFormat.rgba, try vt.ImageFormat.fromC(@intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_RGBA)));
+    try testing.expectEqual(vt.ImageFormat.gray_alpha, try vt.ImageFormat.fromC(@intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_GRAY_ALPHA)));
+    try testing.expectEqual(vt.ImageFormat.gray, try vt.ImageFormat.fromC(@intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_GRAY)));
+    try testing.expectError(error.Unsupported, vt.ImageFormat.fromC(@intCast(c.GHOSTTY_KITTY_IMAGE_FORMAT_PNG)));
+    try testing.expectError(error.Unsupported, vt.ImageFormat.fromC(@intCast(999)));
+    try testing.expectEqual(@as(u8, 3), vt.ImageFormat.rgb.bytesPerPixel());
+    try testing.expectEqual(@as(u8, 4), vt.ImageFormat.rgba.bytesPerPixel());
+    try testing.expectEqual(@as(u8, 1), vt.ImageFormat.gray.bytesPerPixel());
+    try testing.expectEqual(@as(u8, 2), vt.ImageFormat.gray_alpha.bytesPerPixel());
+
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 40,
+        .rows = 10,
+        .kitty_storage_limit = 16 * 1024 * 1024,
+    });
+    defer term.deinit();
+    var snap = vt.Snapshot.init(testing.allocator);
+    defer snap.deinit();
+
+    try testing.expectEqual(@as(u64, 0), try term.kittyGraphicsGeneration());
+
+    const rgb = [_]u8{ 10, 20, 30, 40, 50, 60 };
+    const rgba = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 255 };
+    try transmitKittyImage(&term, 11, 24, 2, 1, &rgb);
+    try transmitKittyImage(&term, 12, 32, 2, 2, &rgba);
+
+    _ = try updateAndCapture(&term, &snap);
+    try testing.expectEqual(@as(usize, 2), snap.images.items.len);
+    const p_rgb = placementById(&snap, 11) orelse return error.TestUnexpectedResult;
+    const p_rgba = placementById(&snap, 12) orelse return error.TestUnexpectedResult;
+
+    {
+        var px = (try term.fetchSnapshotImagePixels(testing.allocator, p_rgb)) orelse return error.TestUnexpectedResult;
+        defer px.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 2), px.width);
+        try testing.expectEqual(@as(u32, 1), px.height);
+        try testing.expectEqual(vt.ImageFormat.rgb, px.format);
+        try testing.expectEqual(@as(usize, 6), px.stride);
+        try testing.expectEqual(@as(usize, 6), px.expected_len);
+        try testing.expectEqual(@as(usize, 6), px.pixels.len);
+        try testing.expectEqual(@as(u8, 3), px.bytesPerPixel());
+        try testing.expect(px.generation != 0);
+        try testing.expectEqual(p_rgb.image_generation, px.generation);
+        try testing.expectEqualSlices(u8, &rgb, px.pixels);
+    }
+
+    {
+        var px = (try term.fetchImagePixels(testing.allocator, 12, p_rgba.image_generation)) orelse return error.TestUnexpectedResult;
+        defer px.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 2), px.width);
+        try testing.expectEqual(@as(u32, 2), px.height);
+        try testing.expectEqual(vt.ImageFormat.rgba, px.format);
+        try testing.expectEqual(@as(usize, 8), px.stride);
+        try testing.expectEqual(@as(usize, 16), px.expected_len);
+        try testing.expectEqual(@as(usize, 16), px.pixels.len);
+        try testing.expectEqual(p_rgba.image_generation, px.generation);
+        try testing.expectEqualSlices(u8, &rgba, px.pixels);
+    }
+
+    // Missing image, absent generation and wrong generation are all misses.
+    try testing.expect((try term.fetchImagePixels(testing.allocator, 999, null)) == null);
+    try testing.expect((try term.fetchImagePixels(testing.allocator, 11, p_rgb.image_generation + 1)) == null);
+    try testing.expect((try term.kittyImageGeneration(999)) == null);
+    try testing.expectEqual(p_rgb.image_generation, (try term.kittyImageGeneration(11)).?);
+
+    // Arena-friendly: the arena releases the pixels; deinit is not required.
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const px = (try term.fetchImagePixels(arena.allocator(), 11, null)) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualSlices(u8, &rgb, px.pixels);
+    }
+}
+
+test "Kitty graphics: replacement bumps generation and fetched copies stay owned" {
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 40,
+        .rows = 10,
+        .kitty_storage_limit = 16 * 1024 * 1024,
+    });
+    defer term.deinit();
+    var snap = vt.Snapshot.init(testing.allocator);
+    defer snap.deinit();
+
+    const first = [_]u8{ 255, 0, 0, 0, 255, 0 };
+    const second = [_]u8{ 0, 0, 255, 255, 255, 0 };
+    try transmitKittyImage(&term, 21, 24, 2, 1, &first);
+    _ = try updateAndCapture(&term, &snap);
+    const p1 = placementById(&snap, 21) orelse return error.TestUnexpectedResult;
+    const storage_gen_1 = try term.kittyGraphicsGeneration();
+    try testing.expect(storage_gen_1 != 0);
+    var old = (try term.fetchSnapshotImagePixels(testing.allocator, p1)) orelse return error.TestUnexpectedResult;
+    defer old.deinit(testing.allocator);
+    const gen1 = old.generation;
+    try testing.expectEqual(gen1, (try term.kittyImageGeneration(21)).?);
+
+    // Replace the same id with the same dimensions but new pixels.
+    try transmitKittyImage(&term, 21, 24, 2, 1, &second);
+
+    // The owned copy is untouched by the storage mutation, and old
+    // generation/placement lookups report a miss instead of new pixels.
+    try testing.expectEqualSlices(u8, &first, old.pixels);
+    try testing.expectEqual(gen1, old.generation);
+    try testing.expect((try term.fetchImagePixels(testing.allocator, 21, gen1)) == null);
+    try testing.expect((try term.fetchSnapshotImagePixels(testing.allocator, p1)) == null);
+
+    var fresh = (try term.fetchImagePixels(testing.allocator, 21, null)) orelse return error.TestUnexpectedResult;
+    defer fresh.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &second, fresh.pixels);
+    try testing.expect(fresh.generation != gen1);
+    try testing.expectEqual(fresh.generation, (try term.kittyImageGeneration(21)).?);
+    try testing.expectEqualSlices(u8, &first, old.pixels);
+    try testing.expect(try term.kittyGraphicsGeneration() != storage_gen_1);
+
+    _ = try updateAndCapture(&term, &snap);
+    const p2 = placementById(&snap, 21) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(fresh.generation, p2.image_generation);
+    try testing.expect(p2.image_generation != p1.image_generation);
+    var via_snap = (try term.fetchSnapshotImagePixels(testing.allocator, p2)) orelse return error.TestUnexpectedResult;
+    defer via_snap.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &second, via_snap.pixels);
+
+    // Reset drops the image; the earlier owned copy remains valid.
+    term.reset();
+    try testing.expect((try term.fetchImagePixels(testing.allocator, 21, null)) == null);
+    try testing.expect((try term.kittyImageGeneration(21)) == null);
+    try testing.expectEqualSlices(u8, &first, old.pixels);
+}
+
+test "Kitty graphics: storage limit and disabled protocol yield no pixels" {
+    const pixels = [_]u8{ 255, 0, 0, 0, 255, 0 }; // 2x1 RGB = 6 bytes
+    {
+        var term = try vt.Terminal.init(testing.allocator, .{
+            .cols = 20,
+            .rows = 5,
+            .kitty_storage_limit = pixels.len - 1,
+        });
+        defer term.deinit();
+        // An image larger than the limit is rejected outright.
+        try transmitKittyImage(&term, 31, 24, 2, 1, &pixels);
+        try testing.expect((try term.fetchImagePixels(testing.allocator, 31, null)) == null);
+        try testing.expect((try term.kittyImageGeneration(31)) == null);
+
+        // A smaller image still fits.
+        const small = [_]u8{ 1, 2, 3 };
+        try transmitKittyImage(&term, 32, 24, 1, 1, &small);
+        var px = (try term.fetchImagePixels(testing.allocator, 32, null)) orelse return error.TestUnexpectedResult;
+        defer px.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, &small, px.pixels);
+    }
+    {
+        var term = try vt.Terminal.init(testing.allocator, .{
+            .cols = 20,
+            .rows = 5,
+            .kitty_storage_limit = 0,
+        });
+        defer term.deinit();
+        try transmitKittyImage(&term, 33, 24, 2, 1, &pixels);
+        try testing.expect((try term.fetchImagePixels(testing.allocator, 33, null)) == null);
+        try testing.expect((try term.kittyImageGeneration(33)) == null);
+    }
+}
+
+/// Fake process-global PNG decoder for the sys-interface test. Ignores the
+/// payload and returns a 1x1 RGBA pixel allocated with `ghostty_alloc`, which
+/// the library owns and frees with the same allocator.
+fn stubDecodePng(
+    _: ?*anyopaque,
+    allocator: [*c]const c.GhosttyAllocator,
+    _: [*c]const u8,
+    _: usize,
+    out: [*c]c.GhosttySysImage,
+) callconv(.c) bool {
+    if (out == null) return false;
+    const len: usize = 4;
+    const ptr = c.ghostty_alloc(allocator, len);
+    if (ptr == null) return false;
+    ptr[0] = 200;
+    ptr[1] = 100;
+    ptr[2] = 50;
+    ptr[3] = 255;
+    out[0] = .{ .width = 1, .height = 1, .data = ptr, .data_len = len };
+    return true;
+}
+
+test "Kitty graphics: PNG needs sys decoder; decoded image fetches as RGBA" {
+    const png_payload = "\x89PNG\r\n\x1a\nstub";
+
+    // Without a decoder installed, PNG transfers are rejected.
+    {
+        var term = try vt.Terminal.init(testing.allocator, .{
+            .cols = 20,
+            .rows = 5,
+            .kitty_storage_limit = 1024,
+        });
+        defer term.deinit();
+        try transmitKittyImage(&term, 41, 100, 1, 1, png_payload);
+        try testing.expect((try term.fetchImagePixels(testing.allocator, 41, null)) == null);
+    }
+
+    // Process-global callback, installed at startup before terminals use it;
+    // this test is single-threaded and restores the default immediately.
+    try vt.types.check(c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), @ptrCast(&stubDecodePng)));
+    defer _ = c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), null);
+
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 20,
+        .rows = 5,
+        .kitty_storage_limit = 1024,
+    });
+    defer term.deinit();
+    try transmitKittyImage(&term, 41, 100, 1, 1, png_payload);
+    var px = (try term.fetchImagePixels(testing.allocator, 41, null)) orelse return error.TestUnexpectedResult;
+    defer px.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1), px.width);
+    try testing.expectEqual(@as(u32, 1), px.height);
+    try testing.expectEqual(vt.ImageFormat.rgba, px.format);
+    try testing.expectEqual(@as(usize, 4), px.stride);
+    try testing.expectEqual(@as(usize, 4), px.expected_len);
+    try testing.expectEqualSlices(u8, &.{ 200, 100, 50, 255 }, px.pixels);
 }

@@ -7,9 +7,12 @@
 //! CPU renderer and the GPU renderer: `render(frame, ...)` is the CPU `Frame`
 //! sink wrapper (reference / headless / emergency fallback), while
 //! `render_list.build` drives the same painter into a quad list consumed by
-//! `gles_renderer.GlesRenderer`. If the glyph atlas is cleared mid-frame
-//! (`Atlas.getOrInsert` hit `AtlasFull`), the painter calls the sink's optional
-//! `flush` callback so a deferred/GPU sink can discard or flush stale output.
+//! `gles_renderer.GlesRenderer`. `paint` opens an atlas frame
+//! (`Atlas.beginFrame`/`endFrame`) so every page it references is pinned
+//! against eviction for the whole pass; a missing glyph therefore never
+//! invalidates output already emitted in the same frame. When all pages of a
+//! format are pinned and the atlas hard cap is reached, `paint` fails with
+//! `error.AtlasFull` (never stale texels).
 //!
 //! This module is pure Zig and does not import the terminal parser/core or any
 //! C library, so `zig test src/render/grid.zig` works on every platform.
@@ -554,29 +557,50 @@ fn firstCodepoint(bytes: []const u8) ?u21 {
 ///
 /// * `fill_rect(ctx, x, y, w, h, rgb)` paints an opaque rectangle; empty or
 ///   negative-size rectangles are never passed.
-/// * `glyph(ctx, atlas, entry, x, y, rgb)` composites the atlas coverage mask
-///   `entry` at top-left pixel (`x`, `y`) in opaque `rgb`. The 8-bit coverage
-///   lives in `atlas.pixels` at (`entry.x`, `entry.y`) with row stride
-///   `atlas.width`; empty entries are never passed.
-/// * `flush(ctx, atlas)` is optional. It is called when the glyph atlas was
-///   cleared mid-frame (`Atlas.getOrInsert` hit `AtlasFull` and bumped
-///   `atlas.generation`), because output emitted earlier in this frame may
-///   reference texels of the previous page. A CPU sink leaves it null (those
-///   pixels are already in the frame); a deferred/GPU sink must either draw
-///   what it has accumulated so far against the old atlas page and re-upload
-///   the cleared page, or discard the partial frame and paint again (the
-///   `render_list` builder does the latter). After `flush` returns the painter
-///   continues emitting glyphs that live in the cleared page.
+/// * `glyph(ctx, atlas, entry, x, y, rgb)` composites the glyph stored in
+///   `atlas` page `entry.page` at top-left pixel (`x`, `y`). The page's
+///   `format` selects the compositing rule:
+///     - `.alpha`: 8-bit coverage in `page.pixels` at (`entry.x`, `entry.y`)
+///       with row stride `atlas.width` (bytes), painted in opaque `rgb`.
+///     - `.rgba`: straight-alpha RGBA8888 pixels in `page.pixels` at
+///       (`entry.x`, `entry.y`) with row stride `atlas.width` (pixels),
+///       composited over whatever is below using the glyph's own colours
+///       (`rgb` is ignored; the painter only passes it for the alpha path).
+///   Empty entries are never passed.
+/// * `boundary(ctx, mark)` is optional. It is called at paint-pass boundaries
+///   so layered sinks (the GPU renderer's image layers) can split output:
+///   `.grid_background` right after the theme background fill of the grid
+///   area, `.cell_backgrounds` after all per-cell background fills and before
+///   any glyph, decoration or cursor rectangle. Glyph/decor/cursor calls all
+///   follow the second mark.
+/// * `flush(ctx, atlas)` is optional and retained for API compatibility. It is
+///   never needed with pinned-page atlas eviction: pages referenced by the
+///   current pass are never evicted, so earlier output cannot become stale.
 pub const PaintSink = struct {
     ctx: *anyopaque,
     fill_rect: *const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, rgb: Rgb) void,
     glyph: *const fn (ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void,
+    boundary: ?*const fn (ctx: *anyopaque, mark: PaintMark) void = null,
     flush: ?*const fn (ctx: *anyopaque, atlas: *const Atlas) void = null,
+};
+
+/// Paint-pass boundary marks delivered to `PaintSink.boundary`.
+pub const PaintMark = enum {
+    /// The grid area has been filled with `theme.background`; no cell
+    /// background, glyph, decoration or cursor has been emitted yet.
+    grid_background,
+    /// All cell backgrounds (and selection / block-cursor backgrounds) have
+    /// been emitted; glyphs, decorations and cursor overlays follow.
+    cell_backgrounds,
 };
 
 fn emitFill(sink: PaintSink, x: i32, y: i32, w: i32, h: i32, rgb: Rgb) void {
     if (w <= 0 or h <= 0) return;
     sink.fill_rect(sink.ctx, x, y, w, h, rgb);
+}
+
+fn emitBoundary(sink: PaintSink, mark: PaintMark) void {
+    if (sink.boundary) |boundary_fn| boundary_fn(sink.ctx, mark);
 }
 
 /// Place `entry` at the pen origin (`origin_x`, `baseline_y`): the glyph
@@ -593,21 +617,17 @@ fn emitGlyphAtOrigin(
     sink.glyph(sink.ctx, atlas, entry, origin_x + @as(i32, entry.left), baseline_y - @as(i32, entry.top), fg);
 }
 
-/// Insert a glyph after an atlas miss. `Atlas.getOrInsert` clears a full page
-/// once and bumps `generation`; tell the sink through `flush` before emitting
-/// the new glyph so a deferred sink never references stale atlas texels.
+/// Insert a glyph after an atlas miss. Pages used by the open paint pass are
+/// pinned, so `getOrInsert` only evicts pages this frame has not referenced (or
+/// returns `error.AtlasFull` at the hard cap); earlier output never goes stale.
 fn resolveMiss(
     sink: PaintSink,
     atlas: *Atlas,
     key: GlyphKey,
     mask: GlyphMask,
 ) !?atlas_mod.Atlas.Entry {
-    const gen_before = atlas.generation;
-    const entry = (try atlas.getOrInsert(key, mask)) orelse return null;
-    if (atlas.generation != gen_before) {
-        if (sink.flush) |flush_fn| flush_fn(sink.ctx, atlas);
-    }
-    return entry;
+    _ = sink;
+    return (try atlas.getOrInsert(key, mask)) orelse null;
 }
 
 /// CPU sink: composites directly into a `Frame` (reference/headless/fallback).
@@ -625,18 +645,33 @@ const CpuSink = struct {
 
     fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void {
         const self: *CpuSink = @ptrCast(@alignCast(ctx));
-        self.frame.blendMaskRegion(
-            x,
-            y,
-            entry.w,
-            entry.h,
-            atlas.pixels,
-            atlas.width,
-            entry.x,
-            entry.y,
-            rgb,
-            255,
-        );
+        if (entry.page >= atlas.pageCount()) return;
+        const page = atlas.pageAt(entry.page);
+        switch (page.format) {
+            .alpha => self.frame.blendMaskRegion(
+                x,
+                y,
+                entry.w,
+                entry.h,
+                page.pixels,
+                atlas.width,
+                entry.x,
+                entry.y,
+                rgb,
+                255,
+            ),
+            .rgba => self.frame.blendRgbaRegion(
+                x,
+                y,
+                entry.w,
+                entry.h,
+                page.pixels,
+                atlas.width,
+                entry.x,
+                entry.y,
+                255,
+            ),
+        }
     }
 };
 
@@ -681,9 +716,10 @@ fn drawDecorations(
 /// * Colours and attributes are resolved per cell by `resolveCellColors`
 ///   (bold-bright, dim, inverse, selection tint, block cursor, hidden); the
 ///   sink only ever receives final opaque RGB.
-/// * Glyph lookups are cache-first: `atlas.lookup(key)` before any
-///   rasterization. On a miss the font is rasterized and inserted through
-///   `Atlas.getOrInsert`; a mid-frame page clear invokes `sink.flush`.
+/// * Glyph lookups are cache-first and frame-pinned: `atlas.lookupTouch(key)`
+///   before any rasterization. On a miss the font is rasterized and inserted
+///   through `Atlas.getOrInsert`; pages referenced by the pass are never
+///   evicted (`error.AtlasFull` is returned at the hard cap instead).
 /// * Same-style runs are shaped with `font.shapeRun` when available (native
 ///   backend) and fall back to per-cell glyph rasterization otherwise. Runs
 ///   decode either `snapshot.graphemes` cluster bytes (when present) or the
@@ -717,8 +753,14 @@ pub fn paint(
 
     const theme = options.theme;
 
+    // Pin every atlas page this pass touches so cache misses/evictions never
+    // clear texels referenced by glyphs already emitted this frame.
+    atlas.beginFrame();
+    defer atlas.endFrame();
+
     // Clear the area the grid will occupy.
     emitFill(sink, 0, 0, cellLeft(cols, m.cell_width), cellTop(rows, m.cell_height), theme.background);
+    emitBoundary(sink, .grid_background);
 
     // Scratch buffers reused by every run in this frame (avoids per-run
     // allocations on the render hot path). `text_buf` is sized for the largest
@@ -743,13 +785,13 @@ pub fn paint(
         break :blk cur;
     };
 
+    // Pass 1: all cell backgrounds (and block-cursor / selection backgrounds).
+    // Emitting every background before any glyph lets layered sinks place
+    // below-text images between the two passes (see `PaintSink.boundary`).
     for (0..rows) |ry| {
         const row: u32 = @intCast(ry);
         const line_top = cellTop(row, m.cell_height);
         const line_bottom = cellTop(row + 1, m.cell_height);
-        const baseline_y = line_top + roundToI32(m.ascent);
-
-        // Pass 1: backgrounds (and block-cursor / selection backgrounds).
         var col: u32 = 0;
         while (col < cols) {
             const cell = snapshot.cells[cellIndex(cols, row, col)];
@@ -767,9 +809,17 @@ pub fn paint(
             }
             col += span;
         }
+    }
+    emitBoundary(sink, .cell_backgrounds);
 
-        // Pass 2: shape and draw runs of same-style drawable cells.
-        col = 0;
+    // Pass 2: shape and draw runs of same-style drawable cells.
+    for (0..rows) |ry| {
+        const row: u32 = @intCast(ry);
+        const line_top = cellTop(row, m.cell_height);
+        const line_bottom = cellTop(row + 1, m.cell_height);
+        const baseline_y = line_top + roundToI32(m.ascent);
+
+        var col: u32 = 0;
         while (col < cols) {
             const cell = snapshot.cells[cellIndex(cols, row, col)];
             if (cell.width == 0) {
@@ -942,6 +992,11 @@ fn paintRun(
                 const fg = resolveCellColors(cell, theme, row, first.col, cols, selection, block_cursor).fg;
 
                 var pen: f32 = 0;
+                // Colour glyphs (emoji) in a shaped cluster are centred in the
+                // cluster's cell span like unshaped glyphs and drawn once for
+                // the whole cluster (a missing-glyph fallback is keyed by the
+                // cluster's first codepoint).
+                var drew_color = false;
                 for (shaped.items[gi..gj]) |g| {
                     const pen_x = origin_x + roundToI32(pen + g.x_offset);
                     const pen_y = baseline_y + roundToI32(g.y_offset);
@@ -952,14 +1007,30 @@ fn paintRun(
                         GlyphKey.forGlyphId(g.glyph_id, style)
                     else
                         GlyphKey.forCodepoint(first.cp, style);
-                    if (atlas.lookup(key)) |entry| {
-                        emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                    if (atlas.lookupTouch(key)) |entry| {
+                        if (atlas.entryFormat(entry) == .rgba) {
+                            if (!drew_color) {
+                                const cx = base_x + roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
+                                emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg);
+                                drew_color = true;
+                            }
+                        } else {
+                            emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                        }
                     } else {
                         var lookup = try rasterizeImpl(allocator, font, style, g.glyph_id, first.cp);
                         defer lookup.mask.deinit(allocator);
                         if (!lookup.mask.isEmpty()) {
                             if (try resolveMiss(sink, atlas, lookup.key, lookup.mask)) |entry| {
-                                emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                                if (atlas.entryFormat(entry) == .rgba) {
+                                    if (!drew_color) {
+                                        const cx = base_x + roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
+                                        emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg);
+                                        drew_color = true;
+                                    }
+                                } else {
+                                    emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                                }
                             }
                         }
                     }
@@ -981,7 +1052,7 @@ fn paintRun(
             const span_w = cellLeft(rc.col + span, m.cell_width) - base_x;
 
             const key = GlyphKey.forCodepoint(cp, style);
-            if (atlas.lookup(key)) |entry| {
+            if (atlas.lookupTouch(key)) |entry| {
                 const center = roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
                 emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg);
             } else {
@@ -1795,12 +1866,11 @@ test "atlas exhaustion recovers by clearing and tiny atlases skip oversized glyp
     for (&cells, 0..) |*c, i| c.* = .{ .codepoint = @as(u21, 'A') + @as(u21, @intCast(i)), .fg = rgbSpec(fg) };
     var snap: Snapshot = .{ .cells = &cells, .cols = 12, .rows = 1 };
     try render(&frame, &snap, &font, &small_atlas, .{ .theme = &theme });
-    // All 12 glyphs were still drawn despite the limited cache: check each cell
-    // has at least one foreground pixel in row 0..6 (using atlas entries that
-    // survived the last clear for the final glyph, and direct pixels for all).
-    // The last glyph ('L', index 11) was inserted after the final clear.
+    // All 12 glyphs were drawn: a 16x16 page holds 4 fallback glyphs, so the
+    // painter rolled over to multiple pinned atlas pages instead of clearing.
     try testing.expect(small_atlas.contains(GlyphKey.forCodepoint('L', .{})));
-    // Every cell's column has at least one foreground pixel.
+    try testing.expectEqual(@as(usize, 3), small_atlas.pageCount());
+    try testing.expectEqual(@as(u16, 2), small_atlas.entryLayer(small_atlas.lookup(GlyphKey.forCodepoint('L', .{})).?));
     for (0..12) |cell_idx| {
         var any = false;
         for (0..9) |y| {
@@ -1811,6 +1881,19 @@ test "atlas exhaustion recovers by clearing and tiny atlases skip oversized glyp
         }
         try testing.expect(any);
     }
+
+    // A one-page hard-capped atlas cannot hold 12 distinct glyphs in one pinned
+    // frame: paint fails with AtlasFull instead of clearing referenced texels.
+    var one_page = try Atlas.initWithLimits(alloc, 16, 16, .{
+        .alpha_pages = 1,
+        .alpha_pages_hard = 1,
+        .rgba_pages = 1,
+        .rgba_pages_hard = 1,
+    });
+    defer one_page.deinit();
+    try testing.expectError(error.AtlasFull, render(&frame, &snap, &font, &one_page, .{ .theme = &theme }));
+    try testing.expectEqual(@as(usize, 1), one_page.pageCount());
+    try testing.expect(one_page.generation <= 1); // only the initial allocation, no clear
 
     // A 3x3 atlas cannot hold any 5x7 glyph: rendering succeeds and draws no glyphs.
     var tiny_atlas = try Atlas.init(alloc, 3, 3);
@@ -2149,9 +2232,17 @@ const RecordingSink = struct {
     fills: usize = 0,
     glyphs: usize = 0,
     flushes: usize = 0,
+    grid_bg_marks: usize = 0,
+    cell_bg_marks: usize = 0,
 
     fn sink(self: *RecordingSink) PaintSink {
-        return .{ .ctx = self, .fill_rect = fillRectFn, .glyph = glyphFn, .flush = flushFn };
+        return .{
+            .ctx = self,
+            .fill_rect = fillRectFn,
+            .glyph = glyphFn,
+            .boundary = boundaryFn,
+            .flush = flushFn,
+        };
     }
 
     fn fillRectFn(ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, rgb: Rgb) void {
@@ -2163,7 +2254,21 @@ const RecordingSink = struct {
     fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void {
         const self: *RecordingSink = @ptrCast(@alignCast(ctx));
         self.glyphs += 1;
-        if (self.frame) |f| f.blendMaskRegion(x, y, entry.w, entry.h, atlas.pixels, atlas.width, entry.x, entry.y, rgb, 255);
+        const f = self.frame orelse return;
+        if (entry.page >= atlas.pageCount()) return;
+        const page = atlas.pageAt(entry.page);
+        switch (page.format) {
+            .alpha => f.blendMaskRegion(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, rgb, 255),
+            .rgba => f.blendRgbaRegion(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, 255),
+        }
+    }
+
+    fn boundaryFn(ctx: *anyopaque, mark: PaintMark) void {
+        const self: *RecordingSink = @ptrCast(@alignCast(ctx));
+        switch (mark) {
+            .grid_background => self.grid_bg_marks += 1,
+            .cell_backgrounds => self.cell_bg_marks += 1,
+        }
     }
 
     fn flushFn(ctx: *anyopaque, atlas: *const Atlas) void {
@@ -2173,14 +2278,14 @@ const RecordingSink = struct {
     }
 };
 
-test "PaintSink receives fills/glyphs and flush when the atlas clears mid-frame" {
+test "PaintSink receives fills/glyphs/boundaries and atlas pages stay pinned across rollover" {
     const alloc = testing.allocator;
     const theme = Theme.defaultDark();
     const fg = Rgb.fromHex(0xFFFFFF);
     var font = FallbackFont.init();
 
-    // 16x16 atlas holds 4 glyphs; 12 distinct glyphs force several mid-frame
-    // clear-and-retry cycles, each of which must call sink.flush exactly once.
+    // 16x16 page holds 4 fallback glyphs; 12 distinct glyphs roll over to 3
+    // pages, all pinned for the pass (no mid-frame clear, no flush).
     var cells: [12]Cell = undefined;
     for (&cells, 0..) |*c, i| c.* = .{ .codepoint = @as(u21, 'A') + @as(u21, @intCast(i)), .fg = rgbSpec(fg) };
     var snap: Snapshot = .{ .cells = &cells, .cols = 12, .rows = 1 };
@@ -2194,11 +2299,13 @@ test "PaintSink receives fills/glyphs and flush when the atlas clears mid-frame"
 
     try testing.expect(rec.fills >= 1);
     try testing.expectEqual(@as(usize, 12), rec.glyphs);
-    try testing.expect(rec.flushes >= 1);
-    try testing.expect(sink_atlas.generation == @as(u32, @intCast(rec.flushes)));
+    try testing.expectEqual(@as(usize, 1), rec.grid_bg_marks);
+    try testing.expectEqual(@as(usize, 1), rec.cell_bg_marks);
+    try testing.expectEqual(@as(usize, 0), rec.flushes);
+    try testing.expectEqual(@as(usize, 3), sink_atlas.pageCount());
+    try testing.expect(!sink_atlas.frame_open);
 
-    // The sink output (including mid-frame clears) equals the CPU render()
-    // wrapper bit for bit.
+    // The sink output equals the CPU render() wrapper bit for bit.
     var ref_frame = try Frame.init(alloc, 72, 9);
     defer ref_frame.deinit(alloc);
     var ref_atlas = try Atlas.init(alloc, 16, 16);
@@ -2206,8 +2313,7 @@ test "PaintSink receives fills/glyphs and flush when the atlas clears mid-frame"
     try render(&ref_frame, &snap, &font, &ref_atlas, .{ .theme = &theme });
     for (sink_frame.pixels, ref_frame.pixels) |a, b| try testing.expectEqual(b, a);
 
-    // A sink without a flush callback (the CPU default) paints the same frame
-    // and simply is not told about the clear.
+    // A sink without a flush callback (the CPU default) paints the same frame.
     var cpu_frame = try Frame.init(alloc, 72, 9);
     defer cpu_frame.deinit(alloc);
     var cpu_atlas = try Atlas.init(alloc, 16, 16);
@@ -2217,6 +2323,73 @@ test "PaintSink receives fills/glyphs and flush when the atlas clears mid-frame"
     s.flush = null;
     try paint(s, &snap, &font, &cpu_atlas, .{ .theme = &theme });
     for (cpu_frame.pixels, ref_frame.pixels) |a, b| try testing.expectEqual(b, a);
+}
+
+const ColorGlyphMockFont = struct {
+    metrics: Metrics = FB,
+    fallback: FallbackFont = .init(),
+
+    pub fn init() ColorGlyphMockFont {
+        return .{};
+    }
+
+    pub fn rasterizeGlyph(self: *ColorGlyphMockFont, allocator: std.mem.Allocator, codepoint: u21, style: Style) !GlyphMask {
+        if (codepoint == 0x1F600) {
+            const px = [_]u8{
+                255, 0, 0,   255, 0,   255, 0,   128,
+                0,   0, 255, 255, 255, 255, 255, 255,
+            };
+            const buf = try allocator.dupe(u8, &px);
+            return .{ .width = 2, .height = 2, .left = 0, .top = 7, .advance = 2, .coverage = buf, .format = .rgba };
+        }
+        return self.fallback.rasterizeGlyph(allocator, codepoint, style);
+    }
+};
+
+test "CPU renderer blends straight-alpha RGBA color glyphs over the cell background" {
+    const alloc = testing.allocator;
+    const theme = Theme.defaultDark();
+    var font = ColorGlyphMockFont.init();
+    var frame = try Frame.init(alloc, 12, 9);
+    defer frame.deinit(alloc);
+    var atlas = try Atlas.init(alloc, 32, 32);
+    defer atlas.deinit();
+
+    // Wide emoji cell: 2 columns (12 px), background black, fg is ignored for
+    // the RGBA glyph. Mask advance=2 centres the 2x2 bitmap at x = (12-2)/2 = 5.
+    var cells = [_]Cell{
+        .{ .codepoint = 0x1F600, .width = 2, .fg = .fromHex(0x00FF00), .bg = .fromHex(0x000000) },
+        Cell.continuationOf(.{ .codepoint = 0x1F600, .width = 2 }),
+    };
+    var snap: Snapshot = .{ .cells = &cells, .cols = 2, .rows = 1 };
+    try render(&frame, &snap, &font, &atlas, .{ .theme = &theme });
+
+    const black = Rgb.fromHex(0x000000);
+    try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame.getPixel(5, 0).?);
+    try testing.expectEqual(color.blendOverXrgb(black.toXrgb(), Rgba.init(0, 255, 0, 128)), frame.getPixel(6, 0).?);
+    try testing.expectEqual(Rgb.fromHex(0x0000FF).toXrgb(), frame.getPixel(5, 1).?);
+    try testing.expectEqual(Rgb.fromHex(0xFFFFFF).toXrgb(), frame.getPixel(6, 1).?);
+    try testing.expectEqual(black.toXrgb(), frame.getPixel(4, 0).?);
+    try testing.expectEqual(black.toXrgb(), frame.getPixel(7, 0).?);
+
+    // Atlas stored the glyph on an RGBA page; the R8 path is untouched.
+    const entry = atlas.lookup(GlyphKey.forCodepoint(0x1F600, .{})).?;
+    try testing.expectEqual(font_types.GlyphFormat.rgba, atlas.entryFormat(entry));
+    try testing.expectEqual(@as(usize, 1), atlas.pageCountOf(.rgba));
+    try testing.expectEqual(@as(usize, 0), atlas.pageCountOf(.alpha));
+
+    // Alpha glyphs in the same frame/atlas still work (fallback 'A' red).
+    var frame2 = try Frame.init(alloc, 18, 9);
+    defer frame2.deinit(alloc);
+    var cells3 = [_]Cell{
+        .{ .codepoint = 0x1F600, .width = 2, .bg = .fromHex(0x000000) },
+        Cell.continuationOf(.{ .codepoint = 0x1F600, .width = 2 }),
+        .{ .codepoint = 'A', .fg = .fromHex(0xFF0000) },
+    };
+    var snap3: Snapshot = .{ .cells = &cells3, .cols = 3, .rows = 1 };
+    try render(&frame2, &snap3, &font, &atlas, .{ .theme = &theme });
+    try testing.expectEqual(@as(usize, 1), atlas.pageCountOf(.alpha));
+    try testing.expectEqual(Rgb.fromHex(0xFF0000).toXrgb(), frame2.getPixel(13, 0).?); // 'A' row0 ".###." -> x=13
 }
 
 const GraphemeMockFont = struct {

@@ -158,7 +158,9 @@ pub const Font = struct {
     }
 
     fn loadFlags(self: *const Font) c.FT_Int32 {
-        return if (self.config.hinting) c.FT_LOAD_DEFAULT else c.FT_LOAD_NO_HINTING;
+        const base: c.FT_Int32 = if (self.config.hinting) c.FT_LOAD_DEFAULT else c.FT_LOAD_NO_HINTING;
+        const color_flag: c.FT_Int32 = @intCast(c.FT_LOAD_COLOR);
+        return if (self.config.color_glyphs) base | color_flag else base;
     }
 
     /// Rasterize a backend glyph id with the primary face for `style`.
@@ -167,7 +169,7 @@ pub const Font = struct {
             return self.bitmap.rasterizeGlyph(allocator, '?', style);
         }
         const slot = self.faceFor(style) orelse return self.bitmap.rasterizeGlyph(allocator, '?', style);
-        return renderGlyph(allocator, slot.ft_face, glyph_id, self.loadFlags());
+        return renderGlyph(allocator, slot.ft_face, glyph_id, self.loadFlags(), &self.metrics);
     }
 
     /// Rasterize a Unicode codepoint. Order: primary face, on-demand fontconfig
@@ -188,11 +190,11 @@ pub const Font = struct {
         }
         const slot = self.faceFor(style) orelse return self.bitmap.rasterizeGlyph(allocator, codepoint, style);
         const gid = c.FT_Get_Char_Index(slot.ft_face, codepoint);
-        if (gid != 0) return renderGlyph(allocator, slot.ft_face, gid, self.loadFlags());
+        if (gid != 0) return renderGlyph(allocator, slot.ft_face, gid, self.loadFlags(), &self.metrics);
 
         if (self.fallbackSlotFor(codepoint, style)) |fb| {
             const fgid = c.FT_Get_Char_Index(fb.ft_face, codepoint);
-            if (fgid != 0) return renderGlyph(allocator, fb.ft_face, fgid, self.loadFlags());
+            if (fgid != 0) return renderGlyph(allocator, fb.ft_face, fgid, self.loadFlags(), &self.metrics);
         }
         // Still missing everywhere: built-in 5x7 '?' placeholder.
         return self.bitmap.rasterizeGlyph(allocator, codepoint, style);
@@ -251,6 +253,13 @@ pub const Font = struct {
         }
     }
 
+    fn openFromFamilies(self: *Font, families: []const []const u8, style: Style, codepoint: u21) ?FaceSlot {
+        for (families) |family| {
+            if (openCharsetFace(self.library, self.allocator, &self.config, style, family, codepoint)) |slot| return slot;
+        }
+        return null;
+    }
+
     /// Find (or open and cache) a fallback face containing `codepoint`.
     /// Returns a pointer into `fallback_faces`; only valid until the next call.
     fn fallbackSlotFor(self: *Font, codepoint: u21, style: Style) ?*FaceSlot {
@@ -263,12 +272,13 @@ pub const Font = struct {
         // Try configured fallback families, then generic monospace, requiring
         // that the opened face actually covers the codepoint.
         var opened: ?FaceSlot = null;
-        for (self.config.fallback_families) |family| {
-            if (openCharsetFace(self.library, self.allocator, &self.config, style, family, codepoint)) |slot| {
-                opened = slot;
-                break;
-            }
-        }
+        // Emoji-presentation codepoints try colour/emoji faces first: generic
+        // fallback matches (e.g. fontconfig's LastResort) map every codepoint
+        // and would otherwise shadow the colour emoji face.
+        const wants_emoji = codepoint >= 0x1F000 or (codepoint >= 0x2600 and codepoint <= 0x27BF);
+        if (wants_emoji) opened = self.openFromFamilies(self.config.emoji_families, style, codepoint);
+        if (opened == null) opened = self.openFromFamilies(self.config.fallback_families, style, codepoint);
+        if (opened == null and !wants_emoji) opened = self.openFromFamilies(self.config.emoji_families, style, codepoint);
         if (opened == null) {
             opened = openCharsetFace(self.library, self.allocator, &self.config, style, "monospace", codepoint);
         }
@@ -371,8 +381,29 @@ fn openPatternFace(
     if (c.FT_New_Face(library, @ptrCast(file), @intCast(face_index), &ft_face) != 0 or ft_face == null) return null;
     const char_size: c.FT_F26Dot6 = @intFromFloat(@round(config.size_px * 64.0));
     if (c.FT_Set_Char_Size(ft_face, 0, char_size, 72, 72) != 0) {
-        _ = c.FT_Done_Face(ft_face);
-        return null;
+        // Bitmap-only faces (e.g. colour emoji strike fonts such as Noto
+        // Color Emoji / Apple Color Emoji) reject arbitrary sizes: pick the
+        // fixed strike closest to the requested pixel size instead. The
+        // renderer scales the resulting bitmap down to the cell box.
+        if (ft_face.*.num_fixed_sizes <= 0 or ft_face.*.available_sizes == null) {
+            _ = c.FT_Done_Face(ft_face);
+            return null;
+        }
+        var best: c_int = 0;
+        var best_diff: f64 = std.math.inf(f64);
+        for (0..@intCast(ft_face.*.num_fixed_sizes)) |i| {
+            const strike = ft_face.*.available_sizes[i];
+            const px = @as(f64, @floatFromInt(strike.y_ppem)) / 64.0;
+            const diff = @abs(px - config.size_px);
+            if (diff < best_diff) {
+                best_diff = diff;
+                best = @intCast(i);
+            }
+        }
+        if (c.FT_Select_Size(ft_face, best) != 0) {
+            _ = c.FT_Done_Face(ft_face);
+            return null;
+        }
     }
     const hb_font = c.hb_ft_font_create_referenced(ft_face) orelse {
         _ = c.FT_Done_Face(ft_face);
@@ -519,12 +550,15 @@ fn renderGlyph(
     ft_face: c.FT_Face,
     glyph_id: u32,
     load_flags: c.FT_Int32,
+    metrics: *const Metrics,
 ) !GlyphMask {
     const err = c.FT_Load_Glyph(ft_face, @intCast(glyph_id), load_flags);
     if (err != 0) return error.GlyphLoadFailed;
     const slot = ft_face.*.glyph;
     // Scalable fonts load an outline; bitmap-only fonts (some emoji/symbol
-    // faces) are already bitmaps and cannot be rendered again.
+    // faces) are already bitmaps and cannot be rendered again. With
+    // FT_LOAD_COLOR FreeType synthesizes a BGRA bitmap for COLR/CBDT/sbix
+    // glyphs, so FT_Render_Glyph produces a color bitmap for them.
     if (slot.*.format != c.FT_GLYPH_FORMAT_BITMAP) {
         const rerr = c.FT_Render_Glyph(slot, c.FT_RENDER_MODE_NORMAL);
         if (rerr != 0) return error.GlyphRenderFailed;
@@ -541,18 +575,23 @@ fn renderGlyph(
         return .{ .width = 0, .height = 0, .left = left, .top = top, .advance = advance };
     }
 
-    // Only 8-bit greyscale coverage and 1-bit monochrome bitmaps are supported.
-    // Color/alpha bitmaps (FT_PIXEL_MODE_BGRA, LCD) are treated as blank.
     const mode = bitmap.pixel_mode;
+    const pitch: i32 = bitmap.pitch;
+    const row_stride: usize = @intCast(if (pitch < 0) -pitch else pitch);
+    const buf: [*]const u8 = @ptrCast(bitmap.buffer);
+
+    if (mode == c.FT_PIXEL_MODE_BGRA) {
+        return renderColorGlyph(allocator, buf, width, rows, row_stride, metrics);
+    }
+
+    // Greyscale coverage and 1-bit monochrome bitmaps. Other modes (LCD
+    // subpixel, GRAY2/GRAY4) are treated as blank rather than failing.
     if (mode != c.FT_PIXEL_MODE_GRAY and mode != c.FT_PIXEL_MODE_MONO) {
         return .{ .width = 0, .height = 0, .left = left, .top = top, .advance = advance };
     }
 
     const coverage = try allocator.alloc(u8, @as(usize, width) * @as(usize, rows));
     errdefer allocator.free(coverage);
-    const pitch: i32 = bitmap.pitch;
-    const row_stride: usize = @intCast(if (pitch < 0) -pitch else pitch);
-    const buf: [*]const u8 = @ptrCast(bitmap.buffer);
     switch (mode) {
         c.FT_PIXEL_MODE_GRAY => {
             for (0..rows) |r| {
@@ -573,6 +612,142 @@ fn renderGlyph(
         else => unreachable,
     }
     return .{ .width = width, .height = rows, .left = left, .top = top, .advance = advance, .coverage = coverage };
+}
+
+/// Average `src` (premultiplied RGBA8888, `sw x sh`) down to `dw x dh` with a
+/// box filter. Only called when shrinking (`dw <= sw`, `dh <= sh`).
+fn scalePremultipliedRgba(
+    allocator: std.mem.Allocator,
+    src: []const u8,
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) ![]u8 {
+    const dst = try allocator.alloc(u8, dw * dh * 4);
+    errdefer allocator.free(dst);
+    for (0..dh) |dy| {
+        const y0 = dy * sh / dh;
+        const y1 = @max(y0 + 1, (dy + 1) * sh / dh);
+        for (0..dw) |dx| {
+            const x0 = dx * sw / dw;
+            const x1 = @max(x0 + 1, (dx + 1) * sw / dw);
+            var sum: [4]u64 = .{ 0, 0, 0, 0 };
+            var n: u64 = 0;
+            for (y0..@min(y1, sh)) |sy| {
+                for (x0..@min(x1, sw)) |sx| {
+                    const p = src[(sy * sw + sx) * 4 ..][0..4];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    sum[3] += p[3];
+                    n += 1;
+                }
+            }
+            const out = dst[(dy * dw + dx) * 4 ..][0..4];
+            for (0..4) |k| out[k] = @intCast((sum[k] + n / 2) / n);
+        }
+    }
+    return dst;
+}
+
+/// Convert premultiplied RGBA8888 pixels in place to straight alpha.
+fn unpremultiplyRgba(px: []u8) void {
+    var i: usize = 0;
+    while (i + 3 < px.len) : (i += 4) {
+        const a: u32 = px[i + 3];
+        if (a == 255) continue;
+        if (a == 0) {
+            px[i] = 0;
+            px[i + 1] = 0;
+            px[i + 2] = 0;
+            continue;
+        }
+        for (0..3) |k| {
+            const v = (@as(u32, px[i + k]) * 255 + a / 2) / a;
+            px[i + k] = @intCast(@min(v, 255));
+        }
+    }
+}
+
+fn roundToI32(v: f32) i32 {
+    return @intFromFloat(@round(v));
+}
+
+/// Turn a FreeType colour bitmap (`FT_PIXEL_MODE_BGRA`: BGRA order,
+/// premultiplied alpha in sRGB byte space) into a straight-alpha RGBA
+/// `GlyphMask` scaled to fit the terminal cell box.
+///
+/// Colour glyphs (emoji, COLR/CBDT) often come from a fixed bitmap strike that
+/// is much larger than the cell (e.g. 109 px emoji for a 14 px font), so the
+/// bitmap is box-filtered down to fit within `2 * cell_width` by
+/// `cell_height`. The result is centred like a glyph whose advance equals its
+/// width: `advance = width`, `left = 0`, and `top` places the bitmap centred
+/// vertically in the cell row (the grid centres on `advance` over the cell
+/// span, which handles single- and double-width cells automatically).
+fn renderColorGlyph(
+    allocator: std.mem.Allocator,
+    src_bgra: [*]const u8,
+    width: u16,
+    rows: u16,
+    row_stride: usize,
+    metrics: *const Metrics,
+) !GlyphMask {
+    const sw: usize = width;
+    const sh: usize = rows;
+    const src = try allocator.alloc(u8, sw * sh * 4);
+    defer allocator.free(src);
+
+    // BGRA premultiplied -> RGBA premultiplied (channel swap only).
+    for (0..sh) |r| {
+        const row = src_bgra + r * row_stride;
+        for (0..sw) |x| {
+            const b = row[x * 4 + 0];
+            const g = row[x * 4 + 1];
+            const rr = row[x * 4 + 2];
+            const a = row[x * 4 + 3];
+            const out = src[(r * sw + x) * 4 ..][0..4];
+            out[0] = rr;
+            out[1] = g;
+            out[2] = b;
+            out[3] = a;
+        }
+    }
+
+    const max_w: usize = @max(1, @as(usize, @intCast(roundToI32(@max(metrics.cell_width, 1.0) * 2.0))));
+    const max_h: usize = @max(1, @as(usize, @intCast(roundToI32(@max(metrics.cell_height, 1.0)))));
+
+    var dw: usize = sw;
+    var dh: usize = sh;
+    if (sw > max_w or sh > max_h) {
+        const scale_w = @as(f64, @floatFromInt(max_w)) / @as(f64, @floatFromInt(sw));
+        const scale_h = @as(f64, @floatFromInt(max_h)) / @as(f64, @floatFromInt(sh));
+        const scale = @min(scale_w, scale_h);
+        dw = @max(1, @min(max_w, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(sw)) * scale)))));
+        dh = @max(1, @min(max_h, @as(usize, @intFromFloat(@round(@as(f64, @floatFromInt(sh)) * scale)))));
+    }
+
+    var pixels: []u8 = undefined;
+    if (dw == sw and dh == sh) {
+        pixels = try allocator.dupe(u8, src);
+    } else {
+        pixels = try scalePremultipliedRgba(allocator, src, sw, sh, dw, dh);
+    }
+    errdefer allocator.free(pixels);
+    unpremultiplyRgba(pixels);
+
+    const cell_h_i: i32 = roundToI32(@max(metrics.cell_height, 1.0));
+    const ascent_i: i32 = roundToI32(metrics.ascent);
+    const top_i: i32 = ascent_i - @divFloor(cell_h_i - @as(i32, @intCast(dh)), 2);
+    return .{
+        .width = @intCast(dw),
+        .height = @intCast(dh),
+        .left = 0,
+        .top = @intCast(std.math.clamp(top_i, std.math.minInt(i16), std.math.maxInt(i16))),
+        .advance = @floatFromInt(dw),
+        .coverage = pixels,
+        .format = .rgba,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +968,7 @@ test "native font: codepoints missing from the primary face use fallback faces o
         var mask = try font.rasterizeGlyph(alloc, cp, .{});
         defer mask.deinit(alloc);
         try testing.expect(mask.width > 0 and mask.height > 0);
-        try testing.expect(mask.coverage.len == @as(usize, mask.width) * mask.height);
+        try testing.expect(mask.isValid());
         var any = false;
         for (mask.coverage) |cov| {
             if (cov != 0) any = true;
@@ -890,6 +1065,81 @@ test "native font: bitmap-fallback Font still renders through grid (shaping disa
     try testing.expectEqual(theme.background.toXrgb(), frame.getPixel(0, 0).?);
     try testing.expect(atlas.contains(GlyphKey.forCodepoint('A', .{})));
     try testing.expect(atlas.contains(GlyphKey.forCodepoint('B', .{})));
+}
+
+test "native font: color glyphs rasterize into straight-alpha RGBA masks scaled to the cell" {
+    const alloc = testing.allocator;
+    // Any installed color emoji font works; skip when the host has none.
+    const families = [_][]const u8{
+        "Noto Color Emoji",
+        "Apple Color Emoji",
+        "Segoe UI Emoji",
+        "Twemoji",
+        "JoyPixels",
+    };
+    var checked = false;
+    for (families) |family| {
+        var font = try Font.init(alloc, .{ .family = family, .size_px = 16.0 });
+        defer font.deinit();
+        if (font.using_bitmap_fallback) continue;
+        var mask = font.rasterizeGlyph(alloc, 0x1F600, .{}) catch continue;
+        defer mask.deinit(alloc);
+        if (mask.format != .rgba or mask.isEmpty()) continue;
+        checked = true;
+        std.debug.print("native font: color emoji {s} -> {d}x{d} rgba (cell {d:.2}x{d:.2})\n", .{
+            family, mask.width, mask.height, font.metrics.cell_width, font.metrics.cell_height,
+        });
+
+        try testing.expect(mask.isValid());
+        try testing.expect(mask.coverage.len == @as(usize, mask.width) * mask.height * 4);
+        // Emoji are fitted inside a 2-cell-wide, 1-cell-tall box.
+        try testing.expect(mask.width <= @as(u16, @intFromFloat(@round(font.metrics.cell_width * 2.0))) + 1);
+        try testing.expect(mask.height <= @as(u16, @intFromFloat(@round(font.metrics.cell_height))) + 1);
+        try testing.expect(mask.width > 2 and mask.height > 2);
+        try testing.expectEqual(@as(i16, 0), mask.left);
+        try testing.expectEqual(@as(f32, @floatFromInt(mask.width)), mask.advance);
+
+        // Straight alpha: opaque pixels exist and their RGB is not all zero;
+        // at least one semi-transparent edge pixel exists.
+        var opaque_colored: usize = 0;
+        var semi: usize = 0;
+        var i: usize = 0;
+        while (i + 3 < mask.coverage.len) : (i += 4) {
+            const a = mask.coverage[i + 3];
+            if (a == 255) {
+                if (mask.coverage[i] != 0 or mask.coverage[i + 1] != 0 or mask.coverage[i + 2] != 0) opaque_colored += 1;
+            } else if (a > 0 and a < 255) {
+                semi += 1;
+            }
+        }
+        try testing.expect(opaque_colored > 0);
+        try testing.expect(semi > 0);
+
+        // With color loading disabled the same glyph is not an RGBA mask.
+        var mono = try Font.init(alloc, .{ .family = family, .size_px = 16.0, .color_glyphs = false });
+        defer mono.deinit();
+        var plain = mono.rasterizeGlyph(alloc, 0x1F600, .{}) catch GlyphMask{};
+        defer plain.deinit(alloc);
+        try testing.expect(plain.format == .alpha);
+        break;
+    }
+    if (!checked) return error.SkipZigTest;
+
+    // A normal terminal font (no emoji family configured) should reach the
+    // colour emoji fallback face through fontconfig when one is installed.
+    var def = try Font.init(alloc, .{ .size_px = 14.0 });
+    defer def.deinit();
+    if (!def.using_bitmap_fallback) {
+        var dm = def.rasterizeGlyph(alloc, 0x1F600, .{}) catch GlyphMask{};
+        defer dm.deinit(alloc);
+        if (dm.format == .rgba and !dm.isEmpty()) {
+            std.debug.print("native font: default-font emoji fallback -> {d}x{d} rgba (cell {d:.2}x{d:.2})\n", .{
+                dm.width, dm.height, def.metrics.cell_width, def.metrics.cell_height,
+            });
+            try testing.expect(dm.width <= @as(u16, @intFromFloat(@round(def.metrics.cell_width * 2.0))) + 1);
+            try testing.expect(dm.height <= @as(u16, @intFromFloat(@round(def.metrics.cell_height))) + 1);
+        }
+    }
 }
 
 test "font weight mapping honours CSS weights and bold cells" {
