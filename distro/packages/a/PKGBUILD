@@ -38,6 +38,7 @@ depends=(
   'ttf-cascadia-mono-nerd' # default configured font (falls back gracefully)
   'xkeyboard-config'       # XKB keymap data
   'libx11'                 # Compose locale data for xkbcommon
+  'pam'                    # lock-screen authentication
 )
 # zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the
 # distro zig lags behind. ncurses: tic(1) compiles xterm-a at package time.

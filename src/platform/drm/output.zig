@@ -94,6 +94,7 @@ pub const Output = struct {
     crtc_mode_id_prop: u32 = 0,
     crtc_active_prop: u32 = 0,
     conn_crtc_id_prop: u32 = 0,
+    connector_dpms_prop: u32 = 0,
     plane_props: PlaneProps = .{},
     mode_blob_id: u32 = 0,
 
@@ -132,6 +133,7 @@ pub const Output = struct {
         self.gamma_caps = crtc_props.gamma;
         self.crtc_mode_id_prop = crtc_props.mode_id_prop;
         self.crtc_active_prop = crtc_props.active_prop;
+        self.connector_dpms_prop = optPropId(fd, self.target.connector_id, obj_connector, "DPMS");
 
         // --- decide atomic vs legacy --------------------------------------
         var atomic_ok = config.prefer_atomic and
@@ -344,6 +346,18 @@ pub const Output = struct {
     }
 
     // --- gamma -------------------------------------------------------------
+
+    /// Turn the connector on/off via its DPMS property. Returns false when the
+    /// connector/kernel does not expose DPMS; callers may fall back to blanking.
+    pub fn setDpms(self: *Output, on: bool) bool {
+        if (self.fd < 0 or self.modeset_done == false) return false;
+        if (self.connector_dpms_prop == 0) return false;
+        const value: u64 = if (on) 0 else 3; // DRM_MODE_DPMS_ON / DRM_MODE_DPMS_OFF
+        if (c.drmModeConnectorSetProperty(self.fd, self.target.connector_id, self.connector_dpms_prop, value) != 0) {
+            return false;
+        }
+        return true;
+    }
 
     pub fn setGamma(self: *Output, kelvin: f64, mode: gamma.ApplyMode) !gamma.ApplyResult {
         if (!self.modeset_done) return error.OutputInactive;

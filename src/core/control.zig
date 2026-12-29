@@ -17,6 +17,7 @@
 //! | `status`                 | -                      |
 //! | `reload`                 | -                      |
 //! | `stats`                  | -                      |
+//! | `lock`                   | -                      |
 //! | `theme.list`             | -                      |
 //! | `theme.get`              | `"name": "<theme>"`    |
 //! | `theme.set`              | `"name": "<theme>"`    |
@@ -43,7 +44,9 @@
 //!   * color-temperature.get: `{"kelvin":6500,"default":6500,"min":2500,"max":10000}`
 //!
 //! On Linux accepted peers are checked with `SO_PEERCRED`; on macOS with
-//! `getpeereid`. Connections from a different uid are rejected.
+//! `getpeereid`. By default connections from a different uid are rejected;
+//! a console service can supply `Handler.authorize` (for example to accept
+//! the user logged in on that VT) and raise `Handler.socket_mode`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -101,6 +104,42 @@ pub fn socketPath(gpa: Allocator, environ: std.process.Environ) ![]u8 {
     return std.fs.path.join(gpa, &.{ dir, "control.sock" });
 }
 
+/// System-wide runtime directory and per-VT socket for the root console
+/// service (`a --login`): `/run/a` and `/run/a/<vt>.sock`.
+pub fn consoleDir(gpa: Allocator) ![]u8 {
+    return gpa.dupe(u8, "/run/a");
+}
+
+pub fn consoleSocketPath(gpa: Allocator, vt: []const u8) ![]u8 {
+    return std.fmt.allocPrint(gpa, "/run/a/{s}.sock", .{vt});
+}
+
+fn readlinkLinux(path: []const u8, buf: []u8) ?[]const u8 {
+    if (!is_linux) return null;
+    var path_buf: [128]u8 = undefined;
+    if (path.len >= path_buf.len) return null;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const rc = linux.readlink(@ptrCast(&path_buf), buf.ptr, buf.len);
+    if (sysErrno(rc) != .SUCCESS) return null;
+    const n: usize = @intCast(rc);
+    return buf[0..@min(n, buf.len)];
+}
+
+/// Detect the console VT name (`ttyN`) of stdin on Linux, or null.
+pub fn stdinConsoleName(buf: *[32]u8) ?[]const u8 {
+    if (!is_linux) return null;
+    var link_buf: [128]u8 = undefined;
+    const target = readlinkLinux("/proc/self/fd/0", &link_buf) orelse return null;
+    if (!std.mem.startsWith(u8, target, "/dev/tty")) return null;
+    const name = target["/dev/".len..];
+    if (name.len <= 3 or name.len > 5 or !std.mem.startsWith(u8, name, "tty")) return null;
+    for (name[3..]) |ch| if (ch < '0' or ch > '9') return null;
+    if (name.len > buf.len) return null;
+    @memcpy(buf[0..name.len], name);
+    return buf[0..name.len];
+}
+
 // ===========================================================================
 // Protocol: requests
 // ===========================================================================
@@ -109,6 +148,7 @@ pub const Request = union(enum) {
     status,
     reload,
     stats,
+    lock,
     theme_list,
     /// `actl theme get <name>`
     theme_get: []const u8,
@@ -125,6 +165,7 @@ pub const Request = union(enum) {
             .status => "status",
             .reload => "reload",
             .stats => "stats",
+            .lock => "lock",
             .theme_list => "theme.list",
             .theme_get => "theme.get",
             .theme_set => "theme.set",
@@ -163,7 +204,7 @@ pub fn writeRequest(writer: *Io.Writer, req: Request) Io.Writer.Error!void {
             try s.objectField("kelvin");
             try s.write(kelvin);
         },
-        .status, .reload, .stats, .theme_list, .appearance_get, .color_temperature_get, .color_temperature_reset => {},
+        .status, .reload, .stats, .lock, .theme_list, .appearance_get, .color_temperature_get, .color_temperature_reset => {},
     }
     try s.endObject();
     try writer.writeByte('\n');
@@ -191,6 +232,7 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
     if (std.mem.eql(u8, cmd, "status")) return .status;
     if (std.mem.eql(u8, cmd, "reload")) return .reload;
     if (std.mem.eql(u8, cmd, "stats")) return .stats;
+    if (std.mem.eql(u8, cmd, "lock")) return .lock;
     if (std.mem.eql(u8, cmd, "theme.list")) return .theme_list;
     if (std.mem.eql(u8, cmd, "appearance.get")) return .appearance_get;
     if (std.mem.eql(u8, cmd, "color-temperature.get")) return .color_temperature_get;
@@ -312,11 +354,27 @@ pub const Reply = union(enum) {
     }
 };
 
+/// Credentials of the connected control client.
+pub const Peer = struct {
+    uid: u32,
+    gid: u32,
+    pid: i32 = -1,
+};
+
 /// Application callback invoked for every valid request. `arena` is valid
 /// for the duration of the request; the returned `Reply` must not outlive it.
 pub const Handler = struct {
     ctx: ?*anyopaque = null,
     on_request: *const fn (ctx: ?*anyopaque, arena: Allocator, req: Request) anyerror!Reply,
+    /// Optional peer-authorization hook. When null, only same-uid peers are
+    /// accepted. The socket is still chmod'ed to `socket_mode`, so a console
+    /// service that accepts its logged-in user can use 0666 inside a
+    /// root-owned runtime directory while `authorize` enforces the policy.
+    authorize: ?*const fn (ctx: ?*anyopaque, peer: Peer) bool = null,
+    socket_mode: posix.mode_t = 0o600,
+    /// Permissions applied to the socket's parent directory when it is
+    /// created by `Server.start` (0700 for per-user sockets, 0755 for /run/a).
+    dir_mode: posix.mode_t = 0o700,
 };
 
 const sock = struct {
@@ -559,24 +617,24 @@ fn readLineUntil(
     }
 }
 
-/// Check that the peer runs under the same uid as this process.
-fn peerIsSameUser(fd: posix.fd_t) bool {
+/// Read the peer credentials of an accepted Unix socket connection.
+fn peerCreds(fd: posix.fd_t) ?Peer {
     if (is_linux) {
         const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
         var cred: Ucred = undefined;
         var len: posix.socklen_t = @sizeOf(Ucred);
         const rc = linux.getsockopt(fd, posix.SOL.SOCKET, posix.SO.PEERCRED, @ptrCast(&cred), &len);
-        if (sysErrno(rc) != .SUCCESS) return false;
-        if (len < @sizeOf(Ucred)) return false;
-        return cred.uid == linux.geteuid();
+        if (sysErrno(rc) != .SUCCESS) return null;
+        if (len < @sizeOf(Ucred)) return null;
+        return .{ .uid = cred.uid, .gid = cred.gid, .pid = cred.pid };
     } else {
         const c_getpeereid = struct {
             extern "c" fn getpeereid(fd: c_int, uid: *posix.uid_t, gid: *posix.gid_t) c_int;
         }.getpeereid;
         var uid: posix.uid_t = undefined;
         var gid: posix.gid_t = undefined;
-        if (c_getpeereid(fd, &uid, &gid) != 0) return false;
-        return uid == c.getuid();
+        if (c_getpeereid(fd, &uid, &gid) != 0) return null;
+        return .{ .uid = uid, .gid = gid };
     }
 }
 
@@ -667,7 +725,7 @@ pub const Server = struct {
     pub fn start(io: Io, gpa: Allocator, path: []const u8, handler: Handler) !Server {
         const dir_path = std.fs.path.dirname(path) orelse return error.InvalidPath;
         try std.Io.Dir.cwd().createDirPath(io, dir_path);
-        std.Io.Dir.cwd().setFilePermissions(io, dir_path, .fromMode(0o700), .{}) catch {};
+        std.Io.Dir.cwd().setFilePermissions(io, dir_path, .fromMode(handler.dir_mode), .{}) catch {};
 
         // Handle an existing path: refuse to steal a live socket, remove a
         // stale socket left behind by a crashed instance, never touch
@@ -698,7 +756,7 @@ pub const Server = struct {
         errdefer if (bound) {
             std.Io.Dir.cwd().deleteFile(io, path) catch {};
         };
-        std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{}) catch {};
+        std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(handler.socket_mode), .{}) catch {};
         try sock.listen(fd, 16);
         bound = false;
 
@@ -731,7 +789,15 @@ pub const Server = struct {
         const client = try sock.accept(self.listen_fd);
         defer sysClose(client);
 
-        if (!peerIsSameUser(client)) {
+        const peer = peerCreds(client) orelse {
+            writeErrorReply(client, "permission denied: no peer credentials");
+            return;
+        };
+        const allowed = if (self.handler.authorize) |authorize|
+            authorize(self.handler.ctx, peer)
+        else
+            peer.uid == currentUid();
+        if (!allowed) {
             writeErrorReply(client, "permission denied: peer uid mismatch");
             return;
         }
@@ -828,6 +894,16 @@ pub fn callRaw(gpa: Allocator, socket_path: []const u8, request_line: []const u8
     return .{ .arena = arena, .response = response };
 }
 
+fn pathExists(path: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len >= buf.len) return false;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const z: [*:0]const u8 = @ptrCast(&buf);
+    if (is_linux) return sysErrno(linux.access(z, 0)) == .SUCCESS;
+    return c.access(z, 0) == 0;
+}
+
 /// Send `req` to the server at `socket_path` and parse the response.
 pub fn call(gpa: Allocator, socket_path: []const u8, req: Request, timeout_ms: i32) !CallResult {
     var tmp: Io.Writer.Allocating = .init(gpa);
@@ -836,8 +912,23 @@ pub fn call(gpa: Allocator, socket_path: []const u8, req: Request, timeout_ms: i
     return callRaw(gpa, socket_path, tmp.written(), timeout_ms);
 }
 
-/// Resolve `$XDG_RUNTIME_DIR/a/control.sock` and send `req`.
+/// Resolve the control socket for the caller and send `req`.
+///
+/// Precedence: `$A_CONTROL_SOCKET` (absolute path override), then
+/// `/run/a/<vt>.sock` when stdin is a Linux console and that console service
+/// is running, then `$XDG_RUNTIME_DIR/a/control.sock`.
 pub fn callDefault(gpa: Allocator, environ: std.process.Environ, req: Request, timeout_ms: i32) !CallResult {
+    if (std.process.Environ.getPosix(environ, "A_CONTROL_SOCKET")) |override| {
+        if (override.len > 0 and std.fs.path.isAbsolute(override)) {
+            return call(gpa, override, req, timeout_ms);
+        }
+    }
+    var vt_buf: [32]u8 = undefined;
+    if (stdinConsoleName(&vt_buf)) |vt| {
+        const console_path = try consoleSocketPath(gpa, vt);
+        defer gpa.free(console_path);
+        if (pathExists(console_path)) return call(gpa, console_path, req, timeout_ms);
+    }
     const path = try socketPath(gpa, environ);
     defer gpa.free(path);
     return call(gpa, path, req, timeout_ms);
@@ -865,6 +956,10 @@ pub fn parseCli(args: []const []const u8) RequestError!Request {
     if (std.mem.eql(u8, cmd, "stats")) {
         if (rest.len != 0) return error.InvalidArguments;
         return .stats;
+    }
+    if (std.mem.eql(u8, cmd, "lock")) {
+        if (rest.len != 0) return error.InvalidArguments;
+        return .lock;
     }
 
     if (std.mem.eql(u8, cmd, "theme")) {
@@ -924,7 +1019,7 @@ pub fn parseCli(args: []const []const u8) RequestError!Request {
 /// Usage text for `actl` (without trailing newline).
 pub const usage_text =
     \\usage: actl <command> [args]
-    \\  status | reload | stats
+    \\  status | reload | stats | lock
     \\  theme list | theme get <name> | theme set <name>
     \\  appearance get | appearance set <light|dark>
     \\  color-temperature get | set <kelvin> | reset
@@ -948,6 +1043,7 @@ test "request JSON roundtrip for every command" {
         .status,
         .reload,
         .stats,
+        .lock,
         .theme_list,
         .{ .theme_get = "a-dark" },
         .{ .theme_set = "solarized-light" },
@@ -1023,6 +1119,7 @@ test "actl CLI parsing" {
     try testing.expectEqual(Request.status, try parseCli(&.{"status"}));
     try testing.expectEqual(Request.reload, try parseCli(&.{"reload"}));
     try testing.expectEqual(Request.stats, try parseCli(&.{"stats"}));
+    try testing.expectEqual(Request.lock, try parseCli(&.{"lock"}));
     try testing.expectEqual(Request.theme_list, try parseCli(&.{ "theme", "list" }));
     try testing.expectEqualStrings("a-dark", (try parseCli(&.{ "theme", "get", "a-dark" })).theme_get);
     try testing.expectEqualStrings("a-light", (try parseCli(&.{ "theme", "set", "a-light" })).theme_set);
@@ -1080,6 +1177,7 @@ const TestHandler = struct {
             .status => return Reply.json(arena, .{ .running = true, .appearance = "dark", .kelvin = self.kelvin }),
             .reload => return Reply.json(arena, .{ .reloaded = true }),
             .stats => return .{ .err = "stats unavailable in test" },
+            .lock => return Reply.json(arena, .{ .locked = true }),
             .theme_list => return Reply.json(arena, .{ .names = [_][]const u8{ "a-dark", "a-light" } }),
             .theme_get => |name| {
                 if (!std.mem.eql(u8, name, "a-dark")) return .{ .err = "theme not found" };

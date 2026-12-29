@@ -6,13 +6,12 @@
 //!    libseat (seatd or logind backend). libseat owns device fds; VT switch
 //!    enable/disable callbacks arrive from `libseat_dispatch()` and are
 //!    forwarded to the application's `Callbacks`.
-//!  * `.direct` (fallback when no seat manager is reachable): assumes the
-//!    process already runs on the foreground VT. It opens DRM device nodes
-//!    directly, calls `drmSetMaster`, and toggles `/dev/tty0` between
-//!    KD_GRAPHICS / KD_TEXT when that is permitted. There is no automatic VT
-//!    switch notification in direct mode (no signal/ioctl VT_GETMODE watcher);
-//!    callers that need VT switching on a seat-manager-less system must add
-//!    one or use `.libseat`.
+//!  * `.direct` (fallback when no seat manager is reachable, and the normal
+//!    mode for the root getty service): opens DRM device nodes directly, calls
+//!    `drmSetMaster`, and owns the VT through `VT_PROCESS` on `/dev/ttyN`
+//!    (SIGUSR1 = release request, SIGUSR2 = re-acquire). The application must
+//!    forward those two signals with `vtRelease()` / `vtAcquire()`; switching
+//!    to another VT goes through `switchSession()` -> `VT_ACTIVATE`.
 //!
 //! Lifecycle contract for the application:
 //!   * `Session.init` may invoke `on_enable` synchronously (both backends do
@@ -75,16 +74,31 @@ pub const Session = struct {
     direct_tty_fd: c_int = -1,
     saved_kd_mode: c_int = -1,
     set_graphics: bool = false,
+    /// `/dev/ttyN` fd used for VT_PROCESS / VT_ACTIVATE (direct mode).
+    vt_fd: c_int = -1,
+    /// Saved VT mode restored on deinit.
+    vt_mode_saved: c.struct_vt_mode = std.mem.zeroes(c.struct_vt_mode),
+    have_vt_mode: bool = false,
+
+    pub const InitOptions = struct {
+        /// VT device name (`tty1` .. `tty63`) for the direct backend. When
+        /// null, `/dev/tty0`/stdin's tty is used best-effort.
+        vt_device: ?[]const u8 = null,
+    };
 
     /// Initialise the session. `backend = .auto` tries libseat first and
     /// silently falls back to the direct tty backend if no seat manager is
     /// reachable. `on_enable` is called before this function returns whenever
     /// the seat is already active.
     pub fn init(self: *Session, backend: Backend, callbacks: Callbacks) !void {
+        try self.initWithOptions(backend, callbacks, .{});
+    }
+
+    pub fn initWithOptions(self: *Session, backend: Backend, callbacks: Callbacks, options: InitOptions) !void {
         self.* = .{ .callbacks = callbacks };
         switch (backend) {
             .libseat => try self.initLibseat(),
-            .direct => self.initDirect(),
+            .direct => self.initDirect(options),
             .auto => {
                 self.initLibseat() catch {
                     // Reset any partial libseat state before falling back.
@@ -93,7 +107,7 @@ pub const Session = struct {
                         self.seat = null;
                     }
                     self.* = .{ .callbacks = callbacks };
-                    self.initDirect();
+                    self.initDirect(options);
                 };
             },
         }
@@ -113,26 +127,121 @@ pub const Session = struct {
         // first dispatch() delivers it.
     }
 
-    /// Direct tty fallback: no seat manager. Assumes this process owns the
-    /// foreground VT. Opens /dev/tty0 best-effort for KD_GRAPHICS.
-    fn initDirect(self: *Session) void {
+    /// Direct tty fallback / root getty mode: no seat manager. Opens the VT
+    /// named by `options.vt_device` (or stdin's tty) and takes VT_PROCESS
+    /// ownership so kernel-initiated switches can be acknowledged.
+    fn initDirect(self: *Session, options: InitOptions) void {
         self.kind = .direct;
         self.active = true;
-        const tty = c.open("/dev/tty0", c.O_RDWR | c.O_CLOEXEC);
+
+        var path_buf: [64]u8 = undefined;
+        var vt_path: ?[:0]const u8 = null;
+        if (options.vt_device) |dev| {
+            vt_path = std.fmt.bufPrintSentinel(&path_buf, "/dev/{s}", .{dev}, 0) catch null;
+        } else if (stdinTty(&path_buf)) |p| {
+            vt_path = p;
+        }
+
+        var tty: c_int = -1;
+        if (vt_path) |p| {
+            tty = c.open(p.ptr, c.O_RDWR | c.O_NOCTTY | c.O_CLOEXEC);
+        }
+        var foreground = true;
         if (tty >= 0) {
             self.direct_tty_fd = tty;
-            var mode: c_int = 0;
-            if (c.ioctl(tty, @intCast(c.KDGETMODE), &mode) == 0) {
-                self.saved_kd_mode = mode;
-                if (mode != c.KD_GRAPHICS) {
-                    if (c.ioctl(tty, @intCast(c.KDSETMODE), @as(c_int, c.KD_GRAPHICS)) == 0) {
-                        self.set_graphics = true;
-                    }
+            self.vt_fd = tty;
+            if (vt_path) |p| {
+                const dev_name = p[0..p.len];
+                if (std.mem.startsWith(u8, dev_name, "/dev/")) {
+                    foreground = vtIsForeground(dev_name["/dev/".len..]);
                 }
             }
+            var original: c.struct_vt_mode = std.mem.zeroes(c.struct_vt_mode);
+            if (c.ioctl(tty, @intCast(c.VT_GETMODE), &original) == 0) {
+                var process_mode = original;
+                process_mode.mode = c.VT_PROCESS;
+                process_mode.waitv = 0;
+                process_mode.relsig = @intCast(@backingInt(std.posix.SIG.USR1));
+                process_mode.acqsig = @intCast(@backingInt(std.posix.SIG.USR2));
+                process_mode.frsig = 0;
+                if (c.ioctl(tty, @intCast(c.VT_SETMODE), &process_mode) == 0) {
+                    self.vt_mode_saved = original;
+                    self.have_vt_mode = true;
+                }
+            }
+            if (foreground) self.setGraphicsMode(tty);
+        } else {
+            // No usable VT device (e.g. launched from a pipe in a test):
+            // fall back to /dev/tty0 for KD_GRAPHICS best-effort.
+            const tty0 = c.open("/dev/tty0", c.O_RDWR | c.O_CLOEXEC);
+            if (tty0 >= 0) {
+                self.direct_tty_fd = tty0;
+                self.setGraphicsMode(tty0);
+            }
         }
-        // No polling fd in direct mode; the seat is immediately usable.
-        self.callbacks.on_enable(self.callbacks.ctx);
+        // A background VT (e.g. a@tty2 started while tty1 is active) must wait
+        // for the kernel's acquire signal before opening DRM or drawing.
+        self.active = foreground;
+        if (foreground) self.callbacks.on_enable(self.callbacks.ctx);
+    }
+
+    /// Compare `name` (ttyN) with the currently active VT from sysfs. If the
+    /// file is unreadable (unusual kernel/container), assume foreground.
+    fn vtIsForeground(name: []const u8) bool {
+        const fd = c.open("/sys/class/tty/tty0/active", c.O_RDONLY | c.O_CLOEXEC);
+        if (fd < 0) return true;
+        defer _ = c.close(fd);
+        var buf: [32]u8 = undefined;
+        const n = c.read(fd, &buf, buf.len);
+        if (n <= 0) return true;
+        const active = std.mem.trim(u8, buf[0..@intCast(n)], " \t\r\n");
+        return std.mem.eql(u8, active, name);
+    }
+
+    fn setGraphicsMode(self: *Session, fd: c_int) void {
+        var mode: c_int = 0;
+        if (c.ioctl(fd, @intCast(c.KDGETMODE), &mode) != 0) return;
+        self.saved_kd_mode = mode;
+        if (mode != c.KD_GRAPHICS) {
+            if (c.ioctl(fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_GRAPHICS)) == 0) {
+                self.set_graphics = true;
+            }
+        }
+    }
+
+    fn clearGraphicsMode(self: *Session, fd: c_int) void {
+        if (!self.set_graphics or fd < 0) return;
+        _ = c.ioctl(fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_TEXT));
+        self.set_graphics = false;
+    }
+
+    fn linuxReadlink(path: []const u8, buf: []u8) ?[]const u8 {
+        var path_buf: [128]u8 = undefined;
+        if (path.len >= path_buf.len) return null;
+        @memcpy(path_buf[0..path.len], path);
+        path_buf[path.len] = 0;
+        const rc = std.os.linux.readlink(@ptrCast(&path_buf), buf.ptr, buf.len);
+        if (std.os.linux.errno(rc) != .SUCCESS) return null;
+        const n: usize = @intCast(rc);
+        return buf[0..@min(n, buf.len)];
+    }
+
+    /// Resolve stdin's device when it is a Linux virtual console (`ttyN`).
+    fn stdinTty(buf: *[64]u8) ?[:0]const u8 {
+        var link_buf: [128]u8 = undefined;
+        const target = linuxReadlink("/proc/self/fd/0", &link_buf) orelse return null;
+        if (!std.mem.startsWith(u8, target, "/dev/tty")) return null;
+        const name = target["/dev/".len..];
+        if (!isConsoleName(name)) return null;
+        return std.fmt.bufPrintSentinel(buf, "/dev/{s}", .{name}, 0) catch null;
+    }
+
+    fn isConsoleName(name: []const u8) bool {
+        if (!std.mem.startsWith(u8, name, "tty") or name.len <= 3 or name.len > 5) return false;
+        const digits = name[3..];
+        for (digits) |ch| if (ch < '0' or ch > '9') return false;
+        const n = std.fmt.parseInt(u16, digits, 10) catch return false;
+        return n >= 1 and n <= 63;
     }
 
     /// Close the seat. Does not call `on_disable`; the application is expected
@@ -148,10 +257,17 @@ pub const Session = struct {
             },
             .direct => {
                 if (self.direct_tty_fd >= 0) {
-                    if (self.set_graphics) {
-                        _ = c.ioctl(self.direct_tty_fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_TEXT));
-                        self.set_graphics = false;
+                    self.clearGraphicsMode(self.direct_tty_fd);
+                }
+                if (self.vt_fd >= 0) {
+                    if (self.have_vt_mode) {
+                        _ = c.ioctl(self.vt_fd, @intCast(c.VT_SETMODE), &self.vt_mode_saved);
+                        self.have_vt_mode = false;
                     }
+                    if (self.vt_fd != self.direct_tty_fd) _ = c.close(self.vt_fd);
+                    self.vt_fd = -1;
+                }
+                if (self.direct_tty_fd >= 0) {
                     _ = c.close(self.direct_tty_fd);
                     self.direct_tty_fd = -1;
                 }
@@ -259,16 +375,66 @@ pub const Session = struct {
                 self.active = false;
             },
             .direct => {
-                if (self.set_graphics and self.direct_tty_fd >= 0) {
-                    _ = c.ioctl(self.direct_tty_fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_TEXT));
-                    self.set_graphics = false;
-                }
+                self.clearGraphicsMode(self.direct_tty_fd);
                 if (self.active) {
                     self.active = false;
                     self.callbacks.on_disable(self.callbacks.ctx);
                 }
             },
         }
+    }
+
+    /// Request a VT switch. libseat forwards to the seat manager; direct mode
+    /// asks the kernel with VT_ACTIVATE (the kernel then sends SIGUSR1 to us
+    /// if this VT is currently displayed).
+    pub fn switchSession(self: *Session, session: i32) !void {
+        switch (self.kind) {
+            .libseat => {
+                const s = self.seat orelse return error.SeatClosed;
+                if (c.libseat_switch_session(s, session) != 0) return error.SwitchFailed;
+            },
+            .direct => {
+                if (self.vt_fd < 0) return error.NotSupported;
+                if (session < 1 or session > 63) return error.InvalidSession;
+                if (c.ioctl(self.vt_fd, @intCast(c.VT_ACTIVATE), @as(c_int, session)) != 0) return error.SwitchFailed;
+            },
+        }
+    }
+
+    /// Direct-mode SIGUSR1 handler: the kernel asks us to leave the VT.
+    /// Tears down the display, returns the VT to text mode and allows the
+    /// switch. Idempotent when already inactive.
+    pub fn vtRelease(self: *Session) void {
+        if (self.kind != .direct or self.vt_fd < 0) return;
+        if (self.active) {
+            self.active = false;
+            self.callbacks.on_disable(self.callbacks.ctx);
+        }
+        self.clearGraphicsMode(self.vt_fd);
+        _ = c.ioctl(self.vt_fd, @intCast(c.VT_RELDISP), @as(c_int, 1));
+    }
+
+    /// Direct-mode SIGUSR2 handler: our VT became foreground again.
+    /// Re-enters graphics mode, acknowledges the switch and re-enables DRM.
+    pub fn vtAcquire(self: *Session) void {
+        if (self.kind != .direct or self.vt_fd < 0) return;
+        if (!self.active) self.setGraphicsMode(self.vt_fd);
+        // Always acknowledge: the kernel sends acqsig when a background VT
+        // becomes foreground, even if it was never released by us first.
+        _ = c.ioctl(self.vt_fd, @intCast(c.VT_RELDISP), @as(c_int, c.VT_ACKACQ));
+        if (self.active) return;
+        self.active = true;
+        self.callbacks.on_enable(self.callbacks.ctx);
+    }
+
+    /// True when the direct backend controls a VT via VT_PROCESS.
+    pub fn hasVtControl(self: *const Session) bool {
+        return self.kind == .direct and self.vt_fd >= 0 and self.have_vt_mode;
+    }
+
+    /// True when the seat is currently usable (DRM can be enabled).
+    pub fn isActive(self: *const Session) bool {
+        return self.active;
     }
 
     /// Human-readable seat name ("seat0", "direct", ...).

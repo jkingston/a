@@ -8,6 +8,7 @@
 //! Schema (also emitted verbatim by `seedDefault`):
 //!
 //! ```toml
+//! schema = 1                          # config schema version (currently 1)
 //! backend = "drm"                     # "drm" | "headless"
 //!
 //! [font]
@@ -47,6 +48,11 @@
 //! [shell]
 //! command = ""                        # "" = $SHELL, then /bin/sh
 //! login = false                       # true = argv[0] is "-<basename>"
+//!
+//! [console]                           # root login-service / getty replacement
+//! lock_timeout = 600                  # seconds idle before locking; 0 disables
+//! dpms_timeout = 600                  # seconds idle before DPMS off; 0 disables
+//! lock_on_vt_switch = true            # lock when switching to another VT
 //!
 //! [keys]                              # optional chord -> action map
 //! # "ctrl+shift+c" = "copy"
@@ -160,6 +166,15 @@ pub const ShellConfig = struct {
     login: bool = false,
 };
 
+pub const ConsoleConfig = struct {
+    /// Idle seconds before the console locks (0 disables auto-lock).
+    lock_timeout: u32 = 600,
+    /// Idle seconds before DPMS turns the output off (0 disables).
+    dpms_timeout: u32 = 600,
+    /// Lock the logged-in session when switching away to another VT.
+    lock_on_vt_switch: bool = true,
+};
+
 pub const ParseError = toml.Error || error{
     InvalidOptionType,
     UnknownOption,
@@ -178,6 +193,8 @@ pub const ParseError = toml.Error || error{
     InvalidScrollMultiplier,
     InvalidShellCommand,
     InvalidKeybinding,
+    InvalidConsoleTimeout,
+    UnsupportedSchema,
 };
 
 pub const ValidationError = error{
@@ -194,11 +211,14 @@ pub const ValidationError = error{
     InvalidKeyboardOption,
     InvalidShellCommand,
     InvalidKeybinding,
+    InvalidConsoleTimeout,
 };
 
 pub const Config = struct {
     /// Owns all strings and the keybinding map. `deinit` frees everything.
     arena: std.heap.ArenaAllocator,
+    /// Config schema version; missing in old files means 1.
+    schema: u32 = 1,
     backend: Backend = .drm,
     font: FontConfig = .{},
     theme: ThemeConfig = .{},
@@ -207,6 +227,7 @@ pub const Config = struct {
     pointer: PointerConfig = .{},
     keyboard: KeyboardConfig = .{},
     shell: ShellConfig = .{},
+    console: ConsoleConfig = .{},
     /// `[keys]` table: chord (e.g. "ctrl+shift+c") -> action name (e.g. "copy").
     keybindings: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
 
@@ -281,6 +302,10 @@ pub const Config = struct {
         for (self.shell.command) |c| {
             if (c == 0) return error.InvalidShellCommand;
         }
+
+        // Console idle policy (seconds; cap at one year).
+        const max_timeout: u32 = 365 * 24 * 60 * 60;
+        if (self.console.lock_timeout > max_timeout or self.console.dpms_timeout > max_timeout) return error.InvalidConsoleTimeout;
 
         // Keybindings
         var it = self.keybindings.iterator();
@@ -375,7 +400,12 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const val = entry.value_ptr.*;
-        if (std.mem.eql(u8, key, "backend")) {
+        if (std.mem.eql(u8, key, "schema")) {
+            const i = try expectInt(val);
+            if (i < 1) return error.UnsupportedSchema;
+            if (i > 1) return error.UnsupportedSchema;
+            cfg.schema = @intCast(i);
+        } else if (std.mem.eql(u8, key, "backend")) {
             const s = try expectString(val);
             cfg.backend = if (std.mem.eql(u8, s, "drm"))
                 .drm
@@ -397,6 +427,8 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
             try applyKeyboard(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "shell")) {
             try applyShell(cfg, try expectTable(val));
+        } else if (std.mem.eql(u8, key, "console")) {
+            try applyConsole(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "keys") or std.mem.eql(u8, key, "keybindings")) {
             try applyKeys(cfg, try expectTable(val));
         } else {
@@ -607,6 +639,28 @@ fn applyShell(cfg: *Config, table: *const toml.Table) ParseError!void {
     }
 }
 
+fn applyConsole(cfg: *Config, table: *const toml.Table) ParseError!void {
+    const max_timeout: i64 = 365 * 24 * 60 * 60;
+    var it = table.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "lock_timeout")) {
+            const i = try expectInt(val);
+            if (i < 0 or i > max_timeout) return error.InvalidConsoleTimeout;
+            cfg.console.lock_timeout = @intCast(i);
+        } else if (std.mem.eql(u8, key, "dpms_timeout")) {
+            const i = try expectInt(val);
+            if (i < 0 or i > max_timeout) return error.InvalidConsoleTimeout;
+            cfg.console.dpms_timeout = @intCast(i);
+        } else if (std.mem.eql(u8, key, "lock_on_vt_switch")) {
+            cfg.console.lock_on_vt_switch = try expectBool(val);
+        } else {
+            return error.UnknownOption;
+        }
+    }
+}
+
 fn applyKeys(cfg: *Config, table: *const toml.Table) ParseError!void {
     const arena = cfg.arena.allocator();
     var it = table.iterator();
@@ -672,6 +726,27 @@ pub fn load(io: Io, gpa: Allocator, environ: std.process.Environ) !Loaded {
     return .{ .config = config, .path = path };
 }
 
+/// Load configuration for a system console service. Such a process may have
+/// no HOME (no user is logged in yet); in that case the root-owned distro
+/// defaults at `/usr/share/a/config.toml` are used when present, otherwise
+/// built-in defaults. Parse errors are still reported, never ignored.
+pub fn loadForConsole(io: Io, gpa: Allocator, environ: std.process.Environ) !Loaded {
+    return load(io, gpa, environ) catch |err| switch (err) {
+        error.HomeNotSet => loadSystemConfigOrDefaults(io, gpa),
+        else => return err,
+    };
+}
+
+fn loadSystemConfigOrDefaults(io: Io, gpa: Allocator) !Loaded {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, "/usr/share/a/config.toml", gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return .{ .config = Config.defaults(gpa), .path = null },
+        else => return err,
+    };
+    defer gpa.free(text);
+    const cfg = try Config.parse(gpa, text);
+    return .{ .config = cfg, .path = null };
+}
+
 /// Write the seeded default config to the XDG location if it does not exist
 /// yet. Returns the config path (caller owns it).
 pub fn seedDefault(io: Io, gpa: Allocator, environ: std.process.Environ) ![]u8 {
@@ -697,6 +772,7 @@ pub const default_text =
     \\# a configuration — see `man a` / docs for the full reference.
     \\# Unknown keys or out-of-range values are reported as errors on startup/reload.
     \\
+    \\schema = 1                      # config schema version (currently 1)
     \\backend = "drm"                 # "drm" | "headless"
     \\
     \\[font]
@@ -737,6 +813,11 @@ pub const default_text =
     \\command = ""                     # "" = $SHELL, then /bin/sh
     \\login = false                    # true = argv[0] is "-<basename>"
     \\
+    \\[console]
+    \\lock_timeout = 600               # seconds idle before locking; 0 disables
+    \\dpms_timeout = 600               # seconds idle before DPMS off; 0 disables
+    \\lock_on_vt_switch = true         # lock when switching away to another VT
+    \\
     \\[keys]
     \\# "ctrl+shift+c" = "copy"
     \\# "ctrl+shift+v" = "paste"
@@ -775,6 +856,7 @@ test "default_text parses to the built-in defaults" {
     var defaults = Config.defaults(testing.allocator);
     defer defaults.deinit();
 
+    try testing.expectEqual(@as(u32, 1), from_text.schema);
     try testing.expectEqual(defaults.backend, from_text.backend);
     try testing.expectEqual(Backend.drm, from_text.backend);
     try testing.expectEqualStrings(defaults.font.family, from_text.font.family);
@@ -802,6 +884,9 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqualStrings("", from_text.keyboard.options);
     try testing.expectEqual(@as(u32, 500), from_text.keyboard.repeat_delay_ms);
     try testing.expectEqual(@as(u32, 33), from_text.keyboard.repeat_interval_ms);
+    try testing.expectEqual(@as(u32, 600), from_text.console.lock_timeout);
+    try testing.expectEqual(@as(u32, 600), from_text.console.dpms_timeout);
+    try testing.expect(from_text.console.lock_on_vt_switch);
 }
 
 test "parse overrides defaults and keeps unspecified values" {
@@ -830,6 +915,10 @@ test "parse overrides defaults and keeps unspecified values" {
         \\[shell]
         \\command = "/usr/bin/fish"
         \\login = true
+        \\[console]
+        \\lock_timeout = 0
+        \\dpms_timeout = 120
+        \\lock_on_vt_switch = false
         \\[keys]
         \\"ctrl+shift+c" = "copy"
         \\"ctrl+shift+v" = "paste"
@@ -859,6 +948,9 @@ test "parse overrides defaults and keeps unspecified values" {
     try testing.expectEqualStrings("copy", cfg.keybinding("ctrl+shift+c").?);
     try testing.expectEqualStrings("paste", cfg.keybinding("ctrl+shift+v").?);
     try testing.expect(cfg.keybinding("ctrl+c") == null);
+    try testing.expectEqual(@as(u32, 0), cfg.console.lock_timeout);
+    try testing.expectEqual(@as(u32, 120), cfg.console.dpms_timeout);
+    try testing.expect(!cfg.console.lock_on_vt_switch);
 }
 
 test "validation rejects bad values" {
@@ -884,6 +976,11 @@ test "validation rejects bad values" {
         .{ "[pointer]\nscroll_multiplier = 0.01\n", error.InvalidScrollMultiplier },
         .{ "[pointer]\ntap = \"yes\"\n", error.InvalidOptionType },
         .{ "[shell]\ncommand = \"\"\nlogin = 1\n", error.InvalidOptionType },
+        .{ "schema = 2\n", error.UnsupportedSchema },
+        .{ "[console]\nlock_timeout = -1\n", error.InvalidConsoleTimeout },
+        .{ "[console]\ndpms_timeout = 99999999\n", error.InvalidConsoleTimeout },
+        .{ "[console]\nlock_on_vt_switch = \"yes\"\n", error.InvalidOptionType },
+        .{ "[console]\nunknown = 1\n", error.UnknownOption },
         .{ "[keys]\n\"bad chord\" = \"copy\"\n", error.InvalidKeybinding },
         .{ "[keys]\n\"ctrl+c\" = \"\"\n", error.InvalidKeybinding },
         .{ "backend = \"drm\"\nbackend = \"drm\"\n", error.InvalidToml },
@@ -923,6 +1020,17 @@ test "XDG config discovery and fallback" {
     var env4 = try TestEnv.init(&.{});
     defer env4.deinit();
     try testing.expectError(error.HomeNotSet, configPath(testing.allocator, env4.environ()));
+}
+
+test "loadForConsole tolerates an unset HOME but reports parse errors" {
+    const io = testing.io;
+    var env = try TestEnv.init(&.{});
+    defer env.deinit();
+    var loaded = try loadForConsole(io, testing.allocator, env.environ());
+    defer loaded.deinit(testing.allocator);
+    try testing.expect(loaded.path == null);
+    try testing.expectEqual(Backend.drm, loaded.config.backend);
+    try testing.expectError(error.HomeNotSet, load(io, testing.allocator, env.environ()));
 }
 
 test "shipped distro config parses and validates" {

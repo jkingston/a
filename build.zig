@@ -65,6 +65,20 @@ fn wireLinuxInput(b: *std.Build, mod: *std.Build.Module, target: std.Build.Resol
     mod.linkSystemLibrary("xkbcommon", .{});
 }
 
+fn wireLinuxSystem(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
+    if (target.result.os.tag != .linux) return;
+    const tc = b.addTranslateC(.{
+        .root_source_file = b.path("src/platform/linux/c_system.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addImport("c_system", tc.createModule());
+    mod.link_libc = true;
+    mod.linkSystemLibrary("pam", .{});
+    mod.linkSystemLibrary("libsystemd", .{ .use_pkg_config = .force, .search_strategy = .paths_first });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -88,6 +102,7 @@ pub fn build(b: *std.Build) void {
     if (is_linux) {
         render_build.attachGles(b, mod, target, optimize);
         drm_build.attach(b, mod, target, optimize);
+        wireLinuxSystem(b, mod, target, optimize);
     }
 
     // --- executables ------------------------------------------------------

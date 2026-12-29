@@ -366,6 +366,20 @@ pub fn buildEnv(
     colorterm: []const u8,
     extra_env: []const []const u8,
 ) !EnvBlock {
+    return buildEnvFiltered(gpa, environ, term, colorterm, extra_env, &.{});
+}
+
+/// Like `buildEnv`, but drops inherited variables whose names are listed in
+/// `clear_env` (used by the login getty so a stale session environment never
+/// leaks into `/bin/login`).
+pub fn buildEnvFiltered(
+    gpa: Allocator,
+    environ: std.process.Environ,
+    term: []const u8,
+    colorterm: []const u8,
+    extra_env: []const []const u8,
+    clear_env: []const []const u8,
+) !EnvBlock {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
@@ -378,6 +392,14 @@ pub fn buildEnv(
         const key = entry[0..eq];
         if (std.mem.eql(u8, key, "TERM") or std.mem.eql(u8, key, "COLORTERM")) continue;
         if (!passThrough(key)) continue;
+        var cleared = false;
+        for (clear_env) |drop| {
+            if (std.mem.eql(u8, key, drop)) {
+                cleared = true;
+                break;
+            }
+        }
+        if (cleared) continue;
         try vars.put(a, key, try a.dupeSentinel(u8, entry, 0));
     }
 
@@ -428,6 +450,8 @@ pub const SpawnOptions = struct {
     colorterm: []const u8 = "truecolor",
     /// Extra `KEY=VALUE` environment entries (override inherited values).
     extra_env: []const []const u8 = &.{},
+    /// Inherited variable names to omit from the child environment entirely.
+    clear_env: []const []const u8 = &.{},
 };
 
 pub const Pty = struct {
@@ -675,7 +699,7 @@ pub fn spawn(gpa: Allocator, environ: std.process.Environ, options: SpawnOptions
     }
     const argv_z = try argv_list.toOwnedSliceSentinel(arena, null);
 
-    var env_block = try buildEnv(gpa, environ, options.term, options.colorterm, options.extra_env);
+    var env_block = try buildEnvFiltered(gpa, environ, options.term, options.colorterm, options.extra_env, options.clear_env);
     defer env_block.deinit();
 
     const cwd_z: ?[:0]const u8 = if (options.cwd) |d| try arena.dupeSentinel(u8, d, 0) else null;
@@ -845,6 +869,13 @@ test "buildEnv filters, injects TERM/COLORTERM and honors extra_env" {
     try testing.expectEqual(@as(usize, 1), lang_count);
 
     try testing.expectError(error.InvalidEnvironmentEntry, buildEnv(testing.allocator, env.environ(), "xterm-a", "truecolor", &.{"NO_EQUALS"}));
+
+    // clear_env drops stale session variables before extra_env is applied.
+    var filtered = try buildEnvFiltered(testing.allocator, env.environ(), "xterm-a", "truecolor", &.{"XDG_VTNR=2"}, &.{ "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME" });
+    defer filtered.deinit();
+    try testing.expect(filtered.get("XDG_RUNTIME_DIR") == null);
+    try testing.expect(filtered.get("XDG_CONFIG_HOME") == null);
+    try testing.expectEqualStrings("2", filtered.get("XDG_VTNR").?);
 }
 
 /// Poll `pty` and append output until `needle` appears, EOF, or timeout.

@@ -602,6 +602,11 @@ pub const Context = struct {
         if (self.paused) return;
         self.releaseTrackedDevices();
         c.libinput_suspend(self.li);
+        // libinput_suspend() queues device-removal events; process them now
+        // (they are not needed by the app) so a later resume starts from a
+        // clean queue and re-adds existing devices.
+        _ = c.libinput_dispatch(self.li);
+        while (c.libinput_get_event(self.li)) |raw| c.libinput_event_destroy(raw);
         self.paused = true;
     }
 
@@ -613,6 +618,9 @@ pub const Context = struct {
         if (!self.paused) return;
         if (c.libinput_resume(self.li) != 0) return error.ResumeFailed;
         self.paused = false;
+        // Process the re-enumeration now; DEVICE_ADDED events are queued for
+        // the next drain (see enableSession -> pumpInput).
+        _ = c.libinput_dispatch(self.li);
     }
 
     /// Replace the touchpad config used for future devices. Call

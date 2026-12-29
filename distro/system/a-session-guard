@@ -1,41 +1,41 @@
 #!/bin/sh
 # a-session-guard: ExecStartPre= for a@.service.
 #
-# The unit template is user-neutral: the account comes from a per-instance
-# drop-in. This guard fails closed when no unprivileged account was configured,
-# so a@tty1.service can never start a root terminal by accident.
+# a@.service is a root getty replacement: `a --login` owns the VT/DRM output
+# and spawns /bin/login on a PTY. User shells are never run by `a` itself.
 
 set -eu
 
 tty="${1:-?}"
 
-if [ "$(id -u)" -eq 0 ]; then
-	cat >&2 <<EOF
-a-session-guard: refusing to start a@${tty}.service as root.
-a@.service needs an unprivileged account via a systemd drop-in, e.g.:
-
-  install -Dm644 /dev/null /etc/systemd/system/a@${tty}.service.d/10-user.conf
-  cat >/etc/systemd/system/a@${tty}.service.d/10-user.conf <<'CONF'
-[Service]
-User=YOUR_USER
-CONF
-  systemctl daemon-reload
-  systemctl restart a@${tty}.service
-
-(distro-install writes this drop-in automatically for the user it creates.)
-EOF
-	exit 78 # EX_CONFIG
-fi
-
-if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
-	echo "a-session-guard: warning: XDG_RUNTIME_DIR is unset for $(id -un)" >&2
+if [ "$(id -u)" -ne 0 ]; then
+	echo "a-session-guard: a@.service must run as root (it spawns /bin/login)." >&2
+	echo "Remove the legacy User= drop-in (e.g. /etc/systemd/system/a@tty1.service.d/10-user.conf)" >&2
+	echo "and run: systemctl daemon-reload && systemctl restart a@${tty}" >&2
+	exit 78
 fi
 
 case "${tty}" in
-	tty[0-9]*) ;;
+	tty[1-9] | tty[1-5][0-9] | tty6[0-3]) ;;
 	*)
-		echo "a-session-guard: warning: unexpected tty instance '${tty}'" >&2
+		echo "a-session-guard: unexpected tty instance '${tty}'" >&2
+		exit 78
 		;;
 esac
+
+if [ ! -c "/dev/${tty}" ]; then
+	echo "a-session-guard: /dev/${tty} is not a character device" >&2
+	exit 78
+fi
+
+if [ ! -x /bin/login ]; then
+	echo "a-session-guard: /bin/login is missing or not executable" >&2
+	exit 78
+fi
+
+if [ ! -r /etc/passwd ]; then
+	echo "a-session-guard: /etc/passwd is not readable" >&2
+	exit 78
+fi
 
 exit 0

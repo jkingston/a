@@ -16,6 +16,8 @@ pub const usage_text =
     \\  --size <px>           override configured font size
     \\  --theme <name>        override theme for this run
     \\  --no-system-fonts     use built-in bitmap font (testing)
+    \\  --login               getty replacement: spawn/respawn `/bin/login -p`
+    \\  --vt <ttyN>           VT to drive when using the direct DRM backend
     \\Options may also appear after --dump; command after `--` is run in a PTY.
 ;
 
@@ -34,10 +36,22 @@ pub const Cli = struct {
     font_size: ?f32 = null,
     theme_name: ?[]const u8 = null,
     use_system_fonts: bool = true,
+    login: bool = false,
+    vt: ?[]const u8 = null,
     command: []const []const u8 = &.{},
     show_help: bool = false,
     show_version: bool = false,
 };
+
+/// Validate a VT name used for /dev/<name> (tty1 .. tty63).
+pub fn validVtName(s: []const u8) bool {
+    if (!std.mem.startsWith(u8, s, "tty") or s.len <= 3 or s.len > 5) return false;
+    const digits = s[3..];
+    for (digits) |ch| if (ch < '0' or ch > '9') return false;
+    if (digits.len > 1 and digits[0] == '0') return false;
+    const n = std.fmt.parseInt(u16, digits, 10) catch return false;
+    return n >= 1 and n <= 63;
+}
 
 pub fn parseCli(args: []const []const u8) !Cli {
     var cli: Cli = .{};
@@ -89,11 +103,25 @@ pub fn parseCli(args: []const []const u8) !Cli {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cli.theme_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--login")) {
+            cli.login = true;
+        } else if (std.mem.eql(u8, arg, "--vt")) {
+            i += 1;
+            if (i >= args.len or !validVtName(args[i])) return error.InvalidArguments;
+            cli.vt = args[i];
+        } else if (std.mem.startsWith(u8, arg, "--vt=")) {
+            const v = arg["--vt=".len..];
+            if (!validVtName(v)) return error.InvalidArguments;
+            cli.vt = v;
         } else {
             return error.InvalidArguments;
         }
     }
     if (cmd_start) |start| cli.command = args[start..];
     if (cli.cols == 0 or cli.rows == 0) return error.InvalidArguments;
+    if (cli.login) {
+        if (cli.command.len != 0 or cli.backend == .headless or cli.dump_path != null)
+            return error.InvalidArguments;
+    }
     return cli;
 }

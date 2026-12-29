@@ -14,4 +14,5 @@ test {
     _ = @import("config.zig");
     _ = @import("pty.zig");
     _ = @import("control.zig");
+    _ = @import("issue.zig");
 }

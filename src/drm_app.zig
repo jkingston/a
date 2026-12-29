@@ -53,6 +53,10 @@ const kb = @import("input/keyboard.zig");
 const input_pointer = @import("input/pointer.zig");
 const tp = @import("input/touchpad_config.zig");
 const c_deps = @import("c_deps");
+const csys = @import("c_system");
+const pam_auth = @import("pam_auth.zig");
+const logind_mod = @import("platform/linux/logind.zig");
+const issue_mod = @import("platform/linux/issue.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -72,15 +76,39 @@ const poll_interval_ms: i32 = 50;
 const pointer_hide_after_ms: u32 = 1500;
 const autoscroll_interval_ms: u64 = 50;
 const image_cache_grace_frames: u64 = 30;
+/// Fallback idle thresholds if the config is unavailable.
+const login_argv = [_][]const u8{ "/bin/login", "-p" };
+const login_clear_env = [_][]const u8{
+    "XDG_RUNTIME_DIR",
+    "XDG_SESSION_ID",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_CLASS",
+    "XDG_SESSION_DESKTOP",
+    "XDG_SEAT",
+    "XDG_VTNR",
+    "DBUS_SESSION_BUS_ADDRESS",
+};
 
 /// Set from the signal handler; checked by the event loop.
 var g_stop = std.atomic.Value(bool).init(false);
+/// Pending VT_PROCESS request: 0 none, 1 release (SIGUSR1), 2 acquire
+/// (SIGUSR2). The kernel's handshake allows only one outstanding request.
+var g_vt_pending = std.atomic.Value(u8).init(0);
 
 fn onSignal(_: posix.SIG) callconv(.c) void {
     g_stop.store(true, .seq_cst);
 }
 
+fn onVtRelease(_: posix.SIG) callconv(.c) void {
+    g_vt_pending.store(1, .seq_cst);
+}
+
+fn onVtAcquire(_: posix.SIG) callconv(.c) void {
+    g_vt_pending.store(2, .seq_cst);
+}
+
 fn installSignalHandlers() void {
+    _ = csys.signal(csys.SIGPIPE, csys.SIG_IGN);
     const act: posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = posix.sigemptyset(),
@@ -89,6 +117,41 @@ fn installSignalHandlers() void {
     posix.sigaction(posix.SIG.TERM, &act, null);
     posix.sigaction(posix.SIG.INT, &act, null);
     posix.sigaction(posix.SIG.HUP, &act, null);
+    const vt_rel: posix.Sigaction = .{
+        .handler = .{ .handler = onVtRelease },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.USR1, &vt_rel, null);
+    const vt_acq: posix.Sigaction = .{
+        .handler = .{ .handler = onVtAcquire },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.USR2, &vt_acq, null);
+}
+
+/// Credentials and password for one asynchronous PAM unlock attempt.
+const PamJob = struct {
+    user: [256]u8 = @splat(0),
+    pass: [512]u8 = @splat(0),
+};
+
+fn pamWorker(job: *PamJob, write_fd: c_int) void {
+    const user_c = std.mem.sliceTo(&job.user, 0);
+    const pass_c = std.mem.sliceTo(&job.pass, 0);
+    const ok = pam_auth.authenticate(user_c, pass_c);
+    const byte: [1]u8 = .{if (ok) 1 else 0};
+    _ = csys.write(write_fd, &byte, 1);
+    secureZeroBytes(&job.user);
+    secureZeroBytes(&job.pass);
+    _ = csys.close(write_fd);
+    csys.free(@ptrCast(job));
+}
+
+fn secureZeroBytes(buf: []u8) void {
+    const volatile_buf: [*]volatile u8 = @ptrCast(buf.ptr);
+    for (0..buf.len) |i| volatile_buf[i] = 0;
 }
 
 fn nowMs() u64 {
@@ -98,7 +161,47 @@ fn nowMs() u64 {
 }
 
 fn log(comptime fmt: []const u8, args: anytype) void {
-    std.debug.print("a: " ++ fmt ++ "\n", args);
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "a: " ++ fmt ++ "\n", args) catch return;
+    std.Io.File.stderr().writeStreamingAll(std.Options.debug_io, line) catch {};
+}
+
+/// Spawn `/bin/login -p` on a fresh PTY with a clean session environment.
+/// XDG_SEAT/XDG_VTNR describe the console so pam_systemd registers the
+/// authenticated user's session correctly.
+fn spawnLoginPty(gpa: Allocator, environ: std.process.Environ, cols: u16, rows: u16, vt_name: []const u8) !pty_mod.Pty {
+    var vtnr_buf: [32]u8 = undefined;
+    var vtnr: ?[]const u8 = null;
+    if (std.mem.startsWith(u8, vt_name, "tty")) {
+        const digits = vt_name[3..];
+        var all_digits = digits.len > 0;
+        for (digits) |ch| if (!std.ascii.isDigit(ch)) {
+            all_digits = false;
+        };
+        if (all_digits) {
+            const n = std.fmt.parseInt(u32, digits, 10) catch 0;
+            if (n >= 1 and n <= 63) {
+                vtnr = std.fmt.bufPrint(&vtnr_buf, "XDG_VTNR={d}", .{n}) catch null;
+            }
+        }
+    }
+    var extra_storage: [2][]const u8 = undefined;
+    var extra_count: usize = 0;
+    extra_storage[extra_count] = "XDG_SEAT=seat0";
+    extra_count += 1;
+    if (vtnr) |e| {
+        extra_storage[extra_count] = e;
+        extra_count += 1;
+    }
+    return pty_mod.spawn(gpa, environ, .{
+        .argv = login_argv[0..],
+        .cols = cols,
+        .rows = rows,
+        .nonblocking = true,
+        .term = app_mod.term_name,
+        .extra_env = extra_storage[0..extra_count],
+        .clear_env = &login_clear_env,
+    });
 }
 
 /// Build the xkb keyboard from config; `null` means keyboard input is
@@ -524,6 +627,9 @@ const Stats = struct {
     scrolls: u64 = 0,
     pastes: u64 = 0,
     control_requests: u64 = 0,
+    locks: u64 = 0,
+    unlocks: u64 = 0,
+    dpms_cycles: u64 = 0,
     /// Renderer counters for the most recent successfully rendered GPU frame.
     last_frame: ?gles.FrameStats = null,
 };
@@ -580,6 +686,42 @@ const DrmApp = struct {
     pty_eof: bool = false,
     child_exited: bool = false,
     exit_status: ?pty_mod.ExitStatus = null,
+    login_mode: bool = false,
+    respawn_at_ms: u64 = 0,
+    /// VT instance name (`tty1`, ...) when running on a named console.
+    vt_name_buf: [32]u8 = undefined,
+    vt_name_len: usize = 0,
+
+    // --- console lock / idle / DPMS ---
+    locked: bool = false,
+    lock_input: [128]u8 = undefined,
+    lock_len: usize = 0,
+    lock_error: bool = false,
+    /// User currently owning the console (logged-in user for `--login`).
+    session_uid: ?u32 = null,
+    lock_user_buf: [64]u8 = undefined,
+    lock_user_len: usize = 0,
+    lock_cells: std.ArrayListUnmanaged(grid.Cell) = .empty,
+    last_activity_ms: u64 = 0,
+    dpms_off: bool = false,
+    dpms_blank_attempted: bool = false,
+    sleeping: bool = false,
+    /// logind sleep delay-inhibitor fd (-1 when not held).
+    sleep_inhibitor_fd: c_int = -1,
+    inhibit_retry_ms: u64 = 0,
+    logind_retry_ms: u64 = 0,
+    /// Asynchronous PAM unlock attempt in a worker thread.
+    pam_pipe_fd: posix.fd_t = -1,
+    lock_checking: bool = false,
+    locked_hint_pending: bool = false,
+    locked_hint_value: bool = false,
+    /// Login child lifetime for respawn backoff.
+    login_started_ms: u64 = 0,
+    respawn_delay_ms: u64 = 300,
+    /// Active logind session object path for the login child (empty if none).
+    session_path_buf: [256]u8 = undefined,
+    session_path_len: usize = 0,
+    logind: logind_mod.Logind = .{},
 
     // --- CPU-side render resources (survive VT switches) ---
     font: font_mod.Font,
@@ -690,19 +832,33 @@ const DrmApp = struct {
         var term = try vt.Terminal.init(gpa, app_mod.terminalOptions(cols0, rows0, cw_px, ch_px, &cfg, &core_th, appearance, &palette));
         errdefer term.deinit();
 
-        // `a -- command args...` overrides the configured shell; otherwise run
-        // the configured shell (config.shell.command -> $SHELL -> /bin/sh).
+        // Effective VT name for console services (`--vt=ttyN` or `--login`
+        // deriving it from stdin's tty).
+        var vt_scratch: [32]u8 = undefined;
+        var vt_name: ?[]const u8 = cli.vt;
+        if (cli.login and vt_name == null) {
+            vt_name = ctl.stdinConsoleName(&vt_scratch) orelse return error.LoginRequiresVt;
+        }
+
+        // `a -- command args...` overrides everything. In `--login` mode (the
+        // root getty replacement service) spawn `/bin/login -p`; otherwise
+        // run the configured shell (config.shell.command -> $SHELL -> /bin/sh).
+        const login_mode = cli.login;
         var owned_argv: ?[]const []const u8 = null;
-        if (cli.command.len == 0) owned_argv = try cfg.shellArgv(gpa, environ);
+        if (cli.command.len == 0 and !login_mode) owned_argv = try cfg.shellArgv(gpa, environ);
         defer if (owned_argv) |a| core.Config.freeShellArgv(gpa, a);
-        const argv: []const []const u8 = if (owned_argv) |a| a else cli.command;
-        var pty = try pty_mod.spawn(gpa, environ, .{
-            .argv = argv,
-            .cols = cols0,
-            .rows = rows0,
-            .nonblocking = true,
-            .term = app_mod.term_name,
-        });
+        var pty = if (login_mode)
+            try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?)
+        else blk: {
+            const argv: []const []const u8 = if (cli.command.len > 0) cli.command else owned_argv.?;
+            break :blk try pty_mod.spawn(gpa, environ, .{
+                .argv = argv,
+                .cols = cols0,
+                .rows = rows0,
+                .nonblocking = true,
+                .term = app_mod.term_name,
+            });
+        };
         errdefer pty.deinit();
 
         var atlas = try render.atlas.Atlas.initDefault(gpa);
@@ -751,15 +907,31 @@ const DrmApp = struct {
         var scratch: app_mod.RenderScratch = .{};
         errdefer scratch.deinit(gpa);
 
-        const sock_path = try ctl.socketPath(gpa, environ);
+        var console_runtime_ok = false;
+        if (login_mode) {
+            console_runtime_ok = if (ensureConsoleRuntimeDir()) |_| true else |err| blk: {
+                log("console runtime dir /run/a unavailable or unsafe ({s}); control socket disabled", .{@errorName(err)});
+                break :blk false;
+            };
+        }
+        const sock_path = if (login_mode and console_runtime_ok)
+            try ctl.consoleSocketPath(gpa, vt_name.?)
+        else
+            try ctl.socketPath(gpa, environ);
         defer gpa.free(sock_path);
-        var server_opt: ?ctl.Server = ctl.Server.start(io, gpa, sock_path, .{
+        var server_opt: ?ctl.Server = if (login_mode and !console_runtime_ok) null else ctl.Server.start(io, gpa, sock_path, .{
             .ctx = app,
             .on_request = onRequest,
+            .authorize = if (login_mode) authorizePeer else null,
+            .socket_mode = 0o600,
+            .dir_mode = if (login_mode) 0o755 else 0o700,
         }) catch |err| blk: {
             log("control socket unavailable ({s})", .{@errorName(err)});
             break :blk null;
         };
+        if (server_opt) |*srv| {
+            if (login_mode) srv.timeout_ms = 500;
+        }
         errdefer if (server_opt) |*s| s.deinit();
 
         app.* = .{
@@ -786,6 +958,7 @@ const DrmApp = struct {
             .presenter = .{ .allocator = gpa },
             .input_ctx = input_ctx,
             .kbd = kbd,
+            .login_mode = login_mode,
             .pointer = pointer,
             .key_enc = key_enc,
             .mouse_enc = mouse_enc,
@@ -796,10 +969,86 @@ const DrmApp = struct {
             .server = if (server_opt) |s| s else undefined,
             .have_server = server_opt != null,
         };
+        if (vt_name) |n| app.setVtName(n);
+        app.last_activity_ms = nowMs();
+        app.login_started_ms = app.last_activity_ms;
+        if (login_mode) {
+            app.feedIssue();
+        } else {
+            const uid = std.c.getuid();
+            app.session_uid = uid;
+            app.resolveLockUserFromUid(uid);
+        }
         return app;
     }
 
+    /// Create `/run/a` as a root-owned 0755 directory, refusing symlinks or
+    /// directories writable by other users before the control socket is bound.
+    fn ensureConsoleRuntimeDir() !void {
+        _ = csys.mkdir("/run/a", 0o755);
+        var st: csys.struct_stat = undefined;
+        if (csys.lstat("/run/a", &st) != 0) return error.RuntimeDirUnavailable;
+        const ifmt = st.st_mode & 0o170000;
+        if (ifmt != 0o040000) return error.RuntimeDirUnsafe;
+        if (st.st_uid != 0) return error.RuntimeDirUnsafe;
+        if ((st.st_mode & 0o022) != 0) return error.RuntimeDirUnsafe;
+        if (csys.chmod("/run/a", 0o755) != 0) return error.RuntimeDirUnavailable;
+    }
+
+    /// Transfer ownership of the root console control socket to the logged-in
+    /// user while a session is active (root retains access by privilege).
+    fn setSocketOwner(self: *DrmApp, uid: u32) void {
+        if (!self.login_mode or !self.have_server) return;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = self.server.path;
+        if (path.len >= buf.len) return;
+        @memcpy(buf[0..path.len], path);
+        buf[path.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(&buf);
+        const gid: u32 = 0xFFFF_FFFF; // leave group unchanged
+        if (std.os.linux.chown(z, uid, gid) != 0) {
+            log("control socket chown failed (uid {d})", .{uid});
+        }
+    }
+
+    fn setVtName(self: *DrmApp, name: []const u8) void {
+        const n = @min(name.len, self.vt_name_buf.len);
+        @memcpy(self.vt_name_buf[0..n], name[0..n]);
+        self.vt_name_len = n;
+    }
+
+    fn vtName(self: *const DrmApp) []const u8 {
+        return self.vt_name_buf[0..self.vt_name_len];
+    }
+
+    fn feedIssue(self: *DrmApp) void {
+        if (!self.login_mode) return;
+        const text = issue_mod.build(self.io, self.gpa, self.vtName()) catch |err| blk: {
+            log("issue load failed: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (text) |t| {
+            defer self.gpa.free(t);
+            self.term.feed(t) catch {};
+        }
+    }
+
+    /// Application control-socket policy for the root getty service: root and
+    /// the user currently logged in on this console may control it.
+    fn authorizePeer(ctx: ?*anyopaque, peer: ctl.Peer) bool {
+        const self: *DrmApp = @ptrCast(@alignCast(ctx orelse return false));
+        if (peer.uid == 0) return true;
+        const uid = self.session_uid orelse return false;
+        return peer.uid == uid;
+    }
+
     fn destroy(self: *DrmApp) void {
+        self.releaseSleepInhibitor();
+        if (self.pam_pipe_fd >= 0) {
+            _ = csys.close(self.pam_pipe_fd);
+            self.pam_pipe_fd = -1;
+        }
+        self.logind.deinit();
         if (self.session_ready) {
             self.teardownSession();
             self.session.deinit();
@@ -835,6 +1084,7 @@ const DrmApp = struct {
         }
         self.font.deinit();
         self.atlas.deinit();
+        self.lock_cells.deinit(self.gpa);
         self.clipboard.deinit(self.gpa);
         self.primary.deinit(self.gpa);
         self.core_theme.deinit();
@@ -874,6 +1124,8 @@ const DrmApp = struct {
 
     fn onDisable(ctx: ?*anyopaque) void {
         const self: *DrmApp = @ptrCast(@alignCast(ctx.?));
+        // Switching away from the VT locks an active login session.
+        if (self.login_mode and self.cfg.console.lock_on_vt_switch and self.canLock()) self.lockScreen();
         self.disableSession();
     }
 
@@ -890,7 +1142,15 @@ const DrmApp = struct {
     /// presenter (EGL/GBM), then the seat device. Idempotent.
     fn teardownSession(self: *DrmApp) void {
         self.active = false;
-        if (self.input_ctx) |*ctx| ctx.pause();
+        if (self.input_ctx) |*ctx| {
+            ctx.pause();
+            // Key releases that happen while the VT is away are not
+            // delivered; clear modifier/button state so input does not stay
+            // stuck (e.g. Alt held after Alt+F1).
+            if (self.kbd) |*k| k.reset();
+            self.pointer.resetTransient();
+            self.pointer_mods = .{};
+        }
         self.clearImageCache();
         if (self.gpu) |*g| {
             g.deinit();
@@ -904,6 +1164,8 @@ const DrmApp = struct {
         self.presenter.deinit();
         if (self.device.valid()) self.session.closeDevice(&self.device);
         self.repeat_key = null;
+        self.dpms_off = false;
+        self.dpms_blank_attempted = false;
     }
 
     fn enableSession(self: *DrmApp) void {
@@ -914,6 +1176,9 @@ const DrmApp = struct {
             return;
         };
         self.active = true;
+        self.dpms_off = false;
+        self.dpms_blank_attempted = false;
+        self.last_activity_ms = nowMs();
         self.dirty = true;
         self.held_dirty = false;
         self.blink_on = true;
@@ -921,6 +1186,9 @@ const DrmApp = struct {
         self.syncPointerMode();
         if (self.input_ctx) |*ctx| {
             ctx.unpause() catch |err| log("libinput unpause failed: {s}", .{@errorName(err)});
+            // libinput_resume() queues device-added events internally; pump
+            // them now instead of waiting for the fd to become readable.
+            self.pumpInput(nowMs());
         }
         self.renderFrame() catch |err| log("initial frame failed: {s}", .{@errorName(err)});
     }
@@ -1140,7 +1408,7 @@ const DrmApp = struct {
     fn reloadConfig(self: *DrmApp) !void {
         // Parse + validate into a fresh config first; on failure the running
         // state is untouched.
-        var loaded = try core.load(self.io, self.gpa, self.environ);
+        var loaded = try core.loadForConsole(self.io, self.gpa, self.environ);
         errdefer loaded.deinit(self.gpa);
 
         const new_cfg = loaded.config;
@@ -1193,6 +1461,14 @@ const DrmApp = struct {
     // Event loop
     // -----------------------------------------------------------------------
 
+    fn processVtPending(self: *DrmApp) void {
+        switch (g_vt_pending.swap(0, .seq_cst)) {
+            1 => self.session.vtRelease(),
+            2 => self.session.vtAcquire(),
+            else => {},
+        }
+    }
+
     fn loop(self: *DrmApp) !void {
         log("seat {s} ({s}); control socket {s}", .{
             self.session.seatName(),
@@ -1200,15 +1476,23 @@ const DrmApp = struct {
             if (self.have_server) self.server.path else "unavailable",
         });
         while (!g_stop.load(.seq_cst)) {
+            self.processVtPending();
             if (!self.pty_eof) self.drainPty();
-            if (self.child_exited) break;
+            if (self.pty_eof and !self.child_exited) self.reapChild();
+            if (self.child_exited) {
+                if (!self.login_mode) break;
+                if (nowMs() >= self.respawn_at_ms) self.restartLoginSession();
+            }
+            self.flushLockedHint();
 
-            var fds: [8]posix.pollfd = undefined;
+            var fds: [16]posix.pollfd = undefined;
             var n: usize = 0;
             var pty_idx: ?usize = null;
             var sess_idx: ?usize = null;
             var input_idx: ?usize = null;
             var ctl_idx: ?usize = null;
+            var logind_idx: ?usize = null;
+            var pam_idx: ?usize = null;
 
             if (!self.pty_eof) {
                 pty_idx = n;
@@ -1234,6 +1518,19 @@ const DrmApp = struct {
                 fds[n] = .{ .fd = self.server.pollFd(), .events = posix.POLL.IN, .revents = 0 };
                 n += 1;
             }
+            if (self.logind.isActive()) {
+                const lfd = self.logind.fd();
+                if (lfd >= 0) {
+                    logind_idx = n;
+                    fds[n] = .{ .fd = lfd, .events = self.logind.events(), .revents = 0 };
+                    n += 1;
+                }
+            }
+            if (self.pam_pipe_fd >= 0) {
+                pam_idx = n;
+                fds[n] = .{ .fd = self.pam_pipe_fd, .events = posix.POLL.IN, .revents = 0 };
+                n += 1;
+            }
 
             const rc = posix.poll(fds[0..n], poll_interval_ms) catch |err| switch (err) {
                 error.SystemResources => {
@@ -1252,6 +1549,21 @@ const DrmApp = struct {
 
             const now = nowMs();
             if (rc > 0) {
+                if (logind_idx) |i| {
+                    if (fds[i].revents != 0) {
+                        self.logind.process();
+                        while (self.logind.nextEvent()) |ev| self.handleLogindEvent(ev);
+                        if (!self.logind.isActive()) {
+                            log("logind D-Bus connection lost; will reconnect", .{});
+                            self.logind_retry_ms = now + 2000;
+                        }
+                    }
+                }
+                if (pam_idx) |i| {
+                    if (fds[i].revents != 0) {
+                        self.finishPamCheck(now, (fds[i].revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0);
+                    }
+                }
                 if (pty_idx) |i| {
                     if ((fds[i].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) self.drainPty();
                 }
@@ -1265,10 +1577,12 @@ const DrmApp = struct {
                     if (fds[i].revents != 0) self.pumpInput(now);
                 }
             }
+            self.processVtPending();
 
             self.runTimers(nowMs());
+            self.flushLockedHint();
 
-            if (self.active and self.dirty and nowMs() >= self.render_retry_ms) {
+            if (self.active and !self.dpms_off and !self.sleeping and self.dirty and nowMs() >= self.render_retry_ms) {
                 self.renderFrame() catch |err| self.renderFailed("render failed", err);
             }
         }
@@ -1284,6 +1598,33 @@ const DrmApp = struct {
     }
 
     fn runTimers(self: *DrmApp, now: u64) void {
+        // Reconnect logind after a bus failure and keep a sleep delay
+        // inhibitor armed while awake.
+        if (!self.logind.isActive() and now >= self.logind_retry_ms) {
+            self.logind_retry_ms = now + 2000;
+            self.logind.init() catch {};
+            if (self.logind.isActive()) {
+                log("logind D-Bus connected", .{});
+                self.adoptLogindSession();
+                self.acquireSleepInhibitor();
+            }
+        }
+        if (self.logind.isActive() and self.sleep_inhibitor_fd < 0 and !self.sleeping and now >= self.inhibit_retry_ms) {
+            self.inhibit_retry_ms = now + 5000;
+            self.acquireSleepInhibitor();
+        }
+        if (self.last_activity_ms != 0 and !self.sleeping) {
+            const idle = now -| self.last_activity_ms;
+            const ccfg = &self.cfg.console;
+            if (self.login_mode and ccfg.lock_timeout > 0 and !self.locked and self.canLock() and
+                idle >= @as(u64, ccfg.lock_timeout) * 1000)
+            {
+                self.lockScreen();
+            }
+            if (ccfg.dpms_timeout > 0 and idle >= @as(u64, ccfg.dpms_timeout) * 1000) {
+                self.blankDisplay();
+            }
+        }
         // Cursor blink: toggle the phase; only redraw when the terminal's
         // cursor actually blinks.
         if (now >= self.blink_next_ms) {
@@ -1430,11 +1771,80 @@ const DrmApp = struct {
             self.blink_on = true;
             self.blink_next_ms = nowMs() + blink_period_ms;
         }
-        if (self.pty_eof) {
-            self.exit_status = self.pty.tryWait() catch null;
-            if (self.exit_status == null) self.exit_status = self.pty.wait() catch null;
-            self.child_exited = true;
+        if (self.pty_eof) self.reapChild();
+    }
+
+    /// Reap the PTY child without blocking the event loop. Called after PTY
+    /// EOF and polled each loop iteration until the process is gone.
+    fn reapChild(self: *DrmApp) void {
+        if (self.child_exited) return;
+        const st = (self.pty.tryWait() catch null) orelse return;
+        self.exit_status = st;
+        self.child_exited = true;
+        self.repeat_key = null;
+        if (self.login_mode) {
+            const lived = nowMs() -| self.login_started_ms;
+            if (lived < 2000) {
+                self.respawn_delay_ms = @min(self.respawn_delay_ms * 2, 5000);
+            } else {
+                self.respawn_delay_ms = 300;
+            }
+            self.respawn_at_ms = nowMs() + self.respawn_delay_ms;
         }
+    }
+
+    fn restartLoginSession(self: *DrmApp) void {
+        var new_term = vt.Terminal.init(self.gpa, app_mod.terminalOptions(
+            self.cols,
+            self.rows,
+            self.cell_w_px,
+            self.cell_h_px,
+            &self.cfg,
+            &self.core_theme,
+            self.appearance,
+            &self.vt_palette,
+        )) catch |err| {
+            log("login respawn terminal init failed: {s}", .{@errorName(err)});
+            self.respawn_at_ms = nowMs() + 1000;
+            return;
+        };
+        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName()) catch |err| {
+            new_term.deinit();
+            log("login respawn failed: {s}", .{@errorName(err)});
+            self.respawn_at_ms = nowMs() + 1000;
+            return;
+        };
+        var old_term = self.term;
+        var old_pty = self.pty;
+        self.term = new_term;
+        self.pty = new_pty;
+        old_term.deinit();
+        old_pty.deinit();
+
+        // The previous login session is gone: clear its identity and any
+        // lock state before showing the fresh login prompt.
+        if (self.session_path_len != 0 and self.logind.isActive()) {
+            self.logind.setLockedHint(self.sessionPath(), false);
+        }
+        self.clearSessionPath();
+        self.session_uid = null;
+        self.lock_user_len = 0;
+        self.setSocketOwner(0);
+        self.locked_hint_pending = false;
+        self.clearLockState();
+
+        self.login_started_ms = nowMs();
+        self.pty_eof = false;
+        self.child_exited = false;
+        self.exit_status = null;
+        self.repeat_key = null;
+        self.pointer_mods = .{};
+        self.consumed_keys = @splat(false);
+        self.feedIssue();
+        self.blink_on = true;
+        self.blink_next_ms = nowMs() + blink_period_ms;
+        self.last_activity_ms = nowMs();
+        self.dirty = true;
     }
 
     // -----------------------------------------------------------------------
@@ -1628,27 +2038,44 @@ const DrmApp = struct {
             self.renderFailed("render snapshot build failed", err);
             return;
         };
+        var lock_snapshot: grid.Snapshot = undefined;
+        var view_snapshot: *const grid.Snapshot = &built.snapshot;
+        if (self.locked) {
+            const lc = built.snapshot.cols;
+            const lr = built.snapshot.rows;
+            self.lock_cells.resize(self.gpa, @as(usize, lc) * @as(usize, lr)) catch |err| {
+                self.renderFailed("lock screen allocation failed", err);
+                return;
+            };
+            self.fillLockScreen(self.lock_cells.items, lc, lr);
+            lock_snapshot = .{ .cells = self.lock_cells.items, .cols = lc, .rows = lr };
+            view_snapshot = &lock_snapshot;
+        }
         const opts: grid.RenderOptions = .{
             .theme = &self.rtheme,
-            .cursor = built.cursor,
-            .selection = built.selection,
+            .cursor = if (self.locked) null else built.cursor,
+            .selection = if (self.locked) null else built.selection,
         };
         self.stats.frames += 1;
 
         if (self.gpu_active) {
             if (self.gpu) |*gpu| {
-                render_list_mod.build(&self.render_list, &built.snapshot, &self.font, &self.atlas, opts) catch |err| {
+                render_list_mod.build(&self.render_list, view_snapshot, &self.font, &self.atlas, opts) catch |err| {
                     // e.g. GlyphAtlasOverflow: keep the previous frame on
                     // screen and retry after a short backoff.
                     self.renderFailed("render list build failed", err);
                     return;
                 };
-                if (self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
+                if (!self.locked and self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
 
-                self.buildGpuImageList() catch |err| {
-                    self.logThrottled("image list build failed: {s}", .{@errorName(err)});
+                if (self.locked) {
                     self.image_list.clear();
-                };
+                } else {
+                    self.buildGpuImageList() catch |err| {
+                        self.logThrottled("image list build failed: {s}", .{@errorName(err)});
+                        self.image_list.clear();
+                    };
+                }
                 if (self.image_list.oom) {
                     self.logThrottled("image list allocation failed; skipping images", .{});
                     self.image_list.clear();
@@ -1684,17 +2111,21 @@ const DrmApp = struct {
         }
         const frame = &self.cpu_frame;
         frame.fill(self.rtheme.background);
-        self.buildCpuImageList() catch |err| {
-            self.logThrottled("CPU image list build failed: {s}", .{@errorName(err)});
+        if (self.locked) {
             self.image_list.clear();
-        };
+        } else {
+            self.buildCpuImageList() catch |err| {
+                self.logThrottled("CPU image list build failed: {s}", .{@errorName(err)});
+                self.image_list.clear();
+            };
+        }
         if (self.image_list.oom) {
             self.logThrottled("CPU image list allocation failed; skipping images", .{});
             self.image_list.clear();
         }
         render.cpu_layers.paintLayered(
             frame,
-            &built.snapshot,
+            view_snapshot,
             &self.font,
             &self.atlas,
             opts,
@@ -1704,7 +2135,7 @@ const DrmApp = struct {
             self.renderFailed("CPU render failed", err);
             return;
         };
-        if (self.pointer.cursor.visible) drawPointerCpu(frame, self.pointer.position);
+        if (!self.locked and self.pointer.cursor.visible) drawPointerCpu(frame, self.pointer.position);
         self.out.presentPixels(frame.pixels, frame.stride) catch |err| {
             self.renderFailed("presentPixels failed", err);
             return;
@@ -1730,7 +2161,397 @@ const DrmApp = struct {
         }
     }
 
+    fn noteActivity(self: *DrmApp, now_ms: u64) void {
+        self.last_activity_ms = now_ms;
+        self.dpms_blank_attempted = false;
+        self.wakeDisplay();
+    }
+
+    fn wakeDisplay(self: *DrmApp) void {
+        if (!self.dpms_off) return;
+        if (!self.out.setDpms(true)) log("DPMS on failed", .{});
+        self.dpms_off = false;
+        self.dpms_blank_attempted = false;
+        self.applyGamma();
+        self.last_activity_ms = nowMs();
+        self.stats.dpms_cycles += 1;
+        log("DPMS on (input)", .{});
+        self.dirty = true;
+    }
+
+    fn blankDisplay(self: *DrmApp) void {
+        if (self.dpms_off or !self.active or self.sleeping or self.dpms_blank_attempted) return;
+        self.dpms_blank_attempted = true;
+        if (self.out.setDpms(false)) {
+            self.dpms_off = true;
+            self.stats.dpms_cycles += 1;
+            log("DPMS off (idle)", .{});
+        } else {
+            self.logThrottled("DPMS off unsupported on this connector", .{});
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Logind session, lock screen and suspend handling
+    // -----------------------------------------------------------------------
+
+    fn sessionPath(self: *const DrmApp) []const u8 {
+        return self.session_path_buf[0..self.session_path_len];
+    }
+
+    fn setSessionPath(self: *DrmApp, path: []const u8) bool {
+        if (path.len > self.session_path_buf.len) return false;
+        @memcpy(self.session_path_buf[0..path.len], path);
+        self.session_path_len = path.len;
+        return true;
+    }
+
+    fn clearSessionPath(self: *DrmApp) void {
+        self.session_path_len = 0;
+    }
+
+    /// Queue a logind `LockedHint` update. The actual synchronous D-Bus call
+    /// is made by `flushLockedHint()` in the main loop, never inside a
+    /// VT-release callback or a sd-bus match handler.
+    fn syncLockedHint(self: *DrmApp) void {
+        self.locked_hint_value = self.locked;
+        self.locked_hint_pending = true;
+    }
+
+    fn flushLockedHint(self: *DrmApp) void {
+        if (!self.locked_hint_pending) return;
+        self.locked_hint_pending = false;
+        if (self.session_path_len != 0 and self.logind.isActive()) {
+            self.logind.setLockedHint(self.sessionPath(), self.locked_hint_value);
+        }
+    }
+
+    /// True when there is a logged-in user that can be locked and unlocked.
+    fn canLock(self: *const DrmApp) bool {
+        if (self.session_uid == null) return false;
+        if (self.login_mode and self.session_uid.? == 0) return false;
+        return self.lock_user_len != 0;
+    }
+
+    /// Resolve a uid to a login name through NSS (`getpwuid_r`). On failure
+    /// the name is cleared so the lock screen refuses to lock instead of
+    /// falling back to an unrelated account.
+    fn resolveLockUserFromUid(self: *DrmApp, uid: u32) void {
+        self.lock_user_len = 0;
+        var pwd: csys.struct_passwd = undefined;
+        var result: ?*csys.struct_passwd = null;
+        var buf: [4096]u8 = undefined;
+        if (csys.getpwuid_r(uid, &pwd, &buf, buf.len, &result) != 0 or result == null) return;
+        const name_ptr = pwd.pw_name orelse return;
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(name_ptr)));
+        if (name.len == 0 or name.len > self.lock_user_buf.len) return;
+        @memcpy(self.lock_user_buf[0..name.len], name);
+        self.lock_user_len = name.len;
+    }
+
+    fn copyLockUserName(self: *DrmApp, name: []const u8) void {
+        if (name.len == 0 or name.len > self.lock_user_buf.len) {
+            self.lock_user_len = 0;
+            return;
+        }
+        @memcpy(self.lock_user_buf[0..name.len], name);
+        self.lock_user_len = name.len;
+    }
+
+    /// Adopt a logind session for the current login child. Returns true when
+    /// the session path fits and was committed.
+    fn adoptSessionInfo(self: *DrmApp, info: logind_mod.SessionInfo) bool {
+        if (!self.setSessionPath(info.path.slice())) {
+            log("logind session path too long; session tracking disabled", .{});
+            return false;
+        }
+        self.session_uid = info.uid;
+        if (info.name.slice().len != 0) {
+            self.copyLockUserName(info.name.slice());
+        } else {
+            self.resolveLockUserFromUid(info.uid);
+        }
+        if (self.lock_user_len == 0) self.resolveLockUserFromUid(info.uid);
+        self.setSocketOwner(info.uid);
+        self.syncLockedHint();
+        log("login session {s} for {s} (uid {d})", .{ self.sessionPath(), self.lock_user_buf[0..self.lock_user_len], info.uid });
+        return true;
+    }
+
+    /// Adopt an already-existing logind session for the current login child
+    /// (normally sessions are announced via `SessionNew`).
+    fn adoptLogindSession(self: *DrmApp) void {
+        if (!self.login_mode or !self.logind.isActive() or self.session_path_len != 0) return;
+        const pid: u32 = @intCast(self.pty.child);
+        const info = self.logind.findSessionByLeader(pid) orelse return;
+        _ = self.adoptSessionInfo(info);
+    }
+
+    fn sessionPathEql(self: *const DrmApp, path: []const u8) bool {
+        return self.session_path_len != 0 and std.mem.eql(u8, path, self.sessionPath());
+    }
+
+    fn clearLockState(self: *DrmApp) void {
+        self.cancelPamCheck();
+        self.locked = false;
+        self.lock_checking = false;
+        self.lock_len = 0;
+        self.lock_error = false;
+        secureZeroBytes(&self.lock_input);
+    }
+
+    fn handleLogindEvent(self: *DrmApp, ev: logind_mod.Event) void {
+        switch (ev) {
+            .session_new => |path| {
+                if (!self.login_mode or !self.logind.isActive()) return;
+                const leader = self.logind.sessionLeader(path.slice()) orelse return;
+                if (leader != @as(u32, @intCast(self.pty.child))) return;
+                const info = self.logind.lookupSession(path.slice()) orelse return;
+                _ = self.adoptSessionInfo(info);
+            },
+            .session_removed => |path| {
+                if (!self.sessionPathEql(path.slice())) return;
+                log("login session ended: {s}", .{path.slice()});
+                self.clearSessionPath();
+                self.session_uid = null;
+                self.lock_user_len = 0;
+                self.setSocketOwner(0);
+                const was_locked = self.locked;
+                self.clearLockState();
+                if (was_locked) self.dirty = true;
+            },
+            .lock => |path| {
+                if (self.sessionPathEql(path.slice())) self.lockScreen();
+            },
+            .prepare_sleep => |sleeping| self.handlePrepareForSleep(sleeping),
+        }
+    }
+
+    fn releaseSleepInhibitor(self: *DrmApp) void {
+        if (self.sleep_inhibitor_fd >= 0) {
+            _ = csys.close(self.sleep_inhibitor_fd);
+            self.sleep_inhibitor_fd = -1;
+        }
+    }
+
+    fn acquireSleepInhibitor(self: *DrmApp) void {
+        if (self.sleep_inhibitor_fd >= 0 or !self.logind.isActive()) return;
+        if (self.logind.acquireSleepInhibitor()) |fd| {
+            self.sleep_inhibitor_fd = fd;
+            log("logind sleep delay inhibitor acquired", .{});
+        } else {
+            log("logind sleep delay inhibitor unavailable", .{});
+        }
+    }
+
+    fn handlePrepareForSleep(self: *DrmApp, sleeping: bool) void {
+        if (self.sleeping == sleeping) return;
+        if (sleeping) {
+            log("system suspend: locking console", .{});
+            if (self.canLock()) self.lockScreen();
+            self.sleeping = true;
+            // Drop DRM/EGL/input before the kernel suspends; resumed devices
+            // are re-acquired and re-modeset from scratch. Closing the delay
+            // inhibitor lets logind continue with suspend afterwards.
+            if (self.active) self.disableSession();
+            self.flushLockedHint();
+            self.releaseSleepInhibitor();
+        } else {
+            log("system resume: re-initializing console", .{});
+            self.sleeping = false;
+            self.dpms_off = false;
+            self.dpms_blank_attempted = false;
+            if (!self.active and self.session_ready and self.session.isActive()) {
+                self.enableSession();
+            } else if (self.active) {
+                self.applyGamma();
+                self.dirty = true;
+            }
+            self.acquireSleepInhibitor();
+        }
+    }
+
+    fn lockScreen(self: *DrmApp) void {
+        if (self.locked or !self.canLock()) return;
+        self.locked = true;
+        self.cancelPamCheck();
+        self.lock_checking = false;
+        self.lock_len = 0;
+        secureZeroBytes(&self.lock_input);
+        self.lock_error = false;
+        self.repeat_key = null;
+        self.stats.locks += 1;
+        self.syncLockedHint();
+        log("screen locked ({s})", .{self.lock_user_buf[0..self.lock_user_len]});
+        self.dirty = true;
+    }
+
+    fn unlockScreen(self: *DrmApp) void {
+        if (!self.locked) return;
+        self.locked = false;
+        self.cancelPamCheck();
+        self.lock_checking = false;
+        secureZeroBytes(&self.lock_input);
+        self.lock_len = 0;
+        self.lock_error = false;
+        self.last_activity_ms = nowMs();
+        self.stats.unlocks += 1;
+        self.syncLockedHint();
+        self.wakeDisplay();
+        log("screen unlocked", .{});
+        self.dirty = true;
+    }
+
+    fn cancelPamCheck(self: *DrmApp) void {
+        if (self.pam_pipe_fd >= 0) {
+            _ = csys.close(self.pam_pipe_fd);
+            self.pam_pipe_fd = -1;
+        }
+        self.lock_checking = false;
+    }
+
+    /// Start PAM authentication on a detached worker thread so the DRM/VT/
+    /// input loop keeps running during slow PAM modules (faillock, LDAP, ...).
+    fn startPamCheck(self: *DrmApp, now_ms: u64) void {
+        if (self.lock_checking or self.pam_pipe_fd >= 0) return;
+        if (self.lock_len == 0 or self.lock_user_len == 0) return;
+        var fds: [2]c_int = undefined;
+        if (csys.pipe(&fds) != 0) {
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        }
+        _ = csys.fcntl(fds[0], csys.F_SETFD, csys.FD_CLOEXEC);
+        _ = csys.fcntl(fds[1], csys.F_SETFD, csys.FD_CLOEXEC);
+        _ = csys.fcntl(fds[0], csys.F_SETFL, csys.O_NONBLOCK);
+        const job_raw = csys.calloc(1, @sizeOf(PamJob)) orelse {
+            _ = csys.close(fds[0]);
+            _ = csys.close(fds[1]);
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        };
+        const job: *PamJob = @ptrCast(@alignCast(job_raw));
+        @memcpy(job.user[0..self.lock_user_len], self.lock_user_buf[0..self.lock_user_len]);
+        @memcpy(job.pass[0..self.lock_len], self.lock_input[0..self.lock_len]);
+        const thread = std.Thread.spawn(.{}, pamWorker, .{ job, fds[1] }) catch {
+            secureZeroBytes(std.mem.asBytes(job));
+            csys.free(job_raw);
+            _ = csys.close(fds[0]);
+            _ = csys.close(fds[1]);
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        };
+        thread.detach();
+        // The writer fd stays open in the worker thread (threads share the fd
+        // table) and is closed by pamWorker when it exits.
+        self.pam_pipe_fd = fds[0];
+        secureZeroBytes(&self.lock_input);
+        self.lock_len = 0;
+        self.lock_checking = true;
+        self.lock_error = false;
+        self.last_activity_ms = now_ms;
+        self.dirty = true;
+    }
+
+    fn finishPamCheck(self: *DrmApp, now_ms: u64, hup: bool) void {
+        const fd = self.pam_pipe_fd;
+        if (fd < 0) return;
+        var byte: [1]u8 = .{0};
+        const n = csys.read(fd, byte[0..].ptr, 1);
+        if (n < 0) {
+            const e = std.c._errno().*;
+            if (!hup and (e == @backingInt(std.posix.E.AGAIN) or e == @backingInt(std.posix.E.INTR))) return;
+        }
+        _ = csys.close(fd);
+        self.pam_pipe_fd = -1;
+        self.lock_checking = false;
+        if (n == 1 and byte[0] == 1) {
+            self.unlockScreen();
+        } else {
+            self.lock_error = true;
+            self.last_activity_ms = now_ms;
+            self.dirty = true;
+        }
+    }
+
+    fn handleLockKey(self: *DrmApp, ev: li.KeyEvent, kev: *const kb.KeyEvent, now_ms: u64) void {
+        if (!ev.pressed) return;
+        if (self.lock_checking) return;
+        // evdev key codes: ESC=1, BACKSPACE=14, ENTER=28, KPENTER=96.
+        if (ev.key_code == 14) {
+            if (self.lock_len > 0) {
+                self.lock_len -= 1;
+                self.lock_input[self.lock_len] = 0;
+            }
+            self.dirty = true;
+            return;
+        }
+        if (ev.key_code == 1) {
+            secureZeroBytes(&self.lock_input);
+            self.lock_len = 0;
+            self.dirty = true;
+            return;
+        }
+        if (ev.key_code == 28 or ev.key_code == 96) {
+            // Empty input is not submitted to PAM (avoids faillock counting
+            // accidental Enter presses).
+            if (self.lock_len == 0) return;
+            self.startPamCheck(now_ms);
+            return;
+        }
+        if (kev.mods.ctrl or kev.mods.alt or kev.mods.super) return;
+        const text = kev.textSlice();
+        if (text.len == 0 or self.lock_len + text.len > self.lock_input.len) return;
+        @memcpy(self.lock_input[self.lock_len .. self.lock_len + text.len], text);
+        self.lock_len += text.len;
+        self.dirty = true;
+    }
+
+    fn fillLockScreen(self: *DrmApp, cells: []grid.Cell, cols: u32, rows: u32) void {
+        const dim = grid.Cell{ .codepoint = ' ', .fg = .fromPalette(7), .bg = .fromPalette(0) };
+        @memset(cells, dim);
+        const bold = grid.Cell{ .fg = .fromPalette(15), .bg = .fromPalette(0), .attrs = .{ .bold = true } };
+        const normal = grid.Cell{ .fg = .fromPalette(7), .bg = .fromPalette(0) };
+        const err_style = grid.Cell{ .fg = .fromHex(0xFF5555), .bg = .fromPalette(0) };
+        const y: u32 = if (rows > 6) 2 else 0;
+        grid.putText(cells, cols, rows, 2, y, "a - screen locked", bold);
+        var line: [256]u8 = undefined;
+        const user = self.lock_user_buf[0..self.lock_user_len];
+        const subtitle = std.fmt.bufPrint(&line, "Session for {s}. Enter your password to unlock.", .{user}) catch "Session locked.";
+        grid.putText(cells, cols, rows, 2, y + 2, subtitle, normal);
+        if (self.lock_checking) {
+            grid.putText(cells, cols, rows, 2, y + 4, "Checking password...", normal);
+        } else {
+            var prompt_buf: [192]u8 = undefined;
+            var plen: usize = 0;
+            const prompt = "Password: ";
+            @memcpy(prompt_buf[0..prompt.len], prompt);
+            plen = prompt.len;
+            var i: usize = 0;
+            while (i < self.lock_len and plen < prompt_buf.len) : (i += 1) {
+                prompt_buf[plen] = '*';
+                plen += 1;
+            }
+            grid.putText(cells, cols, rows, 2, y + 4, prompt_buf[0..plen], normal);
+            if (self.lock_error) {
+                grid.putText(cells, cols, rows, 2, y + 5, "Authentication failed. Try again.", err_style);
+            }
+        }
+    }
+
     fn handleInputEvent(self: *DrmApp, ev: li.Event, now_ms: u64) void {
+        if (ev == .key or ev == .motion or ev == .motion_absolute or ev == .button or ev == .scroll) {
+            self.noteActivity(now_ms);
+        }
+        if (self.locked) {
+            switch (ev) {
+                .key => |k| self.handleKey(k, now_ms),
+                else => {},
+            }
+            return;
+        }
         switch (ev) {
             .device_added => |info| log("input: added {s} ({s})", .{ info.name(), @tagName(info.kind) }),
             .device_removed => |info| log("input: removed {s}", .{info.name()}),
@@ -1970,6 +2791,40 @@ const DrmApp = struct {
         self.pointer_mods = toPointerMods(kev.mods);
         const slot = ev.key_code % self.consumed_keys.len;
 
+        // Console VT switching works even while the screen is locked:
+        // Alt+F1..F12 / Ctrl+Alt+F1..F12 and the XF86Switch_VT_1..12 keysyms
+        // delivered by some keyboard layouts.
+        if (ev.pressed) {
+            var target_vt: ?i32 = null;
+            if (kev.keysym >= 0x1008fe01 and kev.keysym <= 0x1008fe0c) {
+                target_vt = @intCast(kev.keysym - 0x1008fe01 + 1);
+            } else if (kev.mods.alt and kev.keysym >= 0xffbe and kev.keysym <= 0xffc9) {
+                target_vt = @intCast(kev.keysym - 0xffbe + 1);
+            }
+            if (target_vt) |n| {
+                self.session.switchSession(n) catch |err| {
+                    if (err != error.NotSupported) log("VT switch to {d} failed: {s}", .{ n, @errorName(err) });
+                };
+                self.consumed_keys[slot] = true;
+                return;
+            }
+        }
+
+        if (self.locked) {
+            self.consumed_keys[slot] = true;
+            self.handleLockKey(ev, &kev, now_ms);
+            return;
+        }
+
+        // Lock shortcut: Super+L or Ctrl+Alt+L.
+        if (ev.pressed and (kev.keysym == 'l' or kev.keysym == 'L') and
+            (kev.mods.super or (kev.mods.ctrl and kev.mods.alt)))
+        {
+            self.consumed_keys[slot] = true;
+            if (self.canLock()) self.lockScreen();
+            return;
+        }
+
         if (!ev.pressed) {
             if (self.consumed_keys[slot]) {
                 self.consumed_keys[slot] = false;
@@ -2064,6 +2919,10 @@ const DrmApp = struct {
             self.resetFontSize();
             return true;
         }
+        if (std.mem.eql(u8, action, "lock")) {
+            if (self.canLock()) self.lockScreen();
+            return true;
+        }
         return false;
     }
 
@@ -2080,6 +2939,11 @@ const DrmApp = struct {
                 return ctl.Reply.json(arena, .{ .reloaded = true });
             },
             .stats => self.replyStats(arena),
+            .lock => {
+                if (!self.canLock()) return .{ .err = "no active login session" };
+                self.lockScreen();
+                return ctl.Reply.json(arena, .{ .locked = self.locked });
+            },
             .theme_list => self.replyThemeList(arena),
             .theme_get => |name| self.replyThemeGet(arena, name),
             .theme_set => |name| {
@@ -2126,6 +2990,9 @@ const DrmApp = struct {
             .appearance = self.appearance.name(),
             .theme = @as([]const u8, self.theme_name),
             .color_temperature = kelvinInt(self.gamma_kelvin),
+            .locked = self.locked,
+            .vt = self.vtName(),
+            .user = self.lock_user_buf[0..self.lock_user_len],
         });
     }
 
@@ -2152,6 +3019,11 @@ const DrmApp = struct {
             .scrolls = self.stats.scrolls,
             .pastes = self.stats.pastes,
             .control_requests = self.stats.control_requests,
+            .locks = self.stats.locks,
+            .unlocks = self.stats.unlocks,
+            .locked = self.locked,
+            .dpms_off = self.dpms_off,
+            .dpms_cycles = self.stats.dpms_cycles,
             .last_frame = self.stats.last_frame,
         });
     }
@@ -2221,14 +3093,22 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
     const io = init.io;
     const environ = init.minimal.environ;
 
-    // Seed the default config on first run (never overwrites an existing file).
-    if (core.seedDefault(io, gpa, environ)) |p| {
-        gpa.free(p);
-    } else |err| {
-        log("config seed skipped: {s}", .{@errorName(err)});
+    if (cli.login and std.c.geteuid() != 0) {
+        log("--login requires root (run it from a system service or as root)", .{});
+        return error.PermissionDenied;
     }
 
-    const loaded = core.load(io, gpa, environ) catch |err| {
+    // Seed the default config on first run (never overwrites an existing file).
+    // The root getty service has no user HOME and must not write /root config.
+    if (!cli.login) {
+        if (core.seedDefault(io, gpa, environ)) |p| {
+            gpa.free(p);
+        } else |err| {
+            if (err != error.HomeNotSet) log("config seed skipped: {s}", .{@errorName(err)});
+        }
+    }
+
+    const loaded = core.loadForConsole(io, gpa, environ) catch |err| {
         log("config load failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -2239,11 +3119,21 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
     };
     defer app.destroy();
 
+    // logind provides session Lock/Unlock and PrepareForSleep signals. Failure
+    // to reach the system bus is non-fatal: manual lock, idle lock and DPMS
+    // still work.
+    app.logind.init() catch |err| {
+        log("logind D-Bus unavailable ({s}); logind lock and suspend hooks disabled", .{@errorName(err)});
+    };
+    app.adoptLogindSession();
+    app.acquireSleepInhibitor();
+
     installSignalHandlers();
 
+    const vt_opt: ?[]const u8 = if (app.vt_name_len > 0) app.vtName() else null;
     // `Session.init` may invoke `onEnable` synchronously (already-active libseat
     // seat, or the direct-tty fallback), so `app` is fully constructed first.
-    app.session.init(.auto, .{ .ctx = app, .on_enable = DrmApp.onEnable, .on_disable = DrmApp.onDisable }) catch |err| {
+    app.session.initWithOptions(.auto, .{ .ctx = app, .on_enable = DrmApp.onEnable, .on_disable = DrmApp.onDisable }, .{ .vt_device = vt_opt }) catch |err| {
         log("seat session init failed: {s}", .{@errorName(err)});
         return err;
     };

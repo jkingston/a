@@ -340,15 +340,20 @@ pub fn userThemeDir(gpa: Allocator, environ: std.process.Environ) ![]u8 {
 /// Caller owns the returned path.
 pub fn find(io: Io, gpa: Allocator, environ: std.process.Environ, name: []const u8) !?[]u8 {
     if (!isValidName(name)) return error.InvalidThemeName;
-    const user_dir = try userThemeDir(gpa, environ);
-    defer gpa.free(user_dir);
-
     const file_name = try std.fmt.allocPrint(gpa, "{s}.toml", .{name});
     defer gpa.free(file_name);
 
-    const user_path = try std.fs.path.join(gpa, &.{ user_dir, file_name });
-    if (exists(io, user_path)) return user_path;
-    gpa.free(user_path);
+    // A system service may have no HOME; still search system theme dirs.
+    const user_dir: ?[]u8 = userThemeDir(gpa, environ) catch |err| switch (err) {
+        error.HomeNotSet => null,
+        else => return err,
+    };
+    if (user_dir) |ud| {
+        defer gpa.free(ud);
+        const user_path = try std.fs.path.join(gpa, &.{ ud, file_name });
+        if (exists(io, user_path)) return user_path;
+        gpa.free(user_path);
+    }
 
     const dirs = std.process.Environ.getPosix(environ, "XDG_DATA_DIRS");
     const default_dirs = "/usr/local/share:/usr/share";
@@ -394,16 +399,20 @@ pub const max_theme_bytes: usize = 1 << 20;
 /// not parse as a shell theme or whose `name` does not match the file stem are
 /// skipped. Caller owns each name and the outer slice (see `freeNames`).
 pub fn list(io: Io, gpa: Allocator, environ: std.process.Environ) ![][]u8 {
-    const user_dir = try userThemeDir(gpa, environ);
-    defer gpa.free(user_dir);
-
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
     errdefer {
         for (seen.keys()) |k| gpa.free(k);
         seen.deinit(gpa);
     }
 
-    try collectNames(io, gpa, user_dir, &seen);
+    const user_dir: ?[]u8 = userThemeDir(gpa, environ) catch |err| switch (err) {
+        error.HomeNotSet => null,
+        else => return err,
+    };
+    if (user_dir) |ud| {
+        defer gpa.free(ud);
+        try collectNames(io, gpa, ud, &seen);
+    }
     const dirs = std.process.Environ.getPosix(environ, "XDG_DATA_DIRS");
     const default_dirs = "/usr/local/share:/usr/share";
     const data_dirs = if (dirs) |d| if (d.len > 0) d else default_dirs else default_dirs;
@@ -749,4 +758,14 @@ test "XDG_DATA_DIRS search order and invalid theme filtering" {
     const found = (try find(io, testing.allocator, environ, "a-light")).?;
     defer testing.allocator.free(found);
     try testing.expectEqualStrings(light_path, found);
+}
+
+test "theme lookup tolerates an unset HOME" {
+    const io = testing.io;
+    const empty_env: std.process.Environ = .{ .block = .empty };
+    // No user dir, but system lookup must not fail with HomeNotSet.
+    const found = try find(io, testing.allocator, empty_env, "a-dark");
+    if (found) |p| testing.allocator.free(p);
+    const names = try list(io, testing.allocator, empty_env);
+    freeNames(testing.allocator, names);
 }

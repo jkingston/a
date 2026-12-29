@@ -540,6 +540,17 @@ pub const Pointer = struct {
     last_click_ms: u64 = 0,
     last_click_cell: Cell = .{},
 
+    /// Drop transient input state (held buttons, drag selection, scroll
+    /// accumulators) when the seat is paused for a VT switch or suspend.
+    pub fn resetTransient(self: *Pointer) void {
+        self.pressed_mask = 0;
+        self.reported_mask = 0;
+        self.click_count = 0;
+        self.wheel_v.reset();
+        self.wheel_h.reset();
+        self.selection.clear();
+    }
+
     pub fn init(opts: Options) Pointer {
         var p: Pointer = .{
             .viewport = .{ .width = @max(opts.width, 0), .height = @max(opts.height, 0) },
