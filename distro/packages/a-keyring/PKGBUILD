@@ -32,6 +32,8 @@ _keyname='a'
 package() {
   cd "${srcdir}/a-keyring-${pkgver}" || return 1
 
+  install -d "${pkgdir}/usr/share/a-keyring"
+
   if [[ ! -f a-pubkey.asc ]]; then
     warning "no public key staged (set A_PUBKEY_FILE or A_SIGN_KEY);"
     warning "installing a-keyring without a keyring (placeholder only)"
