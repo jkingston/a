@@ -34,11 +34,13 @@ ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-}}
 TARGET=/mnt
 DISK=
 HOST_NAME=
+HOST_NAME_EXPLICIT=0
 USER_NAME=
 USER_PASSWORD=${A_USER_PASSWORD:-${DISTRO_USER_PASSWORD:-}}
 ROOT_PASSWORD=${A_ROOT_PASSWORD:-${DISTRO_ROOT_PASSWORD:-}}
 LOCALE=en_US.UTF-8
 TIMEZONE=UTC
+TIMEZONE_EXPLICIT=0
 KEYMAP=us
 FIRMWARE_MODE=auto
 EXTRA_DRIVERS=()
@@ -88,7 +90,8 @@ usage() {
 Usage: a-install [options]
 
 Offline installation from the live ISO's signed repository. Interactive when
-run without options; non-interactive with --yes plus --disk/--user/--password.
+run without options (prompts: disk, hostname, timezone, user, password);
+non-interactive with --yes plus --disk/--user/--password.
 
 Disk:
   --disk DEV            whole disk to erase and install to (e.g. /dev/sda, /dev/nvme0n1)
@@ -97,13 +100,13 @@ Disk:
   --no-bootloader       skip systemd-boot installation (UEFI installs only)
 
 System:
-  --hostname NAME       hostname (default: sanitized machine model name,
-                        from DMI product_name; fallback: archlinux)
+  --hostname NAME       hostname (interactive default: sanitized machine model
+                        name from DMI product_name; fallback: archlinux)
   --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
   --password PASS       password for that user ($A_USER_PASSWORD)
   --root-password PASS  set a root password; default keeps root locked ($A_ROOT_PASSWORD)
   --locale LOCALE       locale to generate (default: en_US.UTF-8)
-  --timezone TZ         IANA timezone, e.g. Europe/Berlin (default: UTC)
+  --timezone TZ         IANA timezone, e.g. Europe/Berlin (interactive default: UTC)
   --keymap MAP          console keymap (default: us)
 
 Packages:
@@ -128,6 +131,8 @@ Modes:
 Notes:
   - UEFI only: the target uses GPT + a FAT32 ESP mounted at /boot and systemd-boot.
   - The whole disk is erased. Without --yes you must type "ERASE <disk>" to confirm.
+  - Interactive mode prompts for hostname, timezone, username and password when
+    the matching option was not supplied.
   - a@tty1.service is enabled as a getty replacement (login prompt); getty@tty1
     is disabled. Root stays locked unless --root-password is given; use sudo.
   - The target gets an *online* /etc/pacman.d/a.conf and standard Arch
@@ -196,6 +201,7 @@ while (($#)); do
 	--hostname)
 		(($# >= 2)) || die "--hostname requires a value"
 		HOST_NAME=$2
+		HOST_NAME_EXPLICIT=1
 		shift 2
 		;;
 	--user)
@@ -221,6 +227,7 @@ while (($#)); do
 	--timezone)
 		(($# >= 2)) || die "--timezone requires a value"
 		TIMEZONE=$2
+		TIMEZONE_EXPLICIT=1
 		shift 2
 		;;
 	--keymap)
@@ -282,12 +289,13 @@ done
 # ---------------------------------------------------------------------------
 [[ $ESP_SIZE_MIB =~ ^[0-9]+$ ]] && ((ESP_SIZE_MIB >= 260)) ||
 	die "invalid --esp-size '$ESP_SIZE_MIB' (integer MiB >= 260 for FAT32)"
-if [[ -n $HOST_NAME ]] && ! [[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+hostname_valid() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; }
+timezone_valid() { [[ $1 =~ ^[A-Za-z0-9_+./-]+$ && $1 != /* && $1 != *..* ]]; }
+if [[ -n $HOST_NAME ]] && ! hostname_valid "$HOST_NAME"; then
 	die "invalid hostname '$HOST_NAME'"
 fi
 [[ $LOCALE =~ ^[A-Za-z0-9_.@-]+$ ]] || die "invalid locale '$LOCALE'"
-[[ $TIMEZONE =~ ^[A-Za-z0-9_+./-]+$ && $TIMEZONE != /* && $TIMEZONE != *..* ]] ||
-	die "invalid timezone '$TIMEZONE'"
+timezone_valid "$TIMEZONE" || die "invalid timezone '$TIMEZONE'"
 [[ $KEYMAP =~ ^[A-Za-z0-9_-]+$ ]] || die "invalid keymap '$KEYMAP'"
 case $FIRMWARE_MODE in
 auto | all | none) ;;
@@ -722,6 +730,36 @@ prompt_configuration() {
 		DISK=/dev/vda
 	fi
 
+	if ((!ASSUME_YES && !DRY_RUN)); then
+		if ((!HOST_NAME_EXPLICIT)); then
+			local host_input
+			while true; do
+				read -r -p "Hostname [$HOST_NAME]: " host_input || die "no hostname given"
+				[[ -n $host_input ]] && HOST_NAME=$host_input
+				if hostname_valid "$HOST_NAME"; then
+					break
+				fi
+				warn "invalid hostname '$HOST_NAME' (letters, digits and '-', max 63, no leading/trailing '-')"
+			done
+		fi
+		if ((!TIMEZONE_EXPLICIT)); then
+			local tz_input
+			while true; do
+				read -r -p "Timezone [$TIMEZONE] (IANA name, e.g. Europe/London): " tz_input || die "no timezone given"
+				[[ -n $tz_input ]] && TIMEZONE=$tz_input
+				if ! timezone_valid "$TIMEZONE"; then
+					warn "invalid timezone '$TIMEZONE'"
+					continue
+				fi
+				if [[ ! -e "/usr/share/zoneinfo/$TIMEZONE" ]]; then
+					warn "unknown timezone '$TIMEZONE' (not in /usr/share/zoneinfo)"
+					continue
+				fi
+				break
+			done
+		fi
+	fi
+
 	if [[ -z $USER_NAME ]]; then
 		if ((DRY_RUN)); then
 			USER_NAME=a
@@ -1078,8 +1116,7 @@ probe_hardware
 if [[ -z $HOST_NAME ]]; then
 	HOST_NAME=$(default_hostname_from_machine)
 fi
-[[ $HOST_NAME =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] ||
-	die "invalid hostname '$HOST_NAME'"
+hostname_valid "$HOST_NAME" || die "invalid hostname '$HOST_NAME'"
 select_packages
 
 log "hardware probe complete"
