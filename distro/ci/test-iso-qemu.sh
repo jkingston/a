@@ -8,14 +8,14 @@
 #      with `-nic none` (no network device at all) and serial console output
 #   3. logs into the live environment over ttyS0 (auto-login drop-in shipped in
 #      the live airootfs; only active when console=ttyS0 is on the kernel cmdline)
-#   4. runs `distro-install --yes --disk /dev/vda ...` unattended against a
+#   4. runs `a-install --yes --disk /dev/vda ...` unattended against a
 #      scratch disk, so the offline repo, pacstrap, keyring and package closure
 #      are exercised end to end
 #   5. verifies the target from the live environment:
-#        arch-chroot /target distro-doctor
+#        arch-chroot /target a-doctor
 #        arch-chroot /target systemctl is-enabled a@tty1.service
-#        arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring
-#        User= drop-in, loader entry and target pacman repo config exist
+#        arch-chroot /target pacman -Q a a-base a-themes a-keyring a-meta
+#        no legacy User= drop-in, loader entry and target pacman repo config exist
 #   6. powers the guest off and reports PASS/FAIL with the serial log path
 #
 # Direct kernel boot with `archisodevice=/dev/sr0` finds the ISO attached as a
@@ -27,19 +27,19 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
 
-ISO=${DISTRO_ISO:-}
-OUT_DIR=${DISTRO_OUT:-$SCRIPT_DIR/out}
-WORK_ROOT=${DISTRO_QEMU_WORK:-$OUT_DIR/qemu-smoke}
-DISK_SIZE=${DISTRO_QEMU_DISK_SIZE:-16G}
-MEM_MB=${DISTRO_QEMU_MEM:-4096}
-CPUS=${DISTRO_QEMU_CPUS:-2}
-ACCEL=${DISTRO_QEMU_ACCEL:-auto}
-BOOT_TIMEOUT=${DISTRO_QEMU_BOOT_TIMEOUT:-600}
-INSTALL_TIMEOUT=${DISTRO_QEMU_INSTALL_TIMEOUT:-3600}
-VERIFY_TIMEOUT=${DISTRO_QEMU_VERIFY_TIMEOUT:-600}
-GUEST_USER=${DISTRO_QEMU_USER:-tester}
-GUEST_PASSWORD=${DISTRO_QEMU_PASSWORD:-tester}
-GUEST_HOST=${DISTRO_QEMU_HOSTNAME:-distro-qemu}
+ISO=${A_ISO:-${DISTRO_ISO:-}}
+OUT_DIR=${A_OUT:-${DISTRO_OUT:-$SCRIPT_DIR/out}}
+WORK_ROOT=${A_QEMU_WORK:-${DISTRO_QEMU_WORK:-$OUT_DIR/qemu-smoke}}
+DISK_SIZE=${A_QEMU_DISK_SIZE:-${DISTRO_QEMU_DISK_SIZE:-16G}}
+MEM_MB=${A_QEMU_MEM:-${DISTRO_QEMU_MEM:-4096}}
+CPUS=${A_QEMU_CPUS:-${DISTRO_QEMU_CPUS:-2}}
+ACCEL=${A_QEMU_ACCEL:-${DISTRO_QEMU_ACCEL:-auto}}
+BOOT_TIMEOUT=${A_QEMU_BOOT_TIMEOUT:-${DISTRO_QEMU_BOOT_TIMEOUT:-600}}
+INSTALL_TIMEOUT=${A_QEMU_INSTALL_TIMEOUT:-${DISTRO_QEMU_INSTALL_TIMEOUT:-3600}}
+VERIFY_TIMEOUT=${A_QEMU_VERIFY_TIMEOUT:-${DISTRO_QEMU_VERIFY_TIMEOUT:-600}}
+GUEST_USER=${A_QEMU_USER:-${DISTRO_QEMU_USER:-tester}}
+GUEST_PASSWORD=${A_QEMU_PASSWORD:-${DISTRO_QEMU_PASSWORD:-tester}}
+GUEST_HOST=${A_QEMU_HOSTNAME:-${DISTRO_QEMU_HOSTNAME:-a-qemu}}
 KEEP=0
 DRY_RUN=${DRY_RUN:-0}
 OVMF_CODE=${OVMF_CODE:-}
@@ -54,23 +54,23 @@ device. Requires: qemu-system-x86_64, edk2-ovmf, xorriso, archiso (for
 build-iso.sh unless --iso is given), plus KVM for reasonable speed.
 
 Options:
-  --iso FILE           ISO to test (default: $DISTRO_ISO, otherwise build one
+  --iso FILE           ISO to test (default: $A_ISO, otherwise build one
                        with distro/ci/build-iso.sh)
-  --work DIR           scratch dir (default: $DISTRO_QEMU_WORK or <out>/qemu-smoke)
+  --work DIR           scratch dir (default: $A_QEMU_WORK or <out>/qemu-smoke)
   --disk-size SIZE     qcow/raw virtual disk size (default: 16G)
   --mem MB             guest RAM in MiB (default: 4096)
   --cpus N             guest vCPUs (default: 2)
   --accel auto|kvm|tcg KVM acceleration (default: auto: kvm when /dev/kvm is writable)
   --boot-timeout SEC   live shell ready timeout (default: 600)
-  --install-timeout SEC  distro-install timeout (default: 3600)
+  --install-timeout SEC  a-install timeout (default: 3600)
   --user NAME          user created in the guest (default: tester)
   --password PASS      its password (default: tester)
-  --hostname NAME      guest hostname (default: distro-qemu)
+  --hostname NAME      guest hostname (default: a-qemu)
   --keep               keep the scratch disk and logs
   --dry-run            print the plan and QEMU invocation only
   -h, --help           show this help
 
-Environment: DISTRO_ISO, DISTRO_QEMU_*, OVMF_CODE, OVMF_VARS, DRY_RUN.
+Environment: A_ISO, A_QEMU_*, OVMF_CODE, OVMF_VARS, DRY_RUN.
 Result: exit 0 on PASS, 1 on any failure. Serial console log is kept at
 <work>/run-*/serial.log (or printed on failure with --keep absent it is copied
 next to the work root as last-serial.log).
@@ -205,11 +205,11 @@ fi
 if [[ -z $ISO ]]; then
 	if ((DRY_RUN)); then
 		printf '[dry-run] %q --out %q\n' "$SCRIPT_DIR/build-iso.sh" "$OUT_DIR"
-		ISO="$OUT_DIR/iso/distro-0.1.0-x86_64.iso"
+		ISO="$OUT_DIR/iso/a-0.1.0-x86_64.iso"
 	else
 		log "no --iso given; building one with build-iso.sh"
 		"$SCRIPT_DIR/build-iso.sh" --out "$OUT_DIR"
-		ISO=$(find "$OUT_DIR/iso" -maxdepth 1 -type f -name 'distro-*.iso' | LC_ALL=C sort | tail -n1)
+		ISO=$(find "$OUT_DIR/iso" -maxdepth 1 -type f -name 'a-*.iso' | LC_ALL=C sort | tail -n1)
 		[[ -n $ISO ]] || die "build-iso.sh did not produce an ISO in $OUT_DIR/iso"
 	fi
 fi
@@ -249,10 +249,12 @@ trap cleanup EXIT
 printf -v GUEST_HOST_Q '%q' "$GUEST_HOST"
 printf -v GUEST_USER_Q '%q' "$GUEST_USER"
 printf -v GUEST_PASSWORD_Q '%q' "$GUEST_PASSWORD"
-INSTALL_CMD="distro-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST_Q --user $GUEST_USER_Q --password $GUEST_PASSWORD_Q"
-# distro-install unmounts the target on success, so remount the root partition
+INSTALL_CMD="a-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST_Q --user $GUEST_USER_Q --password $GUEST_PASSWORD_Q"
+# a-install unmounts the target on success, so remount the root partition
 # (GPT layout: p1 ESP, p2 root) before inspecting the installed system.
-VERIFY_CMD="mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target distro-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[distro\\]' /target/etc/pacman.d/distro.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/distro.conf"
+# a@tty1 uses the login-prompt getty replacement, so no legacy User= drop-in
+# may exist.
+VERIFY_CMD="mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target a-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a a-base a-themes a-keyring a-meta && test ! -e /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[a\\]' /target/etc/pacman.d/a.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/a.conf"
 
 KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"
 
@@ -301,7 +303,7 @@ fi
 export KERNEL_APPEND DISK_IMG VARS_IMG OVMF_CODE_FILE ISO
 coproc QEMU_PROC {
 	exec qemu-system-x86_64 \
-		-name distro-iso-smoke \
+		-name a-iso-smoke \
 		-machine q35 \
 		-accel "$accel" \
 		"${cpu_args[@]}" \
@@ -368,17 +370,17 @@ dump_log_tail() {
 # echoed command line cannot match the output pattern).
 run_guest_cmd() {
 	local cmd=$1 timeout=$2 wrapped rc
-	wrapped="${cmd} ; __distro_rc=\$?; printf '\\n__DISTRO_%s_%s__\\n' DONE \"\$__distro_rc\""
+	wrapped="${cmd} ; __a_rc=\$?; printf '\\n__A_%s_%s__\\n' DONE \"\$__a_rc\""
 	if ! guest_send "$wrapped"; then
 		warn "failed to write to QEMU serial (did QEMU exit?)"
 		return 1
 	fi
-	if ! wait_for_marker '__DISTRO_DONE_' "$timeout"; then
+	if ! wait_for_marker '__A_DONE_' "$timeout"; then
 		warn "timed out after ${timeout}s waiting for guest command to finish"
 		dump_log_tail 80
 		return 1
 	fi
-	rc=${MARKER_LINE##*__DISTRO_DONE_}
+	rc=${MARKER_LINE##*__A_DONE_}
 	rc=${rc%%__*}
 	[[ $rc =~ ^[0-9]+$ ]] || rc=1
 	return "$rc"
@@ -390,8 +392,8 @@ shell_ready=0
 boot_deadline=$((SECONDS + BOOT_TIMEOUT))
 while ((SECONDS < boot_deadline)); do
 	# Split the marker in the typed input so only real output matches.
-	if guest_send 'echo "__DISTRO_SMOKE_""READY__"'; then
-		if wait_for_marker '__DISTRO_SMOKE_READY__' 8; then
+	if guest_send 'echo "__A_SMOKE_""READY__"'; then
+		if wait_for_marker '__A_SMOKE_READY__' 8; then
 			shell_ready=1
 			break
 		fi
@@ -412,12 +414,12 @@ rc=0
 run_guest_cmd "$INSTALL_CMD" "$INSTALL_TIMEOUT" || rc=$?
 if ((rc != 0)); then
 	dump_log_tail 120
-	die "distro-install failed inside the guest (rc=$rc); serial log copied to $LAST_LOG"
+	die "a-install failed inside the guest (rc=$rc); serial log copied to $LAST_LOG"
 fi
-log "distro-install finished successfully"
+log "a-install finished successfully"
 
 # --- verify target ---------------------------------------------------------------------
-log "verifying installed target in guest (distro-doctor, services, packages, boot files)"
+log "verifying installed target in guest (a-doctor, services, packages, boot files)"
 rc=0
 run_guest_cmd "$VERIFY_CMD" "$VERIFY_TIMEOUT" || rc=$?
 if ((rc != 0)); then

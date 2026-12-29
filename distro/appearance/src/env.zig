@@ -44,7 +44,9 @@ pub const Paths = struct {
     cache_home: []const u8,
     runtime_dir: ?[]const u8,
     data_dirs: []const []const u8,
-    /// `$DISTRO_THEMES_DIR` (absolute, dev/test override) when set.
+    /// `$A_THEMES_DIR` (absolute, dev/test override) when set. The
+    /// deprecated `$DISTRO_THEMES_DIR` fallback is honored when the new
+    /// variable is absent or invalid.
     themes_override: ?[]const u8,
 
     pub fn deinit(self: *Paths) void {
@@ -96,25 +98,24 @@ pub const Paths = struct {
         }
         paths.data_dirs = try dirs.toOwnedSlice(a);
 
-        if (env.get("DISTRO_THEMES_DIR")) |override| {
-            // Dev-only override: like the XDG variables it must be absolute
-            // (e.g. DISTRO_THEMES_DIR=$PWD/distro/themes); relative values are
-            // ignored so path resolution stays independent of the cwd.
-            if (override.len > 0 and std.fs.path.isAbsolute(override)) {
-                paths.themes_override = try a.dupe(u8, override);
-            }
+        // Dev-only override: `A_THEMES_DIR` is primary; the deprecated
+        // `DISTRO_THEMES_DIR` is accepted as a fallback for one cycle. Like
+        // the XDG variables the value must be absolute so path resolution
+        // stays independent of the cwd.
+        if (absoluteOverride(env, "A_THEMES_DIR", "DISTRO_THEMES_DIR")) |override| {
+            paths.themes_override = try a.dupe(u8, override);
         }
         return paths;
     }
 
-    /// Desired-state file: `$XDG_CONFIG_HOME/distro/appearance.toml`.
+    /// Desired-state file: `$XDG_CONFIG_HOME/a/appearance.toml`.
     pub fn configFile(self: *const Paths, a: std.mem.Allocator) ![]const u8 {
-        return std.fs.path.join(a, &.{ self.config_home, "distro", "appearance.toml" });
+        return std.fs.path.join(a, &.{ self.config_home, "a", "appearance.toml" });
     }
 
-    /// Applied-state file: `$XDG_STATE_HOME/distro/appearance-state.toml`.
+    /// Applied-state file: `$XDG_STATE_HOME/a/appearance-state.toml`.
     pub fn stateFile(self: *const Paths, a: std.mem.Allocator) ![]const u8 {
-        return std.fs.path.join(a, &.{ self.state_home, "distro", "appearance-state.toml" });
+        return std.fs.path.join(a, &.{ self.state_home, "a", "appearance-state.toml" });
     }
 
     /// Shell-renderable theme generated from the resolved semantic theme:
@@ -131,21 +132,21 @@ pub const Paths = struct {
     }
 
     /// Resolves a path relative to `$XDG_CONFIG_HOME` (used for manifest
-    /// targets such as `tmux/distro-theme.conf`).
+    /// targets such as `tmux/a-theme.conf`).
     pub fn configTarget(self: *const Paths, a: std.mem.Allocator, relative: []const u8) ![]const u8 {
         return std.fs.path.join(a, &.{ self.config_home, relative });
     }
 
     /// Number of leading catalog roots that belong to the user layer.
-    /// With DISTRO_THEMES_DIR set the single override root counts as system.
+    /// With A_THEMES_DIR set the single override root counts as system.
     pub fn userRootCount(self: *const Paths) usize {
         return if (self.themes_override != null) 0 else 1;
     }
 
     /// Semantic theme catalog roots in precedence order:
-    ///   user:   $XDG_DATA_HOME/distro/themes
-    ///   system: for each $XDG_DATA_DIRS entry: <dir>/distro/themes
-    /// With DISTRO_THEMES_DIR set there is exactly one root: the override
+    ///   user:   $XDG_DATA_HOME/a/catalog
+    ///   system: for each $XDG_DATA_DIRS entry: <dir>/a/catalog
+    /// With A_THEMES_DIR set there is exactly one root: the override
     /// directory itself. Flat shell themes live separately in
     /// `$XDG_DATA_HOME/a/themes` and are compiled from this catalog.
     pub fn catalogRoots(self: *const Paths, a: std.mem.Allocator) ![]const []const u8 {
@@ -154,9 +155,9 @@ pub const Paths = struct {
             try roots.append(a, try a.dupe(u8, override));
             return roots.toOwnedSlice(a);
         }
-        try roots.append(a, try std.fs.path.join(a, &.{ self.data_home, "distro", "themes" }));
+        try roots.append(a, try std.fs.path.join(a, &.{ self.data_home, "a", "catalog" }));
         for (self.data_dirs) |dir| {
-            try roots.append(a, try std.fs.path.join(a, &.{ dir, "distro", "themes" }));
+            try roots.append(a, try std.fs.path.join(a, &.{ dir, "a", "catalog" }));
         }
         return roots.toOwnedSlice(a);
     }
@@ -169,9 +170,9 @@ pub const Paths = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         var candidates: std.ArrayList([]const u8) = .empty;
-        try candidates.append(sa, try std.fs.path.join(sa, &.{ self.data_home, "distro", "themes" }));
+        try candidates.append(sa, try std.fs.path.join(sa, &.{ self.data_home, "a", "catalog" }));
         for (self.data_dirs) |dir| {
-            try candidates.append(sa, try std.fs.path.join(sa, &.{ dir, "distro", "themes" }));
+            try candidates.append(sa, try std.fs.path.join(sa, &.{ dir, "a", "catalog" }));
         }
         for (candidates.items) |root| {
             if (try hasManifest(io, sa, root)) return try std.fs.path.join(a, &.{ root, "templates" });
@@ -179,6 +180,17 @@ pub const Paths = struct {
         return null;
     }
 };
+
+/// Returns the first absolute, non-empty override from the primary variable
+/// or the deprecated alias (accepted for one cycle).
+fn absoluteOverride(env: Env, primary: []const u8, deprecated: []const u8) ?[]const u8 {
+    for ([_][]const u8{ primary, deprecated }) |key| {
+        if (env.get(key)) |value| {
+            if (value.len > 0 and std.fs.path.isAbsolute(value)) return value;
+        }
+    }
+    return null;
+}
 
 fn hasManifest(io: Io, a: std.mem.Allocator, theme_root: []const u8) !bool {
     const manifest = try std.fs.path.join(a, &.{ theme_root, "templates", "manifest.toml" });
@@ -245,10 +257,10 @@ test "absolute XDG variables win and data dirs are filtered" {
     const a = std.testing.allocator;
     const cfg_file = try paths.configFile(a);
     defer a.free(cfg_file);
-    try std.testing.expectEqualStrings("/cfg/distro/appearance.toml", cfg_file);
+    try std.testing.expectEqualStrings("/cfg/a/appearance.toml", cfg_file);
     const st_file = try paths.stateFile(a);
     defer a.free(st_file);
-    try std.testing.expectEqualStrings("/state/distro/appearance-state.toml", st_file);
+    try std.testing.expectEqualStrings("/state/a/appearance-state.toml", st_file);
     const sock = (try paths.socketPath(a)).?;
     defer a.free(sock);
     try std.testing.expectEqualStrings("/run/user/1000/a/control.sock", sock);
@@ -260,9 +272,9 @@ test "absolute XDG variables win and data dirs are filtered" {
     }
     try std.testing.expectEqual(@as(usize, 3), roots.len);
     try std.testing.expectEqual(@as(usize, 1), paths.userRootCount());
-    try std.testing.expectEqualStrings("/data/distro/themes", roots[0]);
-    try std.testing.expectEqualStrings("/opt/share/distro/themes", roots[1]);
-    try std.testing.expectEqualStrings("/usr/share/distro/themes", roots[2]);
+    try std.testing.expectEqualStrings("/data/a/catalog", roots[0]);
+    try std.testing.expectEqualStrings("/opt/share/a/catalog", roots[1]);
+    try std.testing.expectEqualStrings("/usr/share/a/catalog", roots[2]);
 }
 
 test "relative XDG_RUNTIME_DIR is ignored and missing HOME is an error only when needed" {
@@ -294,12 +306,12 @@ test "relative XDG_RUNTIME_DIR is ignored and missing HOME is an error only when
     }
 }
 
-test "DISTRO_THEMES_DIR override replaces catalog roots and templates root" {
+test "A_THEMES_DIR override replaces catalog roots and templates root" {
     {
         // Relative override values are ignored (like relative XDG values).
         const rel_pairs = [_]Env.Entry{
             .{ .key = "HOME", .value = "/home/alice" },
-            .{ .key = "DISTRO_THEMES_DIR", .value = "distro/themes" },
+            .{ .key = "A_THEMES_DIR", .value = "themes" },
         };
         var rel_paths = try Paths.fromEnv(std.testing.allocator, envOf(&rel_pairs));
         defer rel_paths.deinit();
@@ -307,7 +319,7 @@ test "DISTRO_THEMES_DIR override replaces catalog roots and templates root" {
     }
     const pairs = [_]Env.Entry{
         .{ .key = "HOME", .value = "/home/alice" },
-        .{ .key = "DISTRO_THEMES_DIR", .value = "/opt/dev/themes" },
+        .{ .key = "A_THEMES_DIR", .value = "/opt/dev/themes" },
     };
     var paths = try Paths.fromEnv(std.testing.allocator, envOf(&pairs));
     defer paths.deinit();
@@ -326,6 +338,26 @@ test "DISTRO_THEMES_DIR override replaces catalog roots and templates root" {
     try std.testing.expectEqualStrings("/opt/dev/themes/templates", troot);
 }
 
+test "A_THEMES_DIR wins over deprecated DISTRO_THEMES_DIR fallback" {
+    const pairs = [_]Env.Entry{
+        .{ .key = "HOME", .value = "/home/alice" },
+        .{ .key = "A_THEMES_DIR", .value = "/opt/new/themes" },
+        .{ .key = "DISTRO_THEMES_DIR", .value = "/opt/old/themes" },
+    };
+    var paths = try Paths.fromEnv(std.testing.allocator, envOf(&pairs));
+    defer paths.deinit();
+    try std.testing.expectEqualStrings("/opt/new/themes", paths.themes_override.?);
+
+    // Deprecated fallback still works when the new variable is absent.
+    const fallback_pairs = [_]Env.Entry{
+        .{ .key = "HOME", .value = "/home/alice" },
+        .{ .key = "DISTRO_THEMES_DIR", .value = "/opt/legacy/themes" },
+    };
+    var fallback_paths = try Paths.fromEnv(std.testing.allocator, envOf(&fallback_pairs));
+    defer fallback_paths.deinit();
+    try std.testing.expectEqualStrings("/opt/legacy/themes", fallback_paths.themes_override.?);
+}
+
 test "templatesRoot picks the first root containing templates/manifest.toml" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -335,13 +367,13 @@ test "templatesRoot picks the first root containing templates/manifest.toml" {
     const len = try tmp.dir.realPath(io, &rbuf);
     const base = rbuf[0..len];
 
-    const user_themes = try std.fs.path.join(a, &.{ base, "xdg-data", "distro", "themes" });
+    const user_themes = try std.fs.path.join(a, &.{ base, "xdg-data", "a", "catalog" });
     defer a.free(user_themes);
-    const sys_themes = try std.fs.path.join(a, &.{ base, "sys-share", "distro", "themes" });
+    const sys_themes = try std.fs.path.join(a, &.{ base, "sys-share", "a", "catalog" });
     defer a.free(sys_themes);
-    try tmp.dir.createDirPath(io, "xdg-data/distro/themes/catppuccin");
-    try tmp.dir.createDirPath(io, "sys-share/distro/themes/templates");
-    try tmp.dir.writeFile(io, .{ .sub_path = "sys-share/distro/themes/templates/manifest.toml", .data = "schema = 1\n" });
+    try tmp.dir.createDirPath(io, "xdg-data/a/catalog/catppuccin");
+    try tmp.dir.createDirPath(io, "sys-share/a/catalog/templates");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys-share/a/catalog/templates/manifest.toml", .data = "schema = 1\n" });
 
     const user_data = try std.fs.path.join(a, &.{ base, "xdg-data" });
     defer a.free(user_data);
@@ -362,8 +394,8 @@ test "templatesRoot picks the first root containing templates/manifest.toml" {
     try std.testing.expectEqualStrings(expected, first);
 
     // Once the user root carries a manifest it wins.
-    try tmp.dir.createDirPath(io, "xdg-data/distro/themes/templates");
-    try tmp.dir.writeFile(io, .{ .sub_path = "xdg-data/distro/themes/templates/manifest.toml", .data = "schema = 1\n" });
+    try tmp.dir.createDirPath(io, "xdg-data/a/catalog/templates");
+    try tmp.dir.writeFile(io, .{ .sub_path = "xdg-data/a/catalog/templates/manifest.toml", .data = "schema = 1\n" });
     const second = (try paths.templatesRoot(io, a)).?;
     defer a.free(second);
     const expected_user = try std.fs.path.join(a, &.{ user_themes, "templates" });

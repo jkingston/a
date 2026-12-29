@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# distro-volume: generic audio volume helper for the distro session.
+# a-volume: generic audio volume helper for the a session.
 #
 # Uses the first available audio backend: PipeWire (wpctl), PulseAudio/pulse
 # compatibility (pactl), or ALSA (amixer). No hardware or key names are
 # hard-coded. Hardware mute/volume *indicator LEDs* are intentionally not
-# touched here; drive those through `distro-led` (logind SetBrightness on the
+# touched here; drive those through `a-led` (logind SetBrightness on the
 # "leds" subsystem), which works without an audio daemon.
 #
 #   wpctl   : PipeWire (wireplumber)   - preferred
 #   pactl   : PulseAudio or pipewire-pulse
 #   amixer  : ALSA control "Master"
 #
-# Test hook: DISTRO_VOLUME_BACKEND=wpctl|pactl|amixer, or fake binaries on PATH.
+# Test hooks: A_VOLUME_BACKEND=wpctl|pactl|amixer (legacy DISTRO_VOLUME_BACKEND
+# accepted), or fake binaries on PATH.
 
 set -u
 
@@ -19,7 +20,7 @@ prog=${0##*/}
 
 usage() {
 	cat <<'EOF'
-Usage: distro-volume [options] <command> [argument]
+Usage: a-volume [options] <command> [argument]
 
 Commands:
   get                  print current volume (and mute state)
@@ -35,12 +36,13 @@ Options:
   -h, --help           show this help
 
 Environment:
-  DISTRO_VOLUME_BACKEND   force wpctl, pactl or amixer
-  DISTRO_VOLUME_SINK      sink identifier (default: backend's default sink)
-  DISTRO_DRY_RUN=1        print backend commands instead of running them
+  A_VOLUME_BACKEND        force wpctl, pactl or amixer
+  A_VOLUME_SINK           sink identifier (default: backend's default sink)
+  A_DRY_RUN=1             print backend commands instead of running them
+  (legacy DISTRO_* aliases are accepted as fallbacks)
 
 Backends tried in order: wpctl (PipeWire), pactl (PulseAudio), amixer (ALSA).
-Indicator LEDs are separate: use distro-led for "leds" via systemd-logind.
+Indicator LEDs are separate: use a-led for "leds" via systemd-logind.
 EOF
 }
 
@@ -104,7 +106,7 @@ valid_percent "$step" || die "invalid step '$step' (expected 0-100)"
 	exit 2
 }
 
-backend=${DISTRO_VOLUME_BACKEND:-}
+backend=${A_VOLUME_BACKEND:-${DISTRO_VOLUME_BACKEND:-}}
 if [[ -z $backend ]]; then
 	for candidate in wpctl pactl amixer; do
 		if command -v "$candidate" >/dev/null 2>&1; then
@@ -119,7 +121,7 @@ wpctl | pactl | amixer)
 		die "audio backend '$backend' is not installed"
 	;;
 '')
-	die "no audio backend found (install wireplumber/wpctl, libpulse/pactl or alsa-utils/amixer); for mute/volume indicator LEDs use distro-led"
+	die "no audio backend found (install wireplumber/wpctl, libpulse/pactl or alsa-utils/amixer); for mute/volume indicator LEDs use a-led"
 	;;
 *)
 	die "unsupported audio backend '$backend' (use wpctl, pactl or amixer)"
@@ -127,7 +129,7 @@ wpctl | pactl | amixer)
 esac
 
 run_backend() {
-	if [[ ${DISTRO_DRY_RUN:-0} == 1 ]]; then
+	if [[ ${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}} == 1 ]]; then
 		printf '[dry-run]'
 		printf ' %q' "$@"
 		printf '\n'
@@ -136,7 +138,7 @@ run_backend() {
 	"$@"
 }
 
-sink=${DISTRO_VOLUME_SINK:-}
+sink=${A_VOLUME_SINK:-${DISTRO_VOLUME_SINK:-}}
 
 wp_sink() { printf '%s\n' "${sink:-@DEFAULT_AUDIO_SINK@}"; }
 pactl_sink() { printf '%s\n' "${sink:-@DEFAULT_SINK@}"; }
@@ -198,7 +200,7 @@ set)
 	pactl) run_backend pactl set-sink-volume "$(pactl_sink)" "${pct}%" ;;
 	amixer) run_backend amixer -q -D default sset Master "${pct}%" ;;
 	esac
-	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	[[ ${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}} == 1 ]] || do_get
 	;;
 up | down)
 	change=$step
@@ -212,7 +214,7 @@ up | down)
 	pactl) run_backend pactl set-sink-volume "$(pactl_sink)" "${sign}${change}%" ;;
 	amixer) run_backend amixer -q -D default sset Master "${change}%${sign}" ;;
 	esac
-	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	[[ ${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}} == 1 ]] || do_get
 	;;
 mute | unmute | toggle-mute)
 	case $backend in
@@ -238,7 +240,7 @@ mute | unmute | toggle-mute)
 		esac
 		;;
 	esac
-	[[ ${DISTRO_DRY_RUN:-0} == 1 ]] || do_get
+	[[ ${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}} == 1 ]] || do_get
 	;;
 *)
 	die "unknown command '$action' (try --help)"

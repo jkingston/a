@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# distro-doctor: read-only health checks for an installed distro system.
+# a-doctor: read-only health checks for an installed a system.
 #
 # Never modifies the system. Exits 0 when no [FAIL] was reported, 1 otherwise.
 # Warnings indicate optional/degraded pieces (or checks that need a running
@@ -14,14 +14,15 @@ n_fail=0
 
 usage() {
 	cat <<'EOF'
-Usage: distro-doctor [--help]
+Usage: a-doctor [--help]
 
-Read-only diagnostics for the distro layer:
-  - base packages (a, distro-base, distro-themes, distro-keyring)
-  - binaries, xterm-a terminfo, a@tty1 systemd unit and User= drop-in
+Read-only diagnostics for the a layer:
+  - base packages (a, a-base required; a-themes, a-keyring, a-meta optional)
+  - binaries, xterm-a terminfo, a@.service root getty unit
+  - helpers (/usr/lib/a/a-session-guard, /usr/lib/a/logind.sh, preset)
   - DRM devices, backlight/LED devices, logind seats
   - systemd-boot installation and boot entry
-  - [distro] pacman repository configuration and keyring
+  - [a] pacman repository configuration and keyring
   - static Apple hid_apple quirk (only on Apple hardware)
   - live ISO offline repository (only in the live environment)
 
@@ -57,7 +58,7 @@ info() { printf '[INFO] %s\n' "$*"; }
 section() { printf '\n== %s ==\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-printf 'distro-doctor\n'
+printf 'a-doctor\n'
 
 section "System"
 if [[ -r /etc/os-release ]]; then
@@ -76,14 +77,14 @@ fi
 
 section "Packages"
 if have pacman; then
-	for pkg in a distro-base; do
+	for pkg in a a-base; do
 		if pacman -Qq "$pkg" >/dev/null 2>&1; then
 			ok "package installed: $pkg"
 		else
 			fail "package missing: $pkg"
 		fi
 	done
-	for pkg in distro-themes distro-keyring; do
+	for pkg in a-themes a-keyring a-meta; do
 		if pacman -Qq "$pkg" >/dev/null 2>&1; then
 			ok "package installed: $pkg"
 		else
@@ -94,7 +95,7 @@ else
 	warn "pacman not available; package checks skipped"
 fi
 
-section "Binaries and terminfo"
+section "Binaries and helpers"
 if [[ -x /usr/bin/a ]]; then
 	ok "executable: /usr/bin/a"
 else
@@ -105,19 +106,19 @@ if [[ -x /usr/bin/actl ]]; then
 else
 	warn "missing executable: /usr/bin/actl (control CLI not built yet?)"
 fi
-if [[ -x /usr/bin/distro-appearance || -x /usr/bin/appearance ]]; then
-	ok "appearance CLI present"
+if [[ -x /usr/bin/a-appearance ]]; then
+	ok "executable: /usr/bin/a-appearance"
 else
-	warn "distro-appearance/appearance CLI not installed (distro-themes placeholder?)"
+	warn "missing executable: /usr/bin/a-appearance (a-themes not installed?)"
 fi
-missing_helpers=()
-for bin in distro-brightness distro-led distro-volume distro-update; do
-	[[ -x /usr/bin/$bin ]] || missing_helpers+=("$bin")
+missing_bins=()
+for bin in a-brightness a-led a-volume a-update; do
+	[[ -x /usr/bin/$bin ]] || missing_bins+=("$bin")
 done
-if ((${#missing_helpers[@]} == 0)); then
-	ok "distro helpers present (brightness, led, volume, update)"
+if ((${#missing_bins[@]} == 0)); then
+	ok "a helpers present (a-brightness, a-led, a-volume, a-update)"
 else
-	warn "distro helpers missing: ${missing_helpers[*]}"
+	warn "a helpers missing: ${missing_bins[*]}"
 fi
 
 if have infocmp && infocmp -x xterm-a >/dev/null 2>&1; then
@@ -133,48 +134,77 @@ else
 	warn "missing /usr/share/a/config.toml"
 fi
 
-section "a@tty1 service"
-if [[ -f /usr/lib/systemd/system/a@.service ]]; then
-	ok "unit template /usr/lib/systemd/system/a@.service present"
+if [[ -x /usr/lib/a/a-session-guard ]]; then
+	ok "session guard present: /usr/lib/a/a-session-guard"
 else
-	fail "missing unit template /usr/lib/systemd/system/a@.service"
+	fail "missing executable: /usr/lib/a/a-session-guard (reinstall a-base)"
+fi
+if [[ -r /usr/lib/a/logind.sh ]]; then
+	ok "logind helper present: /usr/lib/a/logind.sh"
+else
+	fail "missing helper: /usr/lib/a/logind.sh (reinstall a-base)"
+fi
+if [[ -f /usr/lib/systemd/system-preset/90-a.preset ]] &&
+	grep -qE '^[[:space:]]*enable[[:space:]]+a@tty1\.service([[:space:]]|$)' /usr/lib/systemd/system-preset/90-a.preset; then
+	ok "systemd preset enables a@tty1.service"
+else
+	fail "missing/incomplete preset /usr/lib/systemd/system-preset/90-a.preset (reinstall a-base)"
 fi
 
+section "a@tty1 service"
+unit=/usr/lib/systemd/system/a@.service
+if [[ -f $unit ]]; then
+	ok "unit template $unit present"
+	if grep -qE '^[[:space:]]*ExecStart=.*--login' "$unit" &&
+		grep -qE '^[[:space:]]*ExecStart=.*--vt=%I' "$unit"; then
+		ok "a@.service uses the root getty login model (a --login --vt=%I)"
+	else
+		fail "a@.service does not run 'a --login --vt=%I' (old user-session unit? reinstall a-base)"
+	fi
+else
+	fail "missing unit template $unit"
+fi
+
+# The root getty service must not carry a non-root User= drop-in. An explicit
+# User=root is harmless; any other value breaks a@.service (the guard exits 78).
+dropin_file=
 dropin_user=
-for f in /etc/systemd/system/a@tty1.service.d/*.conf; do
+for f in /etc/systemd/system/a@*.service.d/*.conf; do
 	[[ -f $f ]] || continue
 	val=$(sed -n 's/^[[:space:]]*User[[:space:]]*=[[:space:]]*//p' "$f" | tail -n1 | tr -d '[:space:]')
-	[[ -n $val ]] && dropin_user=$val
+	[[ -n $val ]] || continue
+	dropin_file=$f
+	dropin_user=$val
 done
 if [[ -z $dropin_user ]]; then
-	fail "no User= drop-in for a@tty1.service (create /etc/systemd/system/a@tty1.service.d/10-user.conf)"
+	ok "no User= drop-in required (a@.service is a root getty replacement)"
 elif [[ $dropin_user == root ]]; then
-	fail "a@tty1.service is configured with User=root; a must run as an unprivileged user"
-elif have id && id "$dropin_user" >/dev/null 2>&1; then
-	ok "a@tty1.service runs as unprivileged user '$dropin_user'"
+	ok "explicit User=root drop-in is harmless ($dropin_file)"
 else
-	fail "a@tty1.service User='$dropin_user' does not exist"
+	fail "non-root User=$dropin_user in $dropin_file breaks a@.service; remove the User= setting, then run: systemctl daemon-reload && systemctl restart a@tty1.service"
 fi
 
-if have systemctl; then
+if [[ -d /run/systemd/system ]] && have systemctl; then
 	enabled_state=$(systemctl is-enabled a@tty1.service 2>&1) || true
 	if [[ $enabled_state == enabled* ]]; then
 		ok "a@tty1.service is enabled"
-	elif [[ $enabled_state == *"not been booted with systemd"* ]]; then
-		warn "systemd is not PID 1 here; cannot check enabled/active state"
 	else
-		warn "a@tty1.service is not enabled (state: ${enabled_state:-unknown})"
+		fail "a@tty1.service is not enabled (state: ${enabled_state:-unknown}); run: systemctl enable a@tty1.service"
 	fi
-	if [[ $enabled_state != *"not been booted with systemd"* ]]; then
-		active_state=$(systemctl is-active a@tty1.service 2>&1) || true
-		if [[ $active_state == active ]]; then
-			ok "a@tty1.service is active"
-		elif [[ $active_state == *"not been booted"* || $active_state == *"Failed to connect"* ]]; then
-			info "systemd is not running as PID 1 here; cannot check the active state"
-		else
-			info "a@tty1.service is not active right now (state: ${active_state:-unknown})"
-		fi
+	getty_state=$(systemctl is-enabled getty@tty1.service 2>&1) || true
+	if [[ $getty_state == enabled* ]]; then
+		fail "getty@tty1.service is enabled and conflicts with a@tty1.service; run: systemctl disable getty@tty1.service"
+	else
+		ok "getty@tty1.service is not enabled (state: ${getty_state:-unknown})"
 	fi
+	active_state=$(systemctl is-active a@tty1.service 2>&1) || true
+	if [[ $active_state == active ]]; then
+		ok "a@tty1.service is active"
+	else
+		info "a@tty1.service is not active right now (state: ${active_state:-unknown})"
+	fi
+elif have systemctl; then
+	warn "systemd is not PID 1 here; cannot check enabled/active state"
 else
 	warn "systemctl not available; service state checks skipped"
 fi
@@ -236,32 +266,34 @@ else
 fi
 
 section "Repository and keyring"
-if [[ -f /etc/pacman.d/distro.conf ]]; then
-	if grep -qE '^[[:space:]]*\[distro\][[:space:]]*$' /etc/pacman.d/distro.conf; then
-		ok "/etc/pacman.d/distro.conf defines [distro]"
+if [[ -f /etc/pacman.d/a.conf ]]; then
+	if grep -qE '^[[:space:]]*\[a\][[:space:]]*$' /etc/pacman.d/a.conf; then
+		ok "/etc/pacman.d/a.conf defines [a]"
 	else
-		fail "/etc/pacman.d/distro.conf has no [distro] section"
+		fail "/etc/pacman.d/a.conf has no [a] section"
 	fi
-	if grep -qE 'repo\.example\.invalid|example\.invalid' /etc/pacman.d/distro.conf; then
-		warn "/etc/pacman.d/distro.conf still contains the placeholder mirror URL"
+	if grep -qE 'example\.invalid' /etc/pacman.d/a.conf; then
+		warn "/etc/pacman.d/a.conf still contains the placeholder mirror URL"
 	fi
 else
-	fail "missing /etc/pacman.d/distro.conf"
+	fail "missing /etc/pacman.d/a.conf"
 fi
 if [[ -r /etc/pacman.conf ]] &&
-	{ grep -qE '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/distro\.conf' /etc/pacman.conf ||
-		grep -qE '^[[:space:]]*\[distro\][[:space:]]*$' /etc/pacman.conf; }; then
-	ok "/etc/pacman.conf enables the distro repository"
+	{ grep -qE '^[[:space:]]*Include[[:space:]]*=[[:space:]]*/etc/pacman\.d/a\.conf' /etc/pacman.conf ||
+		grep -qE '^[[:space:]]*\[a\][[:space:]]*$' /etc/pacman.conf; }; then
+	ok "/etc/pacman.conf enables the a repository"
 else
-	fail "/etc/pacman.conf does not include /etc/pacman.d/distro.conf"
+	fail "/etc/pacman.conf does not include /etc/pacman.d/a.conf"
 fi
-if have pacman-conf && pacman-conf --repo-list 2>/dev/null | grep -qx 'distro'; then
-	ok "pacman resolves repo 'distro'"
+if have pacman-conf && pacman-conf --repo-list 2>/dev/null | grep -qx 'a'; then
+	ok "pacman resolves repo 'a'"
 fi
-if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
-	ok "distro public keyring installed"
+if [[ -f /usr/share/pacman/keyrings/a.gpg ]]; then
+	ok "a public keyring installed (/usr/share/pacman/keyrings/a.gpg)"
+elif [[ -f /usr/share/a-keyring/NO-PUBLIC-KEY ]]; then
+	warn "a-keyring is a placeholder build (no public key installed)"
 else
-	warn "no keyring at /usr/share/pacman/keyrings/distro.gpg (distro-keyring placeholder build?)"
+	warn "no keyring at /usr/share/pacman/keyrings/a.gpg (install a-keyring)"
 fi
 
 section "Static hardware data"
@@ -282,14 +314,14 @@ else
 fi
 
 section "Live environment"
-if [[ -x /usr/local/bin/distro-offline-repo ]]; then
-	if /usr/local/bin/distro-offline-repo check >/dev/null 2>&1; then
+if [[ -x /usr/local/bin/a-offline-repo ]]; then
+	if /usr/local/bin/a-offline-repo check >/dev/null 2>&1; then
 		ok "offline install repository present and readable"
 	else
-		warn "distro-offline-repo check failed (offline installation unavailable)"
+		warn "a-offline-repo check failed (offline installation unavailable)"
 	fi
 else
-	info "not running the live ISO (no /usr/local/bin/distro-offline-repo)"
+	info "not running the live ISO (no /usr/local/bin/a-offline-repo)"
 fi
 
 printf '\nSummary: %d ok, %d warning(s), %d failure(s)\n' "$n_ok" "$n_warn" "$n_fail"

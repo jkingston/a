@@ -10,15 +10,15 @@
 #
 # Source path note: upstream source is the monorepo root, not this directory.
 # Running `makepkg` by hand only works after that tarball has been staged next
-# to a copy of this PKGBUILD. DISTRO_PKGVER / DISTRO_PKGREL override the
-# version and release (CI uses this).
+# to a copy of this PKGBUILD. A_PKGVER / A_PKGREL override the version and
+# release (CI uses this).
 
 pkgname=a
-pkgver=${DISTRO_PKGVER:-0.1.0}
-pkgrel=${DISTRO_PKGREL:-1}
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
 pkgdesc="DRM/KMS terminal emulator (a) and its control CLI (actl)"
 arch=('x86_64' 'aarch64')
-url="https://example.invalid/a"
+url="https://github.com/jkingston/a"
 # TODO: replace with the project's SPDX identifier once a LICENSE file lands.
 # Custom SPDX ref until the project LICENSE exists (see packaging/LICENSE-NOTE).
 license=('LicenseRef-a')
@@ -39,6 +39,7 @@ depends=(
   'xkeyboard-config'       # XKB keymap data
   'libx11'                 # Compose locale data for xkbcommon
   'pam'                    # lock-screen authentication
+  'util-linux'             # /bin/login for the root getty service
 )
 # zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the
 # distro zig lags behind. ncurses: tic(1) compiles xterm-a at package time.

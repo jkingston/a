@@ -1,9 +1,8 @@
-# distro-base systemd preset.
+# a-base systemd preset (installed as /usr/lib/systemd/system-preset/90-a.preset).
 #
 # Start the terminal on tty1 by default. a@tty1.service Conflicts= with
 # getty@tty1.service, so the getty is displaced when both are enabled.
 #
-# a@tty1.service deliberately has no embedded username: an unprivileged
-# User= drop-in must exist (written by distro-install). Without it,
-# a-session-guard fails closed and login remains available on tty2+.
+# a@tty1.service is a root getty replacement: `a --login` owns the VT and
+# spawns /bin/login on a PTY. It takes no User= drop-in.
 enable a@tty1.service

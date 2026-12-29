@@ -1,6 +1,6 @@
-# Live environment packages for the distro offline installer ISO.
+# Live environment packages for the a offline installer ISO.
 # Derived from archiso's releng packages.x86_64 and trimmed to what the live
-# environment and distro-install need. Every package here is installed into the
+# environment and a-install need. Every package here is installed into the
 # squashfs at build time; the *target* install closure is separate and lives in
 # the signed offline repository (see distro/ci/build-iso.sh).
 
@@ -28,7 +28,7 @@ linux-firmware-radeon
 linux-firmware-realtek
 linux-firmware-ti
 
-# --- storage / filesystem tools used by distro-install ---
+# --- storage / filesystem tools used by a-install ---
 gptfdisk
 dosfstools
 e2fsprogs
@@ -53,11 +53,12 @@ broadcom-wl-dkms
 dkms
 linux-headers
 
-# --- distro packages (built by build-repo.sh, resolved from the offline repo) ---
-distro-keyring
+# --- a packages (built by build-repo.sh, resolved from the offline repo) ---
+a-keyring
 a
-distro-base
-distro-themes
+a-base
+a-themes
+a-meta
 
 # --- live console quality of life ---
 nano

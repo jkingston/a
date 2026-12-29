@@ -1,4 +1,4 @@
-//! Command line front end for `appearance`.
+//! Command line front end for `a-appearance`.
 //!
 //! `run` is pure with respect to process globals: it receives the environment
 //! and the current time, returns captured stdout/stderr and an exit code, and
@@ -24,21 +24,21 @@ pub const version = version_mod.string;
 pub const Diagnostic = diag_mod.Diagnostic;
 
 pub const usage =
-    \\appearance — theme, appearance and colour-temperature helper for the distro
+    \\a-appearance — theme, appearance and colour-temperature helper for `a`
     \\
     \\Usage:
-    \\  appearance mode light|dark|auto|toggle [--no-reload] [--no-control] [--json]
-    \\  appearance family list [--json]
-    \\  appearance family set <family> [--no-reload] [--no-control] [--json]
-    \\  appearance temperature <K|neutral>
-    \\  appearance status [--json]
-    \\  appearance apply [--no-reload] [--no-control] [--json]
-    \\  appearance --help | --version
+    \\  a-appearance mode light|dark|auto|toggle [--no-reload] [--no-control] [--json]
+    \\  a-appearance family list [--json]
+    \\  a-appearance family set <family> [--no-reload] [--no-control] [--json]
+    \\  a-appearance temperature <K|neutral>
+    \\  a-appearance status [--json]
+    \\  a-appearance apply [--no-reload] [--no-control] [--json]
+    \\  a-appearance --help | --version
     \\
     \\State:
-    \\  desired   $XDG_CONFIG_HOME/distro/appearance.toml
-    \\  applied   $XDG_STATE_HOME/distro/appearance-state.toml
-    \\  themes    $XDG_DATA_HOME/distro/themes, then $XDG_DATA_DIRS/*/distro/themes
+    \\  desired   $XDG_CONFIG_HOME/a/appearance.toml
+    \\  applied   $XDG_STATE_HOME/a/appearance-state.toml
+    \\  themes    $XDG_DATA_HOME/a/catalog, then $XDG_DATA_DIRS/*/a/catalog
     \\
     \\Commands:
     \\  mode        Set the appearance mode. `auto` follows the local clock
@@ -62,8 +62,10 @@ pub const usage =
     \\
     \\Environment:
     \\  XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_DATA_DIRS, XDG_STATE_HOME, XDG_RUNTIME_DIR
-    \\  DISTRO_THEMES_DIR   dev override for the theme catalog + templates directory
-    \\  DISTRO_ACTL         path to the actl binary (default: search PATH)
+    \\  A_THEMES_DIR        dev override for the theme catalog + templates directory
+    \\                      (deprecated fallback: DISTRO_THEMES_DIR)
+    \\  A_ACTL              path to the actl binary (default: search PATH)
+    \\                      (deprecated fallback: DISTRO_ACTL)
     \\
 ;
 
@@ -165,7 +167,7 @@ fn saveDesired(a: std.mem.Allocator, io: Io, paths: *const env_mod.Paths, desire
     const cfg_path = try paths.configFile(a);
     const text = try state_mod.renderDesired(a, desired);
     fsutil.writeFileAtomic(io, cfg_path, text) catch |err| {
-        err_out.writer.print("appearance: cannot write {s}: {s}\n", .{ cfg_path, @errorName(err) }) catch {};
+        err_out.writer.print("a-appearance: cannot write {s}: {s}\n", .{ cfg_path, @errorName(err) }) catch {};
         return false;
     };
     _ = out;
@@ -188,7 +190,7 @@ pub fn run(
 
     const parsed = try parseArgs(a, args);
     if (parsed.error_message) |msg| {
-        try err.writer.print("appearance: {s}\n\n{s}", .{ msg, usage });
+        try err.writer.print("a-appearance: {s}\n\n{s}", .{ msg, usage });
         return finish(2, &out, &err);
     }
 
@@ -210,7 +212,7 @@ pub fn run(
         return finish(0, &out, &err);
     }
     if (want_version) {
-        try out.writer.print("appearance {s}\n", .{version});
+        try out.writer.print("a-appearance {s}\n", .{version});
         return finish(0, &out, &err);
     }
     if (pos_list.items.len == 0) {
@@ -222,7 +224,7 @@ pub fn run(
     const paths_result = env_mod.Paths.fromEnv(a, env);
     var paths = paths_result catch |e| switch (e) {
         error.MissingHome => {
-            try err.writer.writeAll("appearance: HOME is unset and the XDG base directories are not all set\n");
+            try err.writer.writeAll("a-appearance: HOME is unset and the XDG base directories are not all set\n");
             return finish(1, &out, &err);
         },
         error.OutOfMemory => return error.OutOfMemory,
@@ -249,7 +251,7 @@ pub fn run(
             desired.mode = state_mod.Mode.toggledEffective(current_effective);
         } else {
             desired.mode = state_mod.Mode.parse(arg) orelse {
-                try err.writer.print("appearance: invalid mode '{s}' (expected light, dark, auto or toggle)\n", .{arg});
+                try err.writer.print("a-appearance: invalid mode '{s}' (expected light, dark, auto or toggle)\n", .{arg});
                 return finish(2, &out, &err);
             };
         }
@@ -291,17 +293,17 @@ pub fn run(
         return applyAndPrint(a, io, env, &paths, loaded.desired, parsed.flags, now_secs, &out, &err);
     }
 
-    try err.writer.print("appearance: unknown command '{s}'\n\n{s}", .{ cmd, usage });
+    try err.writer.print("a-appearance: unknown command '{s}'\n\n{s}", .{ cmd, usage });
     return finish(2, &out, &err);
 }
 
 fn usageError(out: *Io.Writer.Allocating, err: *Io.Writer.Allocating) !Outcome {
-    try err.writer.print("appearance: invalid arguments\n\n{s}", .{usage});
+    try err.writer.print("a-appearance: invalid arguments\n\n{s}", .{usage});
     return finish(2, out, err);
 }
 
 fn reportDiag(out: *Io.Writer.Allocating, err: *Io.Writer.Allocating, diag: *const Diagnostic) !Outcome {
-    try err.writer.print("appearance: {s}\n", .{diag.message()});
+    try err.writer.print("a-appearance: {s}\n", .{diag.message()});
     return finish(1, out, err);
 }
 
@@ -351,7 +353,7 @@ fn writeApplyHuman(w: *Io.Writer, r: *const compile_mod.ApplyReport) !void {
         try w.print("  {s:<10} {s} {s} ({d} bytes)\n", .{ f.id, f.abs_path, actionLabel(f.changed, f.bytes), f.bytes });
     }
     if (r.btop_conf) |b| {
-        try w.print("  {s:<10} {s} {s} (color_theme = \"distro-{s}\")\n", .{ "btop.conf", b.abs_path, actionLabel(b.changed, b.bytes), r.theme_id });
+        try w.print("  {s:<10} {s} {s} (color_theme = \"a-{s}\")\n", .{ "btop.conf", b.abs_path, actionLabel(b.changed, b.bytes), r.theme_id });
     }
     if (r.shell_theme) |f| {
         try w.print("  {s:<10} {s} {s} ({d} bytes)\n", .{ f.id, f.abs_path, actionLabel(f.changed, f.bytes), f.bytes });
@@ -479,7 +481,7 @@ fn writeApplyJson(w: *Io.Writer, r: *const compile_mod.ApplyReport) !void {
 // ---------------------------------------------------------------------------
 
 fn printCatalogDiagnostics(w: *Io.Writer, diagnostics: []const []const u8) !void {
-    for (diagnostics) |d| try w.print("appearance: warning: {s}\n", .{d});
+    for (diagnostics) |d| try w.print("a-appearance: warning: {s}\n", .{d});
 }
 
 fn familyList(
@@ -495,7 +497,7 @@ fn familyList(
     var catalog = catalog_mod.Catalog.load(a, io, paths) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try err.writer.print("appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
+            try err.writer.print("a-appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
             return finish(1, out, err);
         },
     };
@@ -573,7 +575,7 @@ fn familySet(
     err: *Io.Writer.Allocating,
 ) !Outcome {
     if (!theme_mod.isSlug(family)) {
-        try err.writer.print("appearance: invalid family name '{s}'\n", .{family});
+        try err.writer.print("a-appearance: invalid family name '{s}'\n", .{family});
         return finish(2, out, err);
     }
     var diag: Diagnostic = .{};
@@ -585,14 +587,14 @@ fn familySet(
     var catalog = catalog_mod.Catalog.load(a, io, paths) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try err.writer.print("appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
+            try err.writer.print("a-appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
             return finish(1, out, err);
         },
     };
     defer catalog.deinit();
     try printCatalogDiagnostics(&err.writer, catalog.diagnostics);
     if (!catalog.hasFamily(family)) {
-        try err.writer.print("appearance: unknown family '{s}' (available:", .{family});
+        try err.writer.print("a-appearance: unknown family '{s}' (available:", .{family});
         if (catalog.families.len == 0) {
             try err.writer.writeAll(" none");
         } else {
@@ -622,7 +624,7 @@ fn setTemperature(
     err: *Io.Writer.Allocating,
 ) !Outcome {
     const kelvin = state_mod.parseTemperature(arg) orelse {
-        try err.writer.print("appearance: invalid temperature '{s}' (expected 1000-10000, optional K suffix, or 'neutral')\n", .{arg});
+        try err.writer.print("a-appearance: invalid temperature '{s}' (expected 1000-10000, optional K suffix, or 'neutral')\n", .{arg});
         return finish(2, out, err);
     };
     var diag: Diagnostic = .{};
@@ -703,7 +705,7 @@ fn status(
     var catalog = catalog_mod.Catalog.load(a, io, paths) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            try err.writer.print("appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
+            try err.writer.print("a-appearance: cannot load theme catalog: {s}\n", .{@errorName(e)});
             return finish(1, out, err);
         },
     };
@@ -787,7 +789,7 @@ fn status(
                         }
                     }
                 } else |_| {
-                    try err.writer.print("appearance: warning: template manifest {s}: {s}\n", .{ manifest_path, local.message() });
+                    try err.writer.print("a-appearance: warning: template manifest {s}: {s}\n", .{ manifest_path, local.message() });
                 }
             }
         }

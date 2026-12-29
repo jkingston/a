@@ -7,12 +7,12 @@ pub fn main(init: std.process.Init) u8 {
     const arena = init.arena.allocator();
 
     const raw_args = init.minimal.args.toSlice(arena) catch {
-        Io.File.stderr().writeStreamingAll(io, "appearance: cannot read arguments\n") catch {};
+        Io.File.stderr().writeStreamingAll(io, "a-appearance: cannot read arguments\n") catch {};
         return 1;
     };
     var args: std.ArrayList([]const u8) = .empty;
     for (raw_args) |arg| args.append(arena, arg) catch {
-        Io.File.stderr().writeStreamingAll(io, "appearance: out of memory\n") catch {};
+        Io.File.stderr().writeStreamingAll(io, "a-appearance: out of memory\n") catch {};
         return 1;
     };
 
@@ -21,7 +21,7 @@ pub fn main(init: std.process.Init) u8 {
 
     const outcome = appearance.cli.run(arena, io, env, args.items, now_secs) catch |err| {
         var buf: [256]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "appearance: {s}\n", .{@errorName(err)}) catch "appearance: error\n";
+        const msg = std.fmt.bufPrint(&buf, "a-appearance: {s}\n", .{@errorName(err)}) catch "a-appearance: error\n";
         Io.File.stderr().writeStreamingAll(io, msg) catch {};
         return 1;
     };

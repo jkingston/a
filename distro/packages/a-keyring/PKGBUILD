@@ -1,45 +1,48 @@
-# Maintainer: distro maintainers
+# Maintainer: a maintainers
 #
-# Installs the distro repository public key in the layout understood by
-# pacman-key(8) / pacman-key --populate distro. Built by
-# distro/ci/build-repo.sh, which stages:
+# Installs the a repository public key in the layout understood by
+# pacman-key(8) / pacman-key --populate a. Built by distro/ci/build-repo.sh,
+# which stages:
 #
-#   distro-keyring-${pkgver}.tar.gz
-#     distro-keyring-${pkgver}/README
-#     distro-keyring-${pkgver}/distro-pubkey.asc   (optional; public key only)
+#   a-keyring-${pkgver}.tar.gz
+#     a-keyring-${pkgver}/README
+#     a-keyring-${pkgver}/a-pubkey.asc   (optional; public key only)
 #
 # No private key ever belongs in this package or in the repository. When no
 # public key is staged the package still builds (for bootstrap/dev) but only
 # installs README and a NO-PUBLIC-KEY marker; it does not provide a keyring.
+# A_PKGVER / A_PKGREL override the version and release (CI uses this).
 
-pkgname=distro-keyring
-pkgver=${DISTRO_PKGVER:-0.1.0}
-pkgrel=${DISTRO_PKGREL:-1}
-pkgdesc="Public keyring for the distro package repository"
+pkgname=a-keyring
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
+pkgdesc="Public keyring for the a package repository"
 arch=('any')
-url="https://example.invalid/distro"
-license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
-depends=('pacman')
+url="https://github.com/jkingston/a"
+# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+license=('LicenseRef-a')
+depends=('pacman' 'gnupg')  # pacman-key(8) calls gpg at runtime
 makedepends=('gnupg')
-source=("distro-keyring-${pkgver}.tar.gz")
+source=("a-keyring-${pkgver}.tar.gz")
 sha256sums=('SKIP')
+install=a-keyring.install
 
-_keyname='distro'
+_keyname='a'
 
 package() {
-  cd "${srcdir}/distro-keyring-${pkgver}" || return 1
+  cd "${srcdir}/a-keyring-${pkgver}" || return 1
 
-  install -Dm644 README "${pkgdir}/usr/share/distro-keyring/README"
-  install -Dm644 README "${pkgdir}/usr/share/licenses/distro-keyring/README"
+  install -Dm644 README "${pkgdir}/usr/share/a-keyring/README"
+  install -Dm644 README "${pkgdir}/usr/share/licenses/a-keyring/README"
 
-  if [[ ! -f distro-pubkey.asc ]]; then
-    warning "no public key staged (set DISTRO_PUBKEY_FILE or DISTRO_SIGN_KEY);"
-    warning "installing distro-keyring without a keyring (placeholder only)"
+  if [[ ! -f a-pubkey.asc ]]; then
+    warning "no public key staged (set A_PUBKEY_FILE or A_SIGN_KEY);"
+    warning "installing a-keyring without a keyring (placeholder only)"
     printf '%s\n' \
       "No public key was staged when this package was built." \
-      "Rebuild with DISTRO_PUBKEY_FILE=/path/to/distro-pubkey.asc or DISTRO_SIGN_KEY=<gpg key id>." \
-      >"${pkgdir}/usr/share/distro-keyring/NO-PUBLIC-KEY"
-    chmod 644 "${pkgdir}/usr/share/distro-keyring/NO-PUBLIC-KEY"
+      "Rebuild with A_PUBKEY_FILE=/path/to/a-pubkey.asc or A_SIGN_KEY=<gpg key id>." \
+      >"${pkgdir}/usr/share/a-keyring/NO-PUBLIC-KEY"
+    chmod 644 "${pkgdir}/usr/share/a-keyring/NO-PUBLIC-KEY"
     return 0
   fi
 
@@ -48,7 +51,7 @@ package() {
   # Work in a throwaway GnuPG home; never touch the caller's keyring.
   local gnupg="${srcdir}/gnupg-keyring-build"
   install -d -m700 "${gnupg}"
-  gpg --batch --quiet --homedir "${gnupg}" --import distro-pubkey.asc
+  gpg --batch --quiet --homedir "${gnupg}" --import a-pubkey.asc
 
   # Primary key fingerprints of the staged public key(s).
   local -a fprs=()
@@ -57,11 +60,11 @@ package() {
       --list-keys | awk -F: '$1 == "fpr" { print $10 }'
   )
   if (( ${#fprs[@]} == 0 )); then
-    error "could not extract a primary key fingerprint from distro-pubkey.asc"
+    error "could not extract a primary key fingerprint from a-pubkey.asc"
     return 1
   fi
 
-  # Binary keyring accepted by pacman-key --populate.
+  # Binary keyring accepted by pacman-key --populate a.
   gpg --batch --quiet --homedir "${gnupg}" --export "${fprs[@]}" \
     >"${pkgdir}/usr/share/pacman/keyrings/${_keyname}.gpg"
 
@@ -76,6 +79,6 @@ package() {
     "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-trusted" \
     "${pkgdir}/usr/share/pacman/keyrings/${_keyname}-revoked"
 
-  printf '%s\n' "${fprs[0]}" >"${pkgdir}/usr/share/distro-keyring/fingerprint"
-  chmod 644 "${pkgdir}/usr/share/distro-keyring/fingerprint"
+  printf '%s\n' "${fprs[0]}" >"${pkgdir}/usr/share/a-keyring/fingerprint"
+  chmod 644 "${pkgdir}/usr/share/a-keyring/fingerprint"
 }

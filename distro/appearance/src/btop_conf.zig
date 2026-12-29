@@ -64,7 +64,7 @@ pub fn setColorTheme(allocator: std.mem.Allocator, existing: ?[]const u8, theme_
 
     const old = existing orelse {
         const text = try std.fmt.allocPrint(allocator,
-            \\# Minimal btop.conf written by distro-appearance; btop fills in defaults
+            \\# Minimal btop.conf written by a-appearance; btop fills in defaults
             \\# for missing keys on startup. Other settings can be added freely.
             \\{s}
             \\
@@ -107,11 +107,11 @@ test "missing btop.conf yields a minimal config selecting the theme" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const upd = try setColorTheme(a, null, "distro-catppuccin-mocha");
+    const upd = try setColorTheme(a, null, "a-catppuccin-mocha");
     try std.testing.expect(upd.changed);
-    try std.testing.expect(std.mem.indexOf(u8, upd.text, "color_theme = \"distro-catppuccin-mocha\"\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upd.text, "color_theme = \"a-catppuccin-mocha\"\n") != null);
     // Must parse back to the same active value.
-    const again = try setColorTheme(a, upd.text, "distro-catppuccin-mocha");
+    const again = try setColorTheme(a, upd.text, "a-catppuccin-mocha");
     try std.testing.expect(!again.changed);
     try std.testing.expectEqualStrings(upd.text, again.text);
 }
@@ -128,11 +128,11 @@ test "existing btop.conf keeps comments, keys, ordering and line endings" {
         \\update_ms = 1000
         \\
     ;
-    const upd = try setColorTheme(a, existing, "distro-catppuccin-latte");
+    const upd = try setColorTheme(a, existing, "a-catppuccin-latte");
     try std.testing.expect(upd.changed);
     const expected =
         \\# btop config
-        \\color_theme = "distro-catppuccin-latte"
+        \\color_theme = "a-catppuccin-latte"
         \\proc_sorting = "cpu lazy"
         \\# a comment with color_theme = "nope"
         \\update_ms = 1000
@@ -141,7 +141,7 @@ test "existing btop.conf keeps comments, keys, ordering and line endings" {
     try std.testing.expectEqualStrings(expected, upd.text);
 
     // Idempotent: same theme -> unchanged, byte-identical.
-    const again = try setColorTheme(a, upd.text, "distro-catppuccin-latte");
+    const again = try setColorTheme(a, upd.text, "a-catppuccin-latte");
     try std.testing.expect(!again.changed);
     try std.testing.expectEqualStrings(expected, again.text);
 }
@@ -154,12 +154,12 @@ test "commented color_theme is left alone and an active line is appended" {
         \\#color_theme = "Default"
         \\update_ms = 2000
     ; // no trailing newline on purpose
-    const upd = try setColorTheme(a, existing, "distro-catppuccin-mocha");
+    const upd = try setColorTheme(a, existing, "a-catppuccin-mocha");
     try std.testing.expect(upd.changed);
     const expected =
         \\#color_theme = "Default"
         \\update_ms = 2000
-        \\color_theme = "distro-catppuccin-mocha"
+        \\color_theme = "a-catppuccin-mocha"
         \\
     ;
     try std.testing.expectEqualStrings(expected, upd.text);
@@ -172,14 +172,14 @@ test "CRLF, indentation, multiple assignments and invalid names" {
     defer arena.deinit();
     const a = arena.allocator();
     const existing = "  color_theme = \"Old\"\r\nother = 1\r\ncolor_theme=\"Older\"";
-    const upd = try setColorTheme(a, existing, "distro-x");
+    const upd = try setColorTheme(a, existing, "a-x");
     try std.testing.expect(upd.changed);
-    const expected = "color_theme = \"distro-x\"\r\nother = 1\r\ncolor_theme = \"distro-x\"";
+    const expected = "color_theme = \"a-x\"\r\nother = 1\r\ncolor_theme = \"a-x\"";
     try std.testing.expectEqualStrings(expected, upd.text);
 
     // Empty existing file: just the line.
-    const empty = try setColorTheme(a, "", "distro-x");
-    try std.testing.expectEqualStrings("color_theme = \"distro-x\"\n", empty.text);
+    const empty = try setColorTheme(a, "", "a-x");
+    try std.testing.expectEqualStrings("color_theme = \"a-x\"\n", empty.text);
     try std.testing.expect(empty.changed);
 
     try std.testing.expectError(error.InvalidThemeName, setColorTheme(a, existing, "bad\"name"));

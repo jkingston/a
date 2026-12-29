@@ -1,0 +1,38 @@
+# Populate the pacman keyring with the a repository key when this package
+# actually ships one. Placeholder builds (no staged public key) print a short
+# notice and leave the existing keyring untouched.
+
+_a_keyring_populate() {
+	local keyring=/usr/share/pacman/keyrings/a.gpg
+
+	if [[ ! -s $keyring ]]; then
+		printf '%s\n' \
+			"a-keyring: no public key installed (placeholder package); skipping pacman-key --populate a"
+		return 0
+	fi
+	if ! command -v pacman-key >/dev/null 2>&1; then
+		printf '%s\n' \
+			"a-keyring: pacman-key not found; skipping keyring population (run: pacman-key --populate a)"
+		return 0
+	fi
+	if [[ ! -d /etc/pacman.d/gnupg ]]; then
+		printf '%s\n' \
+			"a-keyring: /etc/pacman.d/gnupg is missing; run pacman-key --init, then pacman-key --populate a"
+		return 0
+	fi
+	if pacman-key --populate a >/dev/null 2>&1; then
+		printf '%s\n' "a-keyring: populated pacman keyring for repository 'a'"
+	else
+		printf '%s\n' \
+			"a-keyring: pacman-key --populate a failed; run it manually to see details"
+	fi
+	return 0
+}
+
+post_install() {
+	_a_keyring_populate
+}
+
+post_upgrade() {
+	_a_keyring_populate
+}

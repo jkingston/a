@@ -27,7 +27,7 @@ pub const Template = struct {
 
 pub const Btop = struct {
     conf: []const u8 = "btop/btop.conf",
-    color_theme: []const u8 = "distro-{id}",
+    color_theme: []const u8 = "a-{id}",
 };
 
 /// Preferred apply order; extra template ids follow sorted by name.
@@ -288,7 +288,7 @@ pub const Manifest = struct {
 
         m.btop = .{
             .conf = if (doc.contains("btop.conf")) m.btop.conf else try a.dupe(u8, "btop/btop.conf"),
-            .color_theme = if (doc.contains("btop.color_theme")) m.btop.color_theme else try a.dupe(u8, "distro-{id}"),
+            .color_theme = if (doc.contains("btop.color_theme")) m.btop.color_theme else try a.dupe(u8, "a-{id}"),
         };
         m.hooks = hooks;
         m.templates = try ordered.toOwnedSlice(a);
@@ -394,7 +394,7 @@ const sample_manifest =
     \\
     \\[btop]
     \\conf = "btop/btop.conf"
-    \\color_theme = "distro-{id}"
+    \\color_theme = "a-{id}"
     \\
     \\[hooks.tmux]
     \\argv = ["tmux", "source-file", "{target}"]
@@ -404,17 +404,17 @@ const sample_manifest =
     \\argv = ["pkill", "-USR2", "-x", "btop"]
     \\
     \\[templates.nvim]
-    \\source = "nvim/distro.vim.tmpl"
-    \\target = "nvim/colors/distro.vim"
+    \\source = "nvim/a.vim.tmpl"
+    \\target = "nvim/colors/a.vim"
     \\
     \\[templates.tmux]
-    \\source = "tmux/distro-theme.conf.tmpl"
-    \\target = "tmux/distro-theme.conf"
+    \\source = "tmux/a-theme.conf.tmpl"
+    \\target = "tmux/a-theme.conf"
     \\reload = "tmux"
     \\
     \\[templates.btop]
-    \\source = "btop/distro.theme.tmpl"
-    \\target = "btop/themes/distro-{id}.theme"
+    \\source = "btop/a.theme.tmpl"
+    \\target = "btop/themes/a-{id}.theme"
     \\reload = "btop"
     \\
     \\[templates.zzz-extra]
@@ -439,7 +439,7 @@ test "manifest parses templates in fixed order with hooks and btop settings" {
     try std.testing.expectEqualStrings("", m.templates[2].reload);
     try std.testing.expectEqualStrings("tmux", m.templates[0].reload);
     try std.testing.expectEqualStrings("btop/btop.conf", m.btop.conf);
-    try std.testing.expectEqualStrings("distro-{id}", m.btop.color_theme);
+    try std.testing.expectEqualStrings("a-{id}", m.btop.color_theme);
 
     const tmux_hook = m.hook("tmux").?;
     try std.testing.expectEqual(@as(usize, 3), tmux_hook.argv.len);
@@ -457,7 +457,7 @@ test "manifest defaults and empty template list" {
     var m = try Manifest.parse(std.testing.allocator, "schema = 1\n", &diag);
     defer m.deinit();
     try std.testing.expectEqualStrings("btop/btop.conf", m.btop.conf);
-    try std.testing.expectEqualStrings("distro-{id}", m.btop.color_theme);
+    try std.testing.expectEqualStrings("a-{id}", m.btop.color_theme);
     try std.testing.expectEqual(@as(usize, 0), m.templates.len);
     try std.testing.expectEqual(@as(usize, 0), m.hooks.len);
 }
@@ -507,9 +507,9 @@ test "expand substitutes variables and reports unknown or unclosed ones" {
         .{ .name = "config", .value = "/home/u/.config" },
         .{ .name = "id", .value = "catppuccin-mocha" },
     };
-    const out = try expand(a, "{config}/btop/themes/distro-{id}.theme", &vars, null);
+    const out = try expand(a, "{config}/btop/themes/a-{id}.theme", &vars, null);
     defer a.free(out);
-    try std.testing.expectEqualStrings("/home/u/.config/btop/themes/distro-catppuccin-mocha.theme", out);
+    try std.testing.expectEqualStrings("/home/u/.config/btop/themes/a-catppuccin-mocha.theme", out);
 }
 
 test "expand edge cases" {
@@ -517,9 +517,9 @@ test "expand edge cases" {
     const vars = [_]Var{.{ .name = "id", .value = "x" }};
     {
         // Repeated variables and literal '-' / '.' text.
-        const out = try expand(a, "distro-{id}-{id}.theme", &vars, null);
+        const out = try expand(a, "a-{id}-{id}.theme", &vars, null);
         defer a.free(out);
-        try std.testing.expectEqualStrings("distro-x-x.theme", out);
+        try std.testing.expectEqualStrings("a-x-x.theme", out);
     }
     {
         var d: ExpandDiagnostic = .{};
@@ -535,8 +535,8 @@ test "expand edge cases" {
 }
 
 test "isSafeRelative" {
-    try std.testing.expect(isSafeRelative("tmux/distro-theme.conf"));
-    try std.testing.expect(isSafeRelative("btop/themes/distro-catppuccin-mocha.theme"));
+    try std.testing.expect(isSafeRelative("tmux/a-theme.conf"));
+    try std.testing.expect(isSafeRelative("btop/themes/a-catppuccin-mocha.theme"));
     try std.testing.expect(!isSafeRelative(""));
     try std.testing.expect(!isSafeRelative("/etc/passwd"));
     try std.testing.expect(!isSafeRelative("../x"));

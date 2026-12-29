@@ -2,7 +2,7 @@
 //!
 //! Roots are scanned in order (user data home, then system data dirs). The
 //! first layer defining a `meta.id` wins, so dropping a file with the same id
-//! into `$XDG_DATA_HOME/distro/themes/<family>/` overrides that system theme.
+//! into `$XDG_DATA_HOME/a/catalog/<family>/` overrides that system theme.
 
 const std = @import("std");
 const Io = std.Io;
@@ -311,24 +311,24 @@ test "catalog resolves system themes and applies user override by id" {
     defer a.free(sys_share);
     const data_home = try std.fs.path.join(a, &.{ base, "home/.local/share" });
     defer a.free(data_home);
-    const empty_templates_dir = try std.fs.path.join(a, &.{ base, "sys/distro/themes/templates" });
+    const empty_templates_dir = try std.fs.path.join(a, &.{ base, "sys/a/catalog/templates" });
     defer a.free(empty_templates_dir);
 
-    try tmp.dir.createDirPath(io, "sys/distro/themes/catppuccin");
-    try tmp.dir.createDirPath(io, "sys/distro/themes/templates");
-    try tmp.dir.createDirPath(io, "home/.local/share/distro/themes/catppuccin");
+    try tmp.dir.createDirPath(io, "sys/a/catalog/catppuccin");
+    try tmp.dir.createDirPath(io, "sys/a/catalog/templates");
+    try tmp.dir.createDirPath(io, "home/.local/share/a/catalog/catppuccin");
 
     // The manifest and notes inside templates/ must never be catalogued.
-    try tmp.dir.writeFile(io, .{ .sub_path = "sys/distro/themes/templates/manifest.toml", .data = "schema = 1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/a/catalog/templates/manifest.toml", .data = "schema = 1\n" });
 
     const sys_dark = try testThemeSource(a, "catppuccin-mocha", "catppuccin", "dark", "#cba6f7");
     defer a.free(sys_dark);
     const sys_light = try testThemeSource(a, "catppuccin-latte", "catppuccin", "light", "#8839ef");
     defer a.free(sys_light);
-    const sys_text = try std.fs.path.join(a, &.{ sys_share, "distro/themes/catppuccin/mocha.toml" });
+    const sys_text = try std.fs.path.join(a, &.{ sys_share, "a/catalog/catppuccin/mocha.toml" });
     defer a.free(sys_text);
-    try tmp.dir.writeFile(io, .{ .sub_path = "sys/distro/themes/catppuccin/mocha.toml", .data = sys_dark });
-    try tmp.dir.writeFile(io, .{ .sub_path = "sys/distro/themes/catppuccin/latte.toml", .data = sys_light });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/a/catalog/catppuccin/mocha.toml", .data = sys_dark });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sys/a/catalog/catppuccin/latte.toml", .data = sys_light });
 
     const pairs = [_]env_mod.Env.Entry{
         .{ .key = "HOME", .value = base },
@@ -360,7 +360,7 @@ test "catalog resolves system themes and applies user override by id" {
     // User override: same id, same family, different accent, in the user layer.
     const user_dark = try testThemeSource(a, "catppuccin-mocha", "catppuccin", "dark", "#ff00aa");
     defer a.free(user_dark);
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.local/share/distro/themes/catppuccin/mocha.toml", .data = user_dark });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.local/share/a/catalog/catppuccin/mocha.toml", .data = user_dark });
 
     var cat = try Catalog.load(a, io, &paths);
     defer cat.deinit();
@@ -408,7 +408,7 @@ test "catalog reports malformed files, family mismatches and same-layer duplicat
 
     var paths = try env_mod.Paths.fromEnv(a, env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
         .{ .key = "HOME", .value = base },
-        .{ .key = "DISTRO_THEMES_DIR", .value = themes_root },
+        .{ .key = "A_THEMES_DIR", .value = themes_root },
     }));
     defer paths.deinit();
 

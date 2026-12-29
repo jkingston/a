@@ -1,6 +1,6 @@
-//! appearance — theme catalog, template compiler and appearance broker helper
-//! for the `a` distro layer. See distro/themes/NOTES.md for the operator
-//! guide and distro/themes/schema.md for the theme/template contract.
+//! a-appearance — theme catalog, template compiler and appearance broker helper
+//! for the `a` console. See distro/themes/NOTES.md for the operator guide and
+//! distro/themes/schema.md for the theme/template contract.
 
 pub const version = @import("version.zig").string;
 

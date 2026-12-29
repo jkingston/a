@@ -1,34 +1,35 @@
-# Maintainer: distro maintainers
+# Maintainer: a maintainers
 #
 # Theme catalog, appearance templates and the appearance CLI. Built by
 # distro/ci/build-repo.sh, which stages:
 #
-#   distro-themes-${pkgver}.tar.gz
-#     distro-themes-${pkgver}/themes/     copy of distro/themes/
-#     distro-themes-${pkgver}/appearance/ copy of distro/appearance/
-#     distro-themes-${pkgver}/packaging/  sibling files of this PKGBUILD
+#   a-themes-${pkgver}.tar.gz
+#     a-themes-${pkgver}/themes/     copy of distro/themes/
+#     a-themes-${pkgver}/appearance/ copy of distro/appearance/
+#     a-themes-${pkgver}/packaging/  sibling files of this PKGBUILD
 #
-# The theme catalog and the appearance CLI are owned by the theme/appearance
-# agent (distro/themes/, distro/appearance/). This PKGBUILD only packages them:
-#   - semantic catalog    -> /usr/share/distro/themes/
+# This PKGBUILD only packages the theme/appearance work:
+#   - semantic catalog    -> /usr/share/a/catalog/
 #   - flat shell themes   -> /usr/share/a/themes/ (generated at build time)
-#   - appearance build    -> /usr/bin/distro-appearance (+ /usr/bin/appearance)
+#   - appearance build    -> /usr/bin/a-appearance
+# A_PKGVER / A_PKGREL override the version and release (CI uses this).
 
-pkgname=distro-themes
-pkgver=${DISTRO_PKGVER:-0.1.0}
-pkgrel=${DISTRO_PKGREL:-1}
-pkgdesc="Theme catalog, semantic light/dark appearance templates and appearance broker for the distro"
+pkgname=a-themes
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
+pkgdesc="Theme catalog, semantic light/dark appearance templates and appearance broker for a"
 arch=('x86_64' 'aarch64')
-url="https://example.invalid/distro"
-license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
-depends=('a' 'distro-base')
+url="https://github.com/jkingston/a"
+# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+license=('LicenseRef-a')
+depends=('a' 'a-base')
 makedepends=('zig' 'mise')
 optdepends=(
   'tmux: tmux theme template target'
   'btop: btop theme template target'
   'neovim: nvim colorscheme template target'
 )
-source=("distro-themes-${pkgver}.tar.gz")
+source=("a-themes-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 _zig() {
@@ -51,19 +52,21 @@ _zig() {
 }
 
 build() {
-  cd "${srcdir}/distro-themes-${pkgver}" || return 1
+  cd "${srcdir}/a-themes-${pkgver}" || return 1
   export ZIG_GLOBAL_CACHE_DIR="${srcdir}/zig-global-cache"
   export ZIG_LOCAL_CACHE_DIR="${srcdir}/zig-local-cache"
 
+  # The appearance binary keeps its build-time name `appearance`; the package
+  # installs it as /usr/bin/a-appearance only.
   (cd appearance && _zig build -Doptimize=ReleaseSafe --prefix "${srcdir}/appearance-out")
 
   # Compile flat shell themes for every catalog theme into a throwaway XDG
-  # root so `a` can list/load them before the user has ever run appearance.
+  # root so `a` can list/load them before the user has ever run a-appearance.
   local genroot="${srcdir}/gen"
   rm -rf -- "${genroot}"
   mkdir -p "${genroot}/config" "${genroot}/data" "${genroot}/state" "${genroot}/cache" "${genroot}/run"
   chmod 700 "${genroot}/run"
-  local themes_root="${srcdir}/distro-themes-${pkgver}/themes"
+  local themes_root="${srcdir}/a-themes-${pkgver}/themes"
   local -a families=()
   local famdir family scheme
   for famdir in "${themes_root}"/*/; do
@@ -83,6 +86,7 @@ build() {
         XDG_CACHE_HOME="${genroot}/cache" \
         XDG_RUNTIME_DIR="${genroot}/run" \
         XDG_DATA_DIRS="/usr/share" \
+        A_THEMES_DIR="${themes_root}" \
         DISTRO_THEMES_DIR="${themes_root}" \
         "${srcdir}/appearance-out/bin/appearance" mode "${scheme}" --no-reload --no-control >/dev/null
       env -i HOME="${genroot}" \
@@ -92,6 +96,7 @@ build() {
         XDG_CACHE_HOME="${genroot}/cache" \
         XDG_RUNTIME_DIR="${genroot}/run" \
         XDG_DATA_DIRS="/usr/share" \
+        A_THEMES_DIR="${themes_root}" \
         DISTRO_THEMES_DIR="${themes_root}" \
         "${srcdir}/appearance-out/bin/appearance" family set "${family}" --no-reload --no-control >/dev/null
     done
@@ -103,12 +108,12 @@ build() {
 }
 
 package() {
-  cd "${srcdir}/distro-themes-${pkgver}" || return 1
+  cd "${srcdir}/a-themes-${pkgver}" || return 1
 
-  # Semantic catalog + templates (read by distro-appearance).
-  install -d "${pkgdir}/usr/share/distro/themes"
+  # Semantic catalog + templates (read by a-appearance).
+  install -d "${pkgdir}/usr/share/a/catalog"
   if [[ -d themes ]]; then
-    cp -a themes/. "${pkgdir}/usr/share/distro/themes/"
+    cp -a themes/. "${pkgdir}/usr/share/a/catalog/"
   else
     error "no themes/ directory in source tarball"
     return 1
@@ -123,11 +128,10 @@ package() {
   done
 
   install -Dm755 "${srcdir}/appearance-out/bin/appearance" \
-    "${pkgdir}/usr/bin/distro-appearance"
-  ln -s distro-appearance "${pkgdir}/usr/bin/appearance"
+    "${pkgdir}/usr/bin/a-appearance"
 
   install -Dm644 packaging/README.md \
-    "${pkgdir}/usr/share/doc/distro-themes/README.md"
+    "${pkgdir}/usr/share/doc/a-themes/README.md"
   install -Dm644 packaging/README.md \
-    "${pkgdir}/usr/share/licenses/distro-themes/README.md"
+    "${pkgdir}/usr/share/licenses/a-themes/README.md"
 }

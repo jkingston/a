@@ -1,5 +1,5 @@
-//! Desired state (`$XDG_CONFIG_HOME/distro/appearance.toml`) and applied
-//! state (`$XDG_STATE_HOME/distro/appearance-state.toml`).
+//! Desired state (`$XDG_CONFIG_HOME/a/appearance.toml`) and applied
+//! state (`$XDG_STATE_HOME/a/appearance-state.toml`).
 
 const std = @import("std");
 const diag_mod = @import("diag.zig");
@@ -154,8 +154,8 @@ pub fn parseDesired(allocator: std.mem.Allocator, text: []const u8, diag: *Diagn
 
 pub fn renderDesired(allocator: std.mem.Allocator, desired: Desired) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\# Managed by distro-appearance. Edit through the `appearance` CLI or re-run
-        \\# `appearance apply` after changing it.
+        \\# Managed by a-appearance. Edit through the `a-appearance` CLI or re-run
+        \\# `a-appearance apply` after changing it.
         \\schema = 1
         \\family = "{s}"
         \\mode = "{s}"
@@ -243,7 +243,7 @@ pub fn parseApplied(allocator: std.mem.Allocator, text: []const u8, diag: *Diagn
 
 pub fn renderApplied(allocator: std.mem.Allocator, applied: Applied) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\# Managed by distro-appearance: record of the last successful `apply`.
+        \\# Managed by a-appearance: record of the last successful `apply`.
         \\schema = 1
         \\theme_id = "{s}"
         \\family = "{s}"

@@ -1,8 +1,8 @@
 const std = @import("std");
 
-// Local build for the distro appearance/theme helper. It is intentionally
+// Local build for the `a` appearance/theme helper. It is intentionally
 // self-contained under distro/appearance/; the repository root build wires
-// `appearance` into the main build once the distro layer is integrated.
+// `appearance` into the main build once the `a` layer is integrated.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -29,13 +29,13 @@ pub fn build(b: *std.Build) void {
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
-    const run_step = b.step("run", "Run the appearance CLI");
+    const run_step = b.step("run", "Run the a-appearance CLI");
     run_step.dependOn(&run_cmd.step);
 
     const tests = b.addTest(.{
         .root_module = mod,
     });
     const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run appearance unit and integration tests");
+    const test_step = b.step("test", "Run a-appearance unit and integration tests");
     test_step.dependOn(&run_tests.step);
 }

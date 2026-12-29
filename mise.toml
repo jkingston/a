@@ -21,7 +21,7 @@ description = "Run appearance compiler/broker tests"
 run = "cd distro/appearance && zig build test"
 
 [tasks."lint:distro"]
-description = "Validate distro shell scripts, terminfo, units and ISO profile"
+description = "Validate a distro layer shell scripts, terminfo, units and ISO profile"
 run = "bash distro/ci/lint.sh"
 
 [tasks.build]
@@ -29,7 +29,7 @@ description = "Build a and actl"
 run = "zig build"
 
 [tasks.check]
-description = "Format check, tests, distro lint, and build"
+description = "Format check, tests, a distro lint, and build"
 run = [
   "mise run fmt-check",
   "mise run test",

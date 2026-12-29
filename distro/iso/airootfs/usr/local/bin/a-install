@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# distro-install — offline installer for the distro layer (runs in the live ISO).
+# a-install — offline installer for a (runs in the live ISO).
 #
 # Installs an installed system from the signed offline repository baked into
 # this image. No network access is required or attempted:
@@ -8,10 +8,10 @@
 #     non-free drivers (e.g. broadcom-wl-dkms)
 #   - pacstraps the target from file://$OFFLINE_REPO via a temporary offline
 #     pacman config
-#   - installs a, distro-base, distro-themes, kernel, firmware, microcode,
-#     bootloader, base userland and NetworkManager/iwd
+#   - installs a-keyring, a, a-base, a-themes, a-meta, kernel, firmware,
+#     microcode, bootloader, base userland and NetworkManager/iwd
 #   - creates the user, enables a@tty1 (root getty replacement that spawns login),
-#     installs systemd-boot and writes the online [distro] repo config
+#     installs systemd-boot and writes the online [a] repo config
 #
 # Safety: --dry-run prints every action without touching disks; --probe-only
 # prints hardware detection and the package plan only; real runs require root
@@ -25,18 +25,18 @@ prog=${0##*/}
 # ---------------------------------------------------------------------------
 # Defaults / test hooks
 # ---------------------------------------------------------------------------
-ARCH=${DISTRO_ARCH:-$(uname -m)}
-SYSFS=${DISTRO_SYSFS_ROOT:-/sys}
-PROC_ROOT=${DISTRO_PROC_ROOT:-/proc}
-RELEASE_CONF=${DISTRO_RELEASE_CONF:-/etc/distro/release.conf}
-OFFLINE_REPO=${DISTRO_OFFLINE_REPO:-}
-ONLINE_REPO_URL=${DISTRO_ONLINE_REPO_URL:-}
+ARCH=${A_ARCH:-${DISTRO_ARCH:-$(uname -m)}}
+SYSFS=${A_SYSFS_ROOT:-${DISTRO_SYSFS_ROOT:-/sys}}
+PROC_ROOT=${A_PROC_ROOT:-${DISTRO_PROC_ROOT:-/proc}}
+RELEASE_CONF=${A_RELEASE_CONF:-${DISTRO_RELEASE_CONF:-/etc/a/release.conf}}
+OFFLINE_REPO=${A_OFFLINE_REPO:-${DISTRO_OFFLINE_REPO:-}}
+ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-}}
 TARGET=/mnt
 DISK=
-HOST_NAME=distro
+HOST_NAME=a
 USER_NAME=
-USER_PASSWORD=${DISTRO_USER_PASSWORD:-}
-ROOT_PASSWORD=${DISTRO_ROOT_PASSWORD:-}
+USER_PASSWORD=${A_USER_PASSWORD:-${DISTRO_USER_PASSWORD:-}}
+ROOT_PASSWORD=${A_ROOT_PASSWORD:-${DISTRO_ROOT_PASSWORD:-}}
 LOCALE=en_US.UTF-8
 TIMEZONE=UTC
 KEYMAP=us
@@ -85,7 +85,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 usage() {
 	cat <<'EOF'
-Usage: distro-install [options]
+Usage: a-install [options]
 
 Offline installation from the live ISO's signed repository. Interactive when
 run without options; non-interactive with --yes plus --disk/--user/--password.
@@ -97,10 +97,10 @@ Disk:
   --no-bootloader       skip systemd-boot installation (UEFI installs only)
 
 System:
-  --hostname NAME       hostname (default: distro)
+  --hostname NAME       hostname (default: a)
   --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
-  --password PASS       password for that user ($DISTRO_USER_PASSWORD)
-  --root-password PASS  set a root password; default keeps root locked ($DISTRO_ROOT_PASSWORD)
+  --password PASS       password for that user ($A_USER_PASSWORD)
+  --root-password PASS  set a root password; default keeps root locked ($A_ROOT_PASSWORD)
   --locale LOCALE       locale to generate (default: en_US.UTF-8)
   --timezone TZ         IANA timezone, e.g. Europe/Berlin (default: UTC)
   --keymap MAP          console keymap (default: us)
@@ -112,10 +112,10 @@ Packages:
   --driver PKG[,PKG...]      additional driver package(s) from the offline repo
                              (dkms + linux-headers are added when needed);
                              "--driver none" disables automatic driver detection
-  --offline-repo DIR         offline repository dir (default: distro-offline-repo path,
-                             i.e. /run/distro-repo/$arch)
-  --online-repo URL          online [distro] URL written to the target
-                             (default: /etc/distro/release.conf or DISTRO_ONLINE_REPO_URL)
+  --offline-repo DIR         offline repository dir (default: a-offline-repo path,
+                             i.e. /run/a-repo/$arch)
+  --online-repo URL          online [a] URL written to the target
+                             (default: /etc/a/release.conf or A_ONLINE_REPO_URL)
 
 Modes:
   --probe-only          detect hardware, print the package plan, exit (no disk needed)
@@ -129,7 +129,7 @@ Notes:
   - The whole disk is erased. Without --yes you must type "ERASE <disk>" to confirm.
   - a@tty1.service is enabled as a getty replacement (login prompt); getty@tty1
     is disabled. Root stays locked unless --root-password is given; use sudo.
-  - The target gets an *online* /etc/pacman.d/distro.conf and standard Arch
+  - The target gets an *online* /etc/pacman.d/a.conf and standard Arch
     core/extra repos; the offline repo is only used during installation.
 EOF
 }
@@ -297,16 +297,16 @@ esac
 # Offline repository discovery
 # ---------------------------------------------------------------------------
 if [[ -z $OFFLINE_REPO ]]; then
-	if have distro-offline-repo; then
-		OFFLINE_REPO=$(distro-offline-repo path 2>/dev/null || true)
+	if have a-offline-repo; then
+		OFFLINE_REPO=$(a-offline-repo path 2>/dev/null || true)
 	fi
-	[[ -n $OFFLINE_REPO ]] || OFFLINE_REPO="/run/distro-repo/$ARCH"
+	[[ -n $OFFLINE_REPO ]] || OFFLINE_REPO="/run/a-repo/$ARCH"
 fi
-if [[ ! -d $OFFLINE_REPO && -d "/usr/share/distro/repo/$ARCH" ]]; then
-	# distro-live-init may not have linked /run/distro-repo yet.
-	OFFLINE_REPO="/usr/share/distro/repo/$ARCH"
+if [[ ! -d $OFFLINE_REPO && -d "/usr/share/a/repo/$ARCH" ]]; then
+	# a-live-init may not have linked /run/a-repo yet.
+	OFFLINE_REPO="/usr/share/a/repo/$ARCH"
 fi
-if [[ -d $OFFLINE_REPO ]] && compgen -G "$OFFLINE_REPO/distro.db*" >/dev/null; then
+if [[ -d $OFFLINE_REPO ]] && compgen -G "$OFFLINE_REPO/a.db*" >/dev/null; then
 	REPO_AVAILABLE=1
 fi
 
@@ -439,7 +439,7 @@ select_packages() {
 
 	# Core target system. Keep this list in sync with the closure list in
 	# distro/ci/build-iso.sh (which must contain a superset of these packages).
-	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd distro-keyring a distro-base distro-themes)
+	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd a-keyring a a-base a-themes a-meta)
 	for pkg in "${required_pkgs[@]}"; do
 		_PLAN_SEEN[$pkg]=1
 		PLAN_PKGS+=("$pkg")
@@ -583,15 +583,15 @@ preflight() {
 			warn "offline repository not found at $OFFLINE_REPO; continuing dry-run without package presence checks"
 			return 0
 		fi
-		die "offline repository not found at $OFFLINE_REPO (run 'distro-offline-repo setup' and check 'distro-offline-repo check')"
+		die "offline repository not found at $OFFLINE_REPO (run 'a-offline-repo setup' and check 'a-offline-repo check')"
 	fi
 
 	# Signature / keyring policy.
 	local signed=0 keyring=0
-	if [[ -f "$OFFLINE_REPO/distro.db.tar.gz.sig" || -f "$OFFLINE_REPO/distro.db.sig" ]]; then
+	if [[ -f "$OFFLINE_REPO/a.db.tar.gz.sig" || -f "$OFFLINE_REPO/a.db.sig" ]]; then
 		signed=1
 	fi
-	if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
+	if [[ -f /usr/share/pacman/keyrings/a.gpg ]]; then
 		keyring=1
 	fi
 	if ((ALLOW_INSECURE)); then
@@ -600,7 +600,7 @@ preflight() {
 	elif ((signed == 0)); then
 		die "offline repository at $OFFLINE_REPO is UNSIGNED; use a signed ISO build or pass --allow-insecure for development builds"
 	elif ((keyring == 0)); then
-		die "offline repository is signed but no distro keyring is installed (/usr/share/pacman/keyrings/distro.gpg); rebuild the ISO with a real distro-keyring or pass --allow-insecure"
+		die "offline repository is signed but no a keyring is installed (/usr/share/pacman/keyrings/a.gpg); rebuild the ISO with a real a-keyring or pass --allow-insecure"
 	else
 		USE_KEYRING=1
 	fi
@@ -637,11 +637,26 @@ preflight() {
 resolve_defaults() {
 	if [[ -z $ONLINE_REPO_URL && -r $RELEASE_CONF ]]; then
 		local line
-		line=$(sed -n 's/^[[:space:]]*DISTRO_ONLINE_REPO_URL=["'\'']\{0,1\}\([^"'\''[:space:]]*\)["'\'']\{0,1\}[[:space:]]*$/\1/p' "$RELEASE_CONF" | tail -n1 || true)
+		line=$(sed -n -E 's/^[[:space:]]*(A_ONLINE_REPO_URL|DISTRO_ONLINE_REPO_URL)=["'\'']?([^"'\''[:space:]]*)["'\'']?[[:space:]]*$/\2/p' "$RELEASE_CONF" | tail -n1 || true)
 		[[ -n $line ]] && ONLINE_REPO_URL=$line
 	fi
-	[[ -n $ONLINE_REPO_URL ]] || ONLINE_REPO_URL="https://repo.example.invalid/distro"
+	[[ -n $ONLINE_REPO_URL ]] || ONLINE_REPO_URL="https://example.invalid/a"
 	ONLINE_REPO_URL=${ONLINE_REPO_URL%/}
+	case $ONLINE_REPO_URL in
+	http://* | https://* | file://*) ;;
+	*) die "invalid online repository URL (must be http://, https:// or file://): '$ONLINE_REPO_URL'" ;;
+	esac
+	if [[ $ONLINE_REPO_URL == *[[:space:]]* ]]; then
+		die "invalid online repository URL (whitespace is not allowed)"
+	fi
+	# GitHub Release assets are flat (no arch subdirectory); every other
+	# repository URL gets /$arch appended unless it already contains $arch.
+	if [[ $ONLINE_REPO_URL == *'$arch'* || $ONLINE_REPO_URL == */download ||
+		$ONLINE_REPO_URL =~ ^https://github\.com/[^/]+/[^/]+/releases/ ]]; then
+		ONLINE_REPO_SERVER=$ONLINE_REPO_URL
+	else
+		ONLINE_REPO_SERVER="${ONLINE_REPO_URL}/\$arch"
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -686,13 +701,13 @@ prompt_configuration() {
 
 	if [[ -z $USER_NAME ]]; then
 		if ((DRY_RUN)); then
-			USER_NAME=distro
+			USER_NAME=a
 		elif ((ASSUME_YES)); then
 			die "--user is required with --yes"
 		else
 			local uname
-			read -r -p "Username [distro]: " uname || die "no username given"
-			USER_NAME=${uname:-distro}
+			read -r -p "Username [a]: " uname || die "no username given"
+			USER_NAME=${uname:-a}
 		fi
 	fi
 	[[ $USER_NAME =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username '$USER_NAME'"
@@ -702,7 +717,7 @@ prompt_configuration() {
 		if ((DRY_RUN)); then
 			USER_PASSWORD="<dry-run-unset>"
 		elif ((ASSUME_YES)); then
-			die "--password (or DISTRO_USER_PASSWORD) is required with --yes"
+			die "--password (or A_USER_PASSWORD) is required with --yes"
 		else
 			local p1 p2
 			read -r -s -p "Password for $USER_NAME: " p1 || die "no password given"
@@ -745,7 +760,7 @@ partition_and_mount() {
 	run sgdisk --zap-all -- "$DISK"
 	run sgdisk \
 		-n "1:0:+${ESP_SIZE_MIB}M" -t 1:ef00 -c 1:"ESP" \
-		-n "2:0:0" -t 2:8300 -c 2:"distro-root" \
+		-n "2:0:0" -t 2:8300 -c 2:"a-root" \
 		-- "$DISK"
 	if have partprobe; then
 		run partprobe "$DISK"
@@ -772,7 +787,7 @@ partition_and_mount() {
 	fi
 
 	run mkfs.fat -F 32 -n ESP -- "$ESP_PART"
-	run mkfs.ext4 -F -L distro-root -- "$ROOT_PART"
+	run mkfs.ext4 -F -L a-root -- "$ROOT_PART"
 	run mkdir -p -- "$TARGET"
 	run mount -- "$ROOT_PART" "$TARGET"
 	run mkdir -p -- "$TARGET/boot"
@@ -790,9 +805,9 @@ partition_and_mount() {
 # ---------------------------------------------------------------------------
 prepare_target_keyring() {
 	local gpgdir="$TARGET/etc/pacman.d/gnupg"
-	log "initializing target pacman keyring (archlinux + distro keys)"
+	log "initializing target pacman keyring (archlinux + a keys)"
 	if ((DRY_RUN)); then
-		printf '[dry-run] pacman-key --gpgdir %q --init; pacman-key --gpgdir %q --populate archlinux; pacman-key --gpgdir %q --populate distro\n' \
+		printf '[dry-run] pacman-key --gpgdir %q --init; pacman-key --gpgdir %q --populate archlinux; pacman-key --gpgdir %q --populate a\n' \
 			"$gpgdir" "$gpgdir" "$gpgdir" >&2
 		return 0
 	fi
@@ -803,17 +818,17 @@ prepare_target_keyring() {
 		pacman-key --gpgdir "$gpgdir" --populate archlinux ||
 			warn "could not populate archlinux keyring in target (not required for offline install)"
 	fi
-	if [[ -f /usr/share/pacman/keyrings/distro.gpg ]]; then
-		if ! pacman-key --gpgdir "$gpgdir" --populate distro; then
+	if [[ -f /usr/share/pacman/keyrings/a.gpg ]]; then
+		if ! pacman-key --gpgdir "$gpgdir" --populate a; then
 			if ((USE_KEYRING)); then
-				die "could not populate distro keyring in target"
+				die "could not populate a keyring in target"
 			fi
-			warn "could not populate distro keyring in target (continuing: --allow-insecure)"
+			warn "could not populate a keyring in target (continuing: --allow-insecure)"
 		fi
 	elif ((USE_KEYRING)); then
-		die "missing /usr/share/pacman/keyrings/distro.gpg (cannot verify the offline repository)"
+		die "missing /usr/share/pacman/keyrings/a.gpg (cannot verify the offline repository)"
 	else
-		warn "no distro keyring in the live environment; target keyring has only archlinux keys"
+		warn "no a keyring in the live environment; target keyring has only archlinux keys"
 	fi
 }
 
@@ -829,7 +844,7 @@ pacstrap_target() {
 Architecture = auto
 SigLevel = $siglevel
 
-[distro]
+[a]
 SigLevel = $siglevel
 Server = file://$OFFLINE_REPO
 EOF
@@ -884,31 +899,19 @@ write_fstab() {
 }
 
 write_online_repo_config() {
-	local server
-	case $ONLINE_REPO_URL in
-	http://* | https://* | file://*) ;;
-	*) die "invalid online repository URL (must be http://, https:// or file://): '$ONLINE_REPO_URL'" ;;
-	esac
-	if [[ $ONLINE_REPO_URL == *[[:space:]]* ]]; then
-		die "invalid online repository URL (whitespace is not allowed)"
-	fi
-	if [[ $ONLINE_REPO_URL == *'$arch'* ]]; then
-		server=$ONLINE_REPO_URL
-	else
-		server="${ONLINE_REPO_URL%/}/\$arch"
-	fi
+	local server=$ONLINE_REPO_SERVER
 	log "writing online repository configuration for the target"
-	twrite /etc/pacman.d/distro.conf 644 <<EOF
-# Written by distro-install. Online repository used after the first boot;
+	twrite /etc/pacman.d/a.conf 644 <<EOF
+# Written by a-install. Online repository used after the first boot;
 # the offline install itself used file://$OFFLINE_REPO (this ISO).
 # The repository signing key fingerprint is recorded in
-# /usr/share/distro-keyring/fingerprint (distro-keyring package).
-[distro]
+# /usr/share/a-keyring/fingerprint (a-keyring package).
+[a]
 SigLevel = Required DatabaseOptional
 Server = $server
 EOF
 
-	local tmpl=/usr/share/distro/target-pacman.conf
+	local tmpl=/usr/share/a/target-pacman.conf
 	if [[ -r $tmpl ]]; then
 		write_file "$TARGET/etc/pacman.conf" 644 <"$tmpl"
 	elif ((DRY_RUN)); then
@@ -984,7 +987,7 @@ timeout 3
 EOF
 
 	{
-		printf 'title   distro Linux\n'
+		printf 'title   a Linux\n'
 		printf 'linux   /vmlinuz-linux\n'
 		for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 		printf 'initrd  /initramfs-linux.img\n'
@@ -993,7 +996,7 @@ EOF
 
 	if ((DRY_RUN)) || [[ -f "$TARGET/boot/initramfs-linux-fallback.img" ]]; then
 		{
-			printf 'title   distro Linux (fallback initramfs)\n'
+			printf 'title   a Linux (fallback initramfs)\n'
 			printf 'linux   /vmlinuz-linux\n'
 			for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 			printf 'initrd  /initramfs-linux-fallback.img\n'
@@ -1069,7 +1072,7 @@ fi
 
 print_plan
 
-STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/distro-install.XXXXXX")
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/a-install.XXXXXX")
 trap cleanup EXIT
 
 log "starting installation to $DISK (target $TARGET)"
@@ -1085,9 +1088,9 @@ setup_bootloader
 write_online_repo_config
 
 if ((!DRY_RUN)); then
-	log "post-install verification (distro-doctor in target)"
-	if ! arch-chroot "$TARGET" distro-doctor; then
-		warn "distro-doctor reported failures in the new system; review the output above"
+	log "post-install verification (a-doctor in target)"
+	if ! arch-chroot "$TARGET" a-doctor; then
+		warn "a-doctor reported failures in the new system; review the output above"
 	fi
 fi
 
@@ -1099,8 +1102,8 @@ cat >&2 <<EOF
   User:      $USER_NAME (groups: wheel, audio, video, input, render)
   Terminal:  a@tty1.service enabled; getty@tty1.service disabled
   Boot:      $( ((NO_BOOTLOADER)) && echo "not installed (--no-bootloader)" || echo "systemd-boot on the ESP mounted at /boot" )
-  Online repo (written to target /etc/pacman.d/distro.conf):
-             ${ONLINE_REPO_URL}/\$arch
+  Online repo (written to target /etc/pacman.d/a.conf):
+             ${ONLINE_REPO_SERVER}
   Remove the installation medium and reboot. Log in as $USER_NAME and run
-  'sudo distro-doctor' after the first boot.
+  'sudo a-doctor' after the first boot.
 EOF

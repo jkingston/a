@@ -3,7 +3,7 @@
 # This file is documentation, not a catalog theme: it lives at the themes root
 # rather than inside a <family>/ directory, so the catalog loader ignores it.
 # Copy it into distro/themes/<family>/<variant>.toml (or into
-# $XDG_DATA_HOME/distro/themes/<family>/<variant>.toml for a user theme) and
+# $XDG_DATA_HOME/a/catalog/<family>/<variant>.toml for a user theme) and
 # replace the values. See schema.md for the full contract.
 #
 # Placeholder names used by templates are shown in [brackets] above each key.

@@ -1,13 +1,13 @@
-# Optional mise tasks for the distro layer (run from distro/: `mise run lint`).
+# Optional mise tasks for the a distro layer (run from distro/: `mise run lint`).
 # The repo-root mise.toml stays focused on the Zig toolchain.
 # These tasks are host-OS aware: lint works anywhere; repo/iso/smoke need Arch.
 
 [tasks.lint]
-description = "bash -n + shellcheck distro scripts and validate ISO profile files"
+description = "bash -n + shellcheck a distro scripts and validate ISO profile files"
 run = "bash ci/lint.sh"
 
 [tasks.repo]
-description = "Build distro packages and publish the pacman repository"
+description = "Build a packages and publish the pacman repository"
 run = "ci/build-repo.sh"
 
 [tasks."repo:dry"]
@@ -15,7 +15,7 @@ description = "Show what build-repo.sh would do"
 run = "ci/build-repo.sh --dry-run"
 
 [tasks.iso]
-description = "Build the offline installer ISO (Arch host, root via sudo for mkarchiso)"
+description = "Build the local offline installer ISO (Arch host, root via sudo for mkarchiso)"
 run = "ci/build-iso.sh"
 
 [tasks."iso:dry"]
@@ -27,5 +27,5 @@ description = "QEMU no-network offline install smoke test"
 run = "ci/test-iso-qemu.sh"
 
 [tasks.bootstrap]
-description = "Add the [distro] repo to an existing Arch instance and install distro-base (root)"
+description = "Add the [a] repo to an existing Arch instance and install a-meta (root)"
 run = "ci/bootstrap-instance.sh"

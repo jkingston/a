@@ -3,57 +3,58 @@
 # System integration layer built from distro/system/. Built by
 # distro/ci/build-repo.sh, which stages:
 #
-#   distro-base-${pkgver}.tar.gz
-#     distro-base-${pkgver}/system/      copy of distro/system/
-#     distro-base-${pkgver}/packaging/   sibling files of this PKGBUILD
+#   a-base-${pkgver}.tar.gz
+#     a-base-${pkgver}/system/      copy of distro/system/
+#     a-base-${pkgver}/packaging/   sibling files of this PKGBUILD
 #
 # Neutral by design: no machine names, no per-model packages, no keyd or
 # keyboard-specific udev rules. Apple quirks are static data
 # (modprobe.d/hid_apple.conf).
 
-pkgname=distro-base
-pkgver=${DISTRO_PKGVER:-0.1.0}
-pkgrel=${DISTRO_PKGREL:-1}
-pkgdesc="System integration for the distro layer: a@.service, brightness/LED/volume helpers, update and doctor tools"
+pkgname=a-base
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
+pkgdesc="System integration for a: a@.service getty replacement, brightness/LED/volume helpers, update and doctor tools"
 arch=('any')
-url="https://example.invalid/distro"
-license=('LicenseRef-distro')  # distro-layer packaging; see distro/README.md (licensing)
+url="https://github.com/jkingston/a"
+# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+license=('LicenseRef-a')
 depends=('a' 'systemd' 'pacman' 'bash' 'sh')
 optdepends=(
-  'sudo: distro-update when not running as root'
-  'pacman-contrib: distro-update --check (checkupdates)'
-  'wireplumber: distro-volume via wpctl (PipeWire)'
-  'libpulse: distro-volume via pactl'
-  'alsa-utils: distro-volume via amixer'
+  'sudo: a-update when not running as root'
+  'pacman-contrib: a-update --check (checkupdates)'
+  'wireplumber: a-volume via wpctl (PipeWire)'
+  'libpulse: a-volume via pactl'
+  'alsa-utils: a-volume via amixer'
 )
-source=("distro-base-${pkgver}.tar.gz")
+source=("a-base-${pkgver}.tar.gz")
 sha256sums=('SKIP')
-install=distro-base.install
+install=a-base.install
 
 package() {
-  cd "${srcdir}/distro-base-${pkgver}" || return 1
+  cd "${srcdir}/a-base-${pkgver}" || return 1
 
   install -Dm644 system/a@.service \
     "${pkgdir}/usr/lib/systemd/system/a@.service"
   install -Dm755 system/a-session-guard \
     "${pkgdir}/usr/lib/a/a-session-guard"
-  install -Dm644 system/distro.preset \
-    "${pkgdir}/usr/lib/systemd/system-preset/90-distro.preset"
+  install -Dm644 system/a.preset \
+    "${pkgdir}/usr/lib/systemd/system-preset/90-a.preset"
   install -Dm644 system/modprobe.d/hid_apple.conf \
     "${pkgdir}/usr/lib/modprobe.d/hid_apple.conf"
 
   # Shared logind SetBrightness helpers and CLI entrypoints.
-  install -Dm644 system/distro-logind.sh \
-    "${pkgdir}/usr/lib/distro/logind.sh"
+  install -Dm644 system/a-logind.sh \
+    "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in distro-brightness distro-led distro-volume distro-update distro-doctor; do
+  for bin in a-brightness a-led a-volume a-update a-doctor; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 
   install -Dm644 system/README.md \
-    "${pkgdir}/usr/share/doc/distro-base/README.md"
-  # Custom license reference documentation (final license text is a TODO for
-  # the distro layer; see distro/README.md "Licensing").
+    "${pkgdir}/usr/share/doc/a-base/README.md"
+  # Custom license reference documentation (final license text is a TODO;
+  # see distro/README.md "Licensing").
   install -Dm644 system/README.md \
-    "${pkgdir}/usr/share/licenses/distro-base/README.md"
+    "${pkgdir}/usr/share/licenses/a-base/README.md"
 }

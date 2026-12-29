@@ -1,6 +1,6 @@
 #!/bin/sh
-# Shared helpers for distro-brightness, distro-led and distro-volume.
-# This file is sourced, not executed. Installed at /usr/lib/distro/logind.sh.
+# Shared helpers for a-brightness, a-led and a-volume.
+# This file is sourced, not executed. Installed at /usr/lib/a/logind.sh.
 #
 # Brightness/LED writes go through systemd-logind's Session.SetBrightness
 # D-Bus method, which lets an unprivileged process in the active local session
@@ -10,20 +10,20 @@
 #   org.freedesktop.login1 /org/freedesktop/login1/session/self
 #     org.freedesktop.login1.Session.SetBrightness(s subsystem, s name, u raw)
 #
-# Test hooks (all optional):
-#   DISTRO_SYSFS_ROOT      sysfs root (default: /sys)
-#   DISTRO_BUSCTL          busctl binary (default: busctl)
-#   DISTRO_SESSION_PATH    override the logind session object path
-#   DISTRO_DRY_RUN=1       print the busctl call instead of invoking it
+# Test hooks (all optional; legacy DISTRO_* names are accepted as fallbacks):
+#   A_SYSFS_ROOT      sysfs root (default: /sys)
+#   A_BUSCTL          busctl binary (default: busctl)
+#   A_SESSION_PATH    override the logind session object path
+#   A_DRY_RUN=1       print the busctl call instead of invoking it
 
-distro_sysfs_root() {
-	printf '%s\n' "${DISTRO_SYSFS_ROOT:-/sys}"
+a_sysfs_root() {
+	printf '%s\n' "${A_SYSFS_ROOT:-${DISTRO_SYSFS_ROOT:-/sys}}"
 }
 
 # List device directory names of a class (backlight, leds), sorted.
-distro_list_class() {
+a_list_class() {
 	_class=$1
-	_root=$(distro_sysfs_root)
+	_root=$(a_sysfs_root)
 	for _d in "$_root/class/$_class"/*; do
 		[ -d "$_d" ] || continue
 		printf '%s\n' "${_d##*/}"
@@ -31,22 +31,23 @@ distro_list_class() {
 }
 
 # Read an attribute of a class device. Prints the value without newline handling.
-distro_read_sysfs() {
+a_read_sysfs() {
 	_class=$1 _name=$2 _attr=$3
-	_root=$(distro_sysfs_root)
+	_root=$(a_sysfs_root)
 	cat "$_root/class/$_class/$_name/$_attr"
 }
 
-distro_is_uint() {
+a_is_uint() {
 	case "${1:-}" in
 		'' | *[!0-9]*) return 1 ;;
 		*) return 0 ;;
 	esac
 }
 
-distro_logind_session_path() {
-	if [ -n "${DISTRO_SESSION_PATH:-}" ]; then
-		printf '%s\n' "${DISTRO_SESSION_PATH}"
+a_logind_session_path() {
+	_session_path=${A_SESSION_PATH:-${DISTRO_SESSION_PATH:-}}
+	if [ -n "${_session_path}" ]; then
+		printf '%s\n' "${_session_path}"
 	elif [ -n "${XDG_SESSION_ID:-}" ]; then
 		printf '/org/freedesktop/login1/session/%s\n' "${XDG_SESSION_ID}"
 	else
@@ -72,16 +73,17 @@ logind_set_brightness() {
 		printf '%s: missing device name for subsystem %s\n' "$_self" "$_subsystem" >&2
 		return 2
 	fi
-	if ! distro_is_uint "$_raw"; then
+	if ! a_is_uint "$_raw"; then
 		printf '%s: invalid raw brightness "%s" (expected an unsigned integer)\n' \
 			"$_self" "$_raw" >&2
 		return 2
 	fi
 
-	_session=$(distro_logind_session_path)
-	_busctl=${DISTRO_BUSCTL:-busctl}
+	_session=$(a_logind_session_path)
+	_busctl=${A_BUSCTL:-${DISTRO_BUSCTL:-busctl}}
+	_dry_run=${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}}
 
-	if [ "${DISTRO_DRY_RUN:-0}" = "1" ]; then
+	if [ "$_dry_run" = "1" ]; then
 		printf '[dry-run] %s --system call org.freedesktop.login1 %s org.freedesktop.login1.Session SetBrightness ssu %s %s %s\n' \
 			"$_busctl" "$_session" "$_subsystem" "$_name" "$_raw"
 		return 0
@@ -93,7 +95,7 @@ logind_set_brightness() {
 		return 1
 	fi
 
-	_errfile=$(mktemp "${TMPDIR:-/tmp}/distro-logind.XXXXXX" 2>/dev/null) || _errfile=
+	_errfile=$(mktemp "${TMPDIR:-/tmp}/a-logind.XXXXXX" 2>/dev/null) || _errfile=
 	if [ -z "$_errfile" ]; then
 		printf '%s: cannot create a temporary file for busctl diagnostics\n' "$_self" >&2
 		return 1
@@ -107,7 +109,7 @@ logind_set_brightness() {
 		if [ -s "$_errfile" ]; then
 			sed 's/^/  busctl: /' "$_errfile" >&2 || true
 		fi
-		printf '%s: hint: run inside an active local logind session (XDG_SESSION_ID set), or set DISTRO_SESSION_PATH; fallback is an error by design (no direct sysfs writes)\n' \
+		printf '%s: hint: run inside an active local logind session (XDG_SESSION_ID set), or set A_SESSION_PATH; fallback is an error by design (no direct sysfs writes)\n' \
 			"$_self" >&2
 		rm -f -- "$_errfile"
 		return 1
@@ -117,12 +119,12 @@ logind_set_brightness() {
 	return 0
 }
 
-# distro_pct_to_raw PERCENT MAX -> rounded raw value
-distro_pct_to_raw() {
+# a_pct_to_raw PERCENT MAX -> rounded raw value
+a_pct_to_raw() {
 	printf '%s\n' "$((($2 * $1 + 50) / 100))"
 }
 
-# distro_raw_to_pct RAW MAX -> rounded percentage
-distro_raw_to_pct() {
+# a_raw_to_pct RAW MAX -> rounded percentage
+a_raw_to_pct() {
 	printf '%s\n' "$((($1 * 100 + $2 / 2) / $2))"
 }

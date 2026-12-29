@@ -1,21 +1,21 @@
-distro live installer
-=====================
+a live installer
+=================
 
 Offline installation (no network required):
-  distro-install --help
-  distro-install --probe-only      detect hardware and print the package plan
-  distro-install                   guided install (erases the chosen disk)
+  a-install --help
+  a-install --probe-only      detect hardware and print the package plan
+  a-install                   guided install (erases the chosen disk)
 
 Everything needed to install is in the signed offline repository baked into
-this image (~2 GB on the ISO, exposed at /run/distro-repo). Online Arch
+this image (~2 GB on the ISO, exposed at /run/a-repo). Online Arch
 repositories stay disabled so nothing waits on the network; see
-/etc/pacman.d/distro-online.conf if you want them in the live session.
+/etc/pacman.d/a-online.conf if you want them in the live session.
 
 After installation:
-  arch-chroot /mnt distro-doctor
+  arch-chroot /mnt a-doctor
   reboot (remove the ISO) and log in as the user you created; a@tty1 starts
   automatically on the installed system.
 
 Manual helpers:
-  distro-offline-repo check        verify the offline repository and keyring
-  distro-install --help            all installer options (dry-run, --probe-only)
+  a-offline-repo check        verify the offline repository and keyring
+  a-install --help            all installer options (dry-run, --probe-only)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lint.sh — static checks for the distro layer. Runs anywhere with bash;
+# lint.sh — static checks for the a layer. Runs anywhere with bash;
 # ShellCheck, tic and basic unit/profile checks run when those tools exist.
 
 set -Eeuo pipefail
@@ -10,7 +10,7 @@ DISTRO_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd -P)
 source "$SCRIPT_DIR/lib/common.sh"
 
 FAIL=0
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/distro-lint.XXXXXX")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/a-lint.XXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT
 
 pass() { printf '[ OK ] %s\n' "$*"; }
@@ -27,16 +27,39 @@ shell_files=(
 	"$DISTRO_DIR"/iso/profiledef.sh
 	"$DISTRO_DIR"/iso/airootfs/usr/local/bin/*
 	"$DISTRO_DIR"/system/a-session-guard
-	"$DISTRO_DIR"/system/distro-logind.sh
-	"$DISTRO_DIR"/system/distro-brightness
-	"$DISTRO_DIR"/system/distro-led
-	"$DISTRO_DIR"/system/distro-volume
-	"$DISTRO_DIR"/system/distro-update
-	"$DISTRO_DIR"/system/distro-doctor
+	"$DISTRO_DIR"/system/a-logind.sh
+	"$DISTRO_DIR"/system/a-brightness
+	"$DISTRO_DIR"/system/a-led
+	"$DISTRO_DIR"/system/a-volume
+	"$DISTRO_DIR"/system/a-update
+	"$DISTRO_DIR"/system/a-doctor
 	"$DISTRO_DIR"/packages/*/*.install
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
 terminfo="$DISTRO_DIR/packages/a/xterm-a.terminfo"
+
+# Files owned by the packaging/system agents; they must exist by integration
+# so their syntax is actually checked and PKGBUILDs stage the expected payloads.
+required_integration_files=(
+	packages/a/PKGBUILD
+	packages/a-keyring/PKGBUILD
+	packages/a-keyring/a-keyring.install
+	packages/a-base/PKGBUILD
+	packages/a-base/a-base.install
+	packages/a-themes/PKGBUILD
+	packages/a-meta/PKGBUILD
+	system/a-update
+	system/a-doctor
+	system/a-logind.sh
+	system/a-session-guard
+)
+for rel in "${required_integration_files[@]}"; do
+	if [[ -f "$DISTRO_DIR/$rel" ]]; then
+		pass "integration file $rel"
+	else
+		fail "missing integration file $rel"
+	fi
+done
 
 # --- shell syntax + shellcheck per dialect -------------------------------------
 shell_dialect() {
@@ -153,14 +176,18 @@ profile="$ISO_DIR/profiledef.sh"
 required_profile_files=(
 	profiledef.sh packages.x86_64 pacman.conf
 	airootfs/etc/pacman.conf
-	airootfs/etc/pacman.d/distro.conf
+	airootfs/etc/pacman.d/a.conf
+	airootfs/etc/pacman.d/a-online.conf
+	airootfs/etc/a/release.conf
+	airootfs/etc/hostname
 	airootfs/etc/mkinitcpio.conf.d/archiso.conf
-	airootfs/usr/local/bin/distro-install
-	airootfs/usr/local/bin/distro-offline-repo
-	airootfs/etc/systemd/system/distro-live-init.service
-	airootfs/etc/tmpfiles.d/distro-repo.conf
-	airootfs/usr/share/distro/target-pacman.conf
+	airootfs/usr/local/bin/a-install
+	airootfs/usr/local/bin/a-offline-repo
+	airootfs/etc/systemd/system/a-live-init.service
+	airootfs/etc/tmpfiles.d/a-repo.conf
+	airootfs/usr/share/a/target-pacman.conf
 	efiboot/loader/loader.conf
+	efiboot/loader/entries/01-a-linux.conf
 	syslinux/syslinux.cfg
 )
 for rel in "${required_profile_files[@]}"; do
@@ -171,7 +198,7 @@ for rel in "${required_profile_files[@]}"; do
 	fi
 done
 
-for rel in airootfs/usr/local/bin/distro-install airootfs/usr/local/bin/distro-offline-repo; do
+for rel in airootfs/usr/local/bin/a-install airootfs/usr/local/bin/a-offline-repo; do
 	if [[ -x $ISO_DIR/$rel ]]; then
 		pass "executable iso helper $rel"
 	else
@@ -187,7 +214,8 @@ if [[ -f $profile ]]; then
 	# shellcheck disable=SC1090
 	if source "$profile"; then
 		pass "profiledef.sh sources cleanly"
-		[[ -n ${iso_name:-} && -n ${iso_label:-} ]] || fail "profiledef.sh: iso_name/iso_label empty"
+		[[ ${iso_name:-} == a ]] || fail "profiledef.sh: iso_name must be a"
+		[[ -n ${iso_label:-} ]] || fail "profiledef.sh: iso_label empty"
 		(( ${#iso_label} <= 32 )) || fail "profiledef.sh: iso_label longer than 32 chars"
 		[[ $iso_label =~ ^[A-Za-z0-9_]+$ ]] || fail "profiledef.sh: iso_label must be A-Za-z0-9_"
 		for mode in "${bootmodes[@]}"; do
@@ -221,42 +249,70 @@ fi
 
 if [[ -f $ISO_DIR/packages.x86_64 ]]; then
 	pkgs=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$ISO_DIR/packages.x86_64" | sed '/^$/d')
-	for need in mkinitcpio mkinitcpio-archiso syslinux linux a distro-base distro-keyring networkmanager iwd arch-install-scripts; do
+	for need in mkinitcpio mkinitcpio-archiso syslinux linux \
+		a a-base a-keyring a-themes a-meta \
+		networkmanager iwd arch-install-scripts \
+		broadcom-wl-dkms linux-headers dkms; do
 		if grep -qx "$need" <<<"$pkgs"; then
 			pass "packages.x86_64 contains $need"
 		else
 			fail "packages.x86_64 lacks required package: $need"
 		fi
 	done
-	# The live env needs both a UEFI loader (systemd) and BIOS loader (syslinux),
-	# and all four distro packages so [distro] resolves them for mkarchiso.
-	grep -qx distro-themes <<<"$pkgs" || fail "packages.x86_64 lacks distro-themes"
-	# Broadcom driver + build prerequisites for the live environment.
-	for need in broadcom-wl-dkms linux-headers dkms; do
-		grep -qx "$need" <<<"$pkgs" || fail "packages.x86_64 lacks $need"
-	done
 fi
 
-# live pacman.conf must reach the offline repo via /etc/pacman.d/distro.conf and
-# distro.conf must use file:///run/distro-repo/$arch.
-if grep -q '^Include = /etc/pacman.d/distro.conf$' "$ISO_DIR/airootfs/etc/pacman.conf" &&
-	grep -q 'file:///run/distro-repo/\$arch' "$ISO_DIR/airootfs/etc/pacman.d/distro.conf"; then
-	pass "live pacman.conf -> distro.conf -> /run/distro-repo/\$arch"
+# live pacman.conf must reach the offline repo via /etc/pacman.d/a.conf and
+# a.conf must use file:///run/a-repo/$arch.
+if grep -q '^Include = /etc/pacman.d/a.conf$' "$ISO_DIR/airootfs/etc/pacman.conf" &&
+	grep -q '^\[a\]$' "$ISO_DIR/airootfs/etc/pacman.d/a.conf" &&
+	grep -q 'file:///run/a-repo/\$arch' "$ISO_DIR/airootfs/etc/pacman.d/a.conf"; then
+	pass "live pacman.conf -> a.conf -> /run/a-repo/\$arch"
 else
-	fail "live pacman.conf / distro.conf repo wiring mismatch"
+	fail "live pacman.conf / a.conf repo wiring mismatch"
 fi
-if grep -q 'file:///usr/share/distro/repo/\$arch' "$ISO_DIR/pacman.conf"; then
-	pass "build-time pacman.conf -> /usr/share/distro/repo/\$arch"
+if grep -q '^\[a\]$' "$ISO_DIR/pacman.conf" &&
+	grep -q 'file:///usr/share/a/repo/\$arch' "$ISO_DIR/pacman.conf"; then
+	pass "build-time pacman.conf -> [a] /usr/share/a/repo/\$arch"
 else
-	fail "build-time pacman.conf does not point at /usr/share/distro/repo/\$arch"
+	fail "build-time pacman.conf does not point at [a] /usr/share/a/repo/\$arch"
 fi
-if [[ -L $ISO_DIR/airootfs/etc/systemd/system/multi-user.target.wants/distro-live-init.service ]]; then
-	pass "distro-live-init.service enabled in live airootfs"
+if grep -q '^Include = /etc/pacman.d/a.conf$' "$ISO_DIR/airootfs/usr/share/a/target-pacman.conf"; then
+	pass "target-pacman.conf includes /etc/pacman.d/a.conf"
 else
-	fail "distro-live-init.service is not enabled (symlink missing)"
+	fail "target-pacman.conf does not include /etc/pacman.d/a.conf"
+fi
+if [[ -L $ISO_DIR/airootfs/etc/systemd/system/multi-user.target.wants/a-live-init.service ]] &&
+	[[ $(readlink "$ISO_DIR/airootfs/etc/systemd/system/multi-user.target.wants/a-live-init.service") == /etc/systemd/system/a-live-init.service ]]; then
+	pass "a-live-init.service enabled in live airootfs"
+else
+	fail "a-live-init.service is not enabled (symlink missing or wrong target)"
+fi
+if grep -q '^ExecStart=/usr/local/bin/a-offline-repo setup$' "$ISO_DIR/airootfs/etc/systemd/system/a-live-init.service"; then
+	pass "a-live-init.service runs a-offline-repo setup"
+else
+	fail "a-live-init.service ExecStart does not run /usr/local/bin/a-offline-repo setup"
+fi
+if grep -q '^L+ /run/a-repo ' "$ISO_DIR/airootfs/etc/tmpfiles.d/a-repo.conf" &&
+	grep -q '/usr/share/a/repo$' "$ISO_DIR/airootfs/etc/tmpfiles.d/a-repo.conf"; then
+	pass "tmpfiles.d exposes /run/a-repo -> /usr/share/a/repo"
+else
+	fail "tmpfiles.d/a-repo.conf wiring mismatch"
+fi
+if grep -q '^default 01-a-linux\.conf$' "$ISO_DIR/efiboot/loader/loader.conf"; then
+	pass "EFI loader default points at 01-a-linux.conf"
+else
+	fail "EFI loader.conf does not default to 01-a-linux.conf"
+fi
+shopt -s nullglob
+presets=("$DISTRO_DIR"/system/*.preset)
+shopt -u nullglob
+if ((${#presets[@]} > 0)) && grep -qsE '^[[:space:]]*enable[[:space:]]+a@tty1\.service([[:space:]]|$)' "${presets[@]}"; then
+	pass "systemd preset enables a@tty1.service"
+else
+	fail "no systemd preset enables a@tty1.service"
 fi
 
-# --- distro-appearance compile/tests (when a compatible Zig is available) -----------
+# --- a-appearance compile/tests (when a compatible Zig is available) ----------------
 zig_cmd=()
 if command -v mise >/dev/null 2>&1; then
 	zig_cmd=(mise exec -- zig)
@@ -266,17 +322,21 @@ elif command -v zig >/dev/null 2>&1; then
 fi
 if ((${#zig_cmd[@]} > 0)); then
 	if (cd "$DISTRO_DIR/appearance" && "${zig_cmd[@]}" build test >"$TMP/err" 2>&1); then
-		pass "distro-appearance builds and tests (${zig_cmd[*]})"
+		pass "a-appearance builds and tests (${zig_cmd[*]})"
 	else
-		fail "distro-appearance build/test failed:"
+		fail "a-appearance build/test failed:"
 		sed 's/^/    /' "$TMP/err" >&2
 	fi
-	if [[ ! -f "$DISTRO_DIR/packages/distro-themes/PKGBUILD" ]] ||
-		grep -q '^arch=('"'"'any'"'"')' "$DISTRO_DIR/packages/distro-themes/PKGBUILD"; then
-		fail "distro-themes PKGBUILD must not declare arch=('any') (it ships a compiled binary)"
+	if [[ ! -f "$DISTRO_DIR/packages/a-themes/PKGBUILD" ]] ||
+		grep -q '^arch=('"'"'any'"'"')' "$DISTRO_DIR/packages/a-themes/PKGBUILD"; then
+		fail "a-themes PKGBUILD must not declare arch=('any') (it ships a compiled binary)"
+	fi
+	if [[ ! -f "$DISTRO_DIR/packages/a-meta/PKGBUILD" ]] ||
+		! grep -q "^arch=('any')" "$DISTRO_DIR/packages/a-meta/PKGBUILD"; then
+		fail "a-meta PKGBUILD must declare arch=('any')"
 	fi
 else
-	skip "no compatible zig/mise for distro-appearance build check"
+	skip "no compatible zig/mise for a-appearance build check"
 fi
 
 # --- repo-add / keyring placeholder guard ------------------------------------------
@@ -285,6 +345,70 @@ if [[ -n $(find "$DISTRO_DIR" -type f \( -name '*.key' -o -name '*.sec' -o -name
 else
 	pass "no private key material found in distro/"
 fi
+
+# --- legacy installed-name guard ---------------------------------------------------
+# Source paths (distro/...) and deprecated DISTRO_* env fallbacks are allowed;
+# installed paths, package names, repo names and live helper names are not.
+legacy_re='(/usr/share/distro\b|/usr/lib/distro\b|/etc/distro\b|/run/distro-repo\b|/usr/share/distro-keyring\b|/usr/share/pacman/keyrings/distro\b|/etc/pacman\.d/distro\b|/usr/bin/distro-|/usr/local/bin/distro-|\bdistro\.db\b|\bdistro\.files\b|\bdistro\.conf\b|\bdistro\.gpg\b|\bdistro\.preset\b|\bdistro-online\.conf\b|\bdistro-(base|themes|keyring|appearance|install|offline-repo|live-init|update|doctor|logind|brightness|led|volume|repo)\b|\[distro\])'
+legacy_roots=(
+	"$SCRIPT_DIR"
+	"$DISTRO_DIR/iso"
+	"$DISTRO_DIR/system"
+	"$DISTRO_DIR/packages"
+	"$DISTRO_DIR/themes"
+	"$DISTRO_DIR/appearance/src"
+)
+if [[ -f "$DISTRO_DIR/appearance/build.zig" ]]; then
+	legacy_roots+=("$DISTRO_DIR/appearance/build.zig")
+fi
+legacy_hits=
+for root in "${legacy_roots[@]}"; do
+	[[ -e $root ]] || continue
+	if [[ -f $root ]]; then
+		hits=$(grep -nIH -E "$legacy_re" -- "$root" 2>/dev/null || true)
+	else
+		hits=$(grep -nIHr -E "$legacy_re" \
+			--exclude=lint.sh \
+			--exclude-dir=out \
+			--exclude-dir=.zig-cache \
+			--exclude-dir=zig-cache \
+			--exclude-dir=zig-out \
+			-- "$root" 2>/dev/null || true)
+	fi
+	if [[ -n $hits ]]; then
+		# a-base's upgrade migration detects old drop-ins generated by the
+		# previous installer; that legacy marker is intentional.
+		hits=$(printf '%s\n' "$hits" | grep -vF 'Generated by distro-install' || true)
+	fi
+	if [[ -n $hits ]]; then
+		legacy_hits+="$hits"$'\n'
+	fi
+done
+if [[ -n $legacy_hits ]]; then
+	fail "legacy installed names remain (rename to a-*/[a]/* paths; legacy DISTRO_* env fallbacks are allowed):"
+	printf '%s' "$legacy_hits" | sed 's/^/    /' >&2
+else
+	pass "no legacy installed names in scripts/ISO/packages/system"
+fi
+
+# --- script self-tests -------------------------------------------------------------
+for test_name in test-a-update.sh test-publish-github.sh; do
+	test_path="$SCRIPT_DIR/$test_name"
+	if [[ ! -f $test_path ]]; then
+		if [[ $test_name == test-a-update.sh ]]; then
+			skip "$test_name not present"
+		else
+			fail "missing test script $test_name"
+		fi
+		continue
+	fi
+	if bash "$test_path" >"$TMP/$test_name.out" 2>&1; then
+		pass "ran $test_name"
+	else
+		fail "$test_name failed:"
+		sed 's/^/    /' "$TMP/$test_name.out" >&2
+	fi
+done
 
 if ((FAIL > 0)); then
 	printf '\nlint: %d failure(s)\n' "$FAIL" >&2

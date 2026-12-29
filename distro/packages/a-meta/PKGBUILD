@@ -1,0 +1,21 @@
+# Maintainer: a maintainers
+#
+# a-meta is an empty meta package that pulls in the complete a stack:
+# repository keyring, terminal, system integration and themes.
+# A_PKGVER / A_PKGREL override the version and release (CI uses this).
+
+pkgname=a-meta
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
+pkgdesc="Meta package installing the complete a console stack (a, a-base, a-themes, a-keyring)"
+arch=('any')
+url="https://github.com/jkingston/a"
+# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+license=('LicenseRef-a')
+depends=('a-keyring' 'a' 'a-base' 'a-themes')
+source=()
+sha256sums=()
+
+package() {
+  :
+}

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# distro-offline-repo — live-ISO helper for the baked-in offline repository.
+# a-offline-repo — live-ISO helper for the baked-in offline repository.
 #
 # The offline repository lives in the read-only squashfs at
-# /usr/share/distro/repo/$arch. Because systemd mounts a fresh tmpfs on /run at
-# boot, this helper (and tmpfiles.d/distro-repo.conf) recreates the stable
-# symlink /run/distro-repo -> /usr/share/distro/repo and populates the live
-# pacman keyring with the distro public key. Live /etc/pacman.d/distro.conf
-# points pacman at file:///run/distro-repo/$arch.
+# /usr/share/a/repo/$arch. Because systemd mounts a fresh tmpfs on /run at
+# boot, this helper (and tmpfiles.d/a-repo.conf) recreates the stable
+# symlink /run/a-repo -> /usr/share/a/repo and populates the live
+# pacman keyring with the a public key. Live /etc/pacman.d/a.conf
+# points pacman at file:///run/a-repo/$arch.
 #
 # Commands: setup | check | path | list | --help
 # Exit codes: 0 ok, 1 failure, 2 usage.
@@ -14,30 +14,29 @@
 set -u
 
 prog=${0##*/}
-ARCH=${DISTRO_ARCH:-$(uname -m)}
-BAKED_REPO=${DISTRO_ISO_REPO:-/usr/share/distro/repo}
-RUN_REPO=${DISTRO_RUN_REPO:-/run/distro-repo}
-KEYRING_DIR=${DISTRO_KEYRING_DIR:-/usr/share/pacman/keyrings}
-KEYRING_NAME=${DISTRO_KEYRING_NAME:-distro}
-GNUPG_DIR=${DISTRO_GNUPG_DIR:-/etc/pacman.d/gnupg}
+ARCH=${A_ARCH:-${DISTRO_ARCH:-$(uname -m)}}
+BAKED_REPO=${A_ISO_REPO:-${DISTRO_ISO_REPO:-/usr/share/a/repo}}
+RUN_REPO=${A_RUN_REPO:-${DISTRO_RUN_REPO:-/run/a-repo}}
+KEYRING_DIR=${A_KEYRING_DIR:-${DISTRO_KEYRING_DIR:-/usr/share/pacman/keyrings}}
+KEYRING_NAME=${A_KEYRING_NAME:-${DISTRO_KEYRING_NAME:-a}}
+GNUPG_DIR=${A_GNUPG_DIR:-${DISTRO_GNUPG_DIR:-/etc/pacman.d/gnupg}}
 
 usage() {
 	cat <<'EOF'
-Usage: distro-offline-repo <command>
+Usage: a-offline-repo <command>
 
 Commands:
-  setup   create /run/distro-repo -> /usr/share/distro/repo and populate the
-          pacman keyring with the distro public key (idempotent; run at boot
-          by distro-live-init.service)
+  setup   create /run/a-repo -> /usr/share/a/repo and populate the
+          pacman keyring with the a public key (idempotent; run at boot
+          by a-live-init.service)
   check   verify the offline repository and keyring are readable and report
           package count and signature status (exit 1 if unusable)
-  path    print the repository directory (file:///run/distro-repo/$arch)
+  path    print the repository directory (file:///run/a-repo/$arch)
   list    list package file names in the offline repository
   -h, --help
 
 Environment overrides (testing):
-  DISTRO_ARCH, DISTRO_ISO_REPO, DISTRO_RUN_REPO, DISTRO_KEYRING_DIR,
-  DISTRO_GNUPG_DIR
+  A_ARCH, A_ISO_REPO, A_RUN_REPO, A_KEYRING_DIR, A_GNUPG_DIR
 EOF
 }
 
@@ -75,7 +74,7 @@ cmd_setup() {
 	fi
 
 	if [[ ! -f "$KEYRING_DIR/${KEYRING_NAME}.gpg" ]]; then
-		warn "no public keyring at $KEYRING_DIR/${KEYRING_NAME}.gpg; cannot populate pacman keyring (placeholder distro-keyring or unsigned dev build?)"
+		warn "no public keyring at $KEYRING_DIR/${KEYRING_NAME}.gpg; cannot populate pacman keyring (placeholder a-keyring or unsigned dev build?)"
 		return "$rc"
 	fi
 	if ! command -v pacman-key >/dev/null 2>&1; then
@@ -112,7 +111,7 @@ cmd_setup() {
 		fi
 	fi
 
-	if [[ ! -f "$dir/distro.db" && ! -f "$dir/distro.db.tar.gz" ]]; then
+	if [[ ! -f "$dir/a.db" && ! -f "$dir/a.db.tar.gz" ]]; then
 		warn "offline repository database missing under $dir"
 		rc=1
 	fi
@@ -127,11 +126,11 @@ cmd_check() {
 		fail "offline repository directory not found: $dir (run '$prog setup')"
 		return 1
 	fi
-	if [[ -f "$dir/distro.db" || -f "$dir/distro.db.tar.gz" ]]; then
+	if [[ -f "$dir/a.db" || -f "$dir/a.db.tar.gz" ]]; then
 		db=1
 	fi
 	pkgs=$(find "$dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' 2>/dev/null | wc -l | tr -d '[:space:]')
-	if [[ -f "$dir/distro.db.tar.gz.sig" || -f "$dir/distro.db.sig" ]]; then
+	if [[ -f "$dir/a.db.tar.gz.sig" || -f "$dir/a.db.sig" ]]; then
 		signed=1
 	fi
 	if [[ -f "$KEYRING_DIR/${KEYRING_NAME}.gpg" ]]; then
@@ -139,7 +138,7 @@ cmd_check() {
 	fi
 
 	if ((db == 0)); then
-		fail "repository database distro.db missing in $dir"
+		fail "repository database a.db missing in $dir"
 		rc=1
 	fi
 	if ((pkgs == 0)); then
@@ -147,10 +146,10 @@ cmd_check() {
 		rc=1
 	fi
 	if ((signed == 0)); then
-		warn "repository database is NOT signed (dev/unsigned build; pass --allow-insecure to distro-install)"
+		warn "repository database is NOT signed (dev/unsigned build; pass --allow-insecure to a-install)"
 	fi
 	if ((keyring == 0)); then
-		warn "distro public keyring missing at $KEYRING_DIR/${KEYRING_NAME}.gpg"
+		warn "a public keyring missing at $KEYRING_DIR/${KEYRING_NAME}.gpg"
 	fi
 
 	printf 'repo: %s\n' "$dir"

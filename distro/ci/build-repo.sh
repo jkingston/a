@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build-repo.sh — build the distro packages and publish a pacman repository.
+# build-repo.sh — build the a packages and publish a pacman repository.
 #
 # Pipeline:
 #   1. stage each package's source tarball from the monorepo working tree
@@ -9,14 +9,14 @@
 #   3. optional namcap report
 #   4. assemble $OUT/repo/$arch, repo-add [--sign], publish public key
 #
-# Signing: DISTRO_SIGN_KEY (or GPGKEY) selects the GnuPG key for
+# Signing: A_SIGN_KEY (or GPGKEY) selects the GnuPG key for
 # `repo-add --sign --key`. Without it the repository is built UNSIGNED with a
 # warning (pass --require-sign to make that an error, as CI should).
 #
 # Local mode requires makepkg (base-devel) and the packages' makedepends to be
-# installed on the host; dependency resolution is skipped because distro
-# packages depend on each other (a -> distro-base -> distro-themes) and are not
-# in the official repos. Prefer --mode chroot on an Arch build host.
+# installed on the host; dependency resolution is skipped because a packages
+# depend on each other (a -> a-base -> a-themes) and are not in the official
+# repos. Prefer --mode chroot on an Arch build host.
 
 set -Eeuo pipefail
 
@@ -27,42 +27,42 @@ source "$SCRIPT_DIR/lib/common.sh"
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 DISTRO_DIR="$REPO_ROOT/distro"
 
-PKGVER=${DISTRO_PKGVER:-0.1.0}
-PKGREL=${DISTRO_PKGREL:-1}
-OUT_DIR=${DISTRO_OUT:-$SCRIPT_DIR/out}
-ARCH=${DISTRO_ARCH:-x86_64}
-MODE=${DISTRO_BUILD_MODE:-auto}
-SIGN_KEY=${DISTRO_SIGN_KEY:-${GPGKEY:-}}
-PUBKEY_FILE=${DISTRO_PUBKEY_FILE:-}
-KEY_FINGERPRINT=${DISTRO_KEY_FINGERPRINT:-}
+PKGVER=${A_PKGVER:-${DISTRO_PKGVER:-0.1.0}}
+PKGREL=${A_PKGREL:-${DISTRO_PKGREL:-1}}
+OUT_DIR=${A_OUT:-${DISTRO_OUT:-$SCRIPT_DIR/out}}
+ARCH=${A_ARCH:-${DISTRO_ARCH:-x86_64}}
+MODE=${A_BUILD_MODE:-${DISTRO_BUILD_MODE:-auto}}
+SIGN_KEY=${A_SIGN_KEY:-${DISTRO_SIGN_KEY:-${GPGKEY:-}}}
+PUBKEY_FILE=${A_PUBKEY_FILE:-${DISTRO_PUBKEY_FILE:-}}
+KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-${DISTRO_KEY_FINGERPRINT:-}}
 DRY_RUN=${DRY_RUN:-0}
 INSECURE=0
 REQUIRE_SIGN=0
 KEEP_WORK=0
 RUN_NAMCAP=1
 
-ALL_PACKAGES=(distro-keyring a distro-base distro-themes)
+ALL_PACKAGES=(a-keyring a a-base a-themes a-meta)
 PACKAGES=("${ALL_PACKAGES[@]}")
 
 usage() {
 	cat <<'EOF'
 Usage: build-repo.sh [options]
 
-Builds the distro packages in dependency order and publishes a pacman
-repository under <out>/repo/<arch>/ (database name: distro).
+Builds the a packages in dependency order and publishes a pacman
+repository under <out>/repo/<arch>/ (database name: a).
 
 Options:
-  --version VER        package version (default: $DISTRO_PKGVER or 0.1.0)
-  --pkgrel N           package release number (default: $DISTRO_PKGREL or 1)
-  --out DIR            output root (default: $DISTRO_OUT or distro/ci/out)
-  --arch ARCH          target architecture (default: $DISTRO_ARCH or x86_64)
-  --mode MODE          auto | chroot | local   (default: $DISTRO_BUILD_MODE or auto)
+  --version VER        package version (default: $A_PKGVER or 0.1.0)
+  --pkgrel N           package release number (default: $A_PKGREL or 1)
+  --out DIR            output root (default: $A_OUT or distro/ci/out)
+  --arch ARCH          target architecture (default: $A_ARCH or x86_64)
+  --mode MODE          auto | chroot | local   (default: $A_BUILD_MODE or auto)
                          auto: chroot via pkgctl when available, else local
   --only LIST          comma-separated subset of packages to build
-  --sign-key KEYID     GnuPG key for repo-add --sign (default: $DISTRO_SIGN_KEY / $GPGKEY)
-  --pubkey FILE        public key to stage in distro-keyring (default: $DISTRO_PUBKEY_FILE
-                       or distro/ci/keys/distro-pubkey.asc)
-  --fingerprint FPR    expected primary key fingerprint (default: $DISTRO_KEY_FINGERPRINT)
+  --sign-key KEYID     GnuPG key for repo-add --sign (default: $A_SIGN_KEY / $GPGKEY)
+  --pubkey FILE        public key to stage in a-keyring (default: $A_PUBKEY_FILE
+                       or distro/ci/keys/a-pubkey.asc)
+  --fingerprint FPR    expected primary key fingerprint (default: $A_KEY_FINGERPRINT)
   --require-sign       fail when no signing key is available
   --insecure           build an unsigned repo even if a signing key is configured
   --no-namcap          skip the namcap report
@@ -70,14 +70,14 @@ Options:
   --dry-run            print the commands without building anything
   -h, --help           show this help
 
-Environment: DISTRO_PKGVER, DISTRO_PKGREL, DISTRO_OUT, DISTRO_ARCH,
-DISTRO_BUILD_MODE, DISTRO_SIGN_KEY, DISTRO_PUBKEY_FILE,
-DISTRO_KEY_FINGERPRINT, DISTRO_USE_CHROOT, PKGCTL_BUILD_ARGS, DRY_RUN.
+Environment: A_PKGVER, A_PKGREL, A_OUT, A_ARCH,
+A_BUILD_MODE, A_SIGN_KEY, A_PUBKEY_FILE,
+A_KEY_FINGERPRINT, A_USE_CHROOT, PKGCTL_BUILD_ARGS, DRY_RUN.
 
 Outputs:
-  <out>/repo/<arch>/distro.db.tar.gz (+ .sig when signed, distro.files*)
-  <out>/repo/<arch>/*.pkg.tar.zst
-  <out>/repo/distro-pubkey.asc          (when a public key is known)
+  <out>/repo/<arch>/a.db.tar.gz (+ .sig when signed, a.files*)
+  <out>/repo/<arch>/*.pkg.tar.zst (+ .sig when signed)
+  <out>/repo/a-pubkey.asc               (when a public key is known)
 EOF
 }
 
@@ -178,11 +178,11 @@ if ((INSECURE)); then
 	SIGN_KEY=
 fi
 if ((REQUIRE_SIGN)) && [[ -z $SIGN_KEY ]]; then
-	die "--require-sign given but no signing key (set DISTRO_SIGN_KEY or pass --sign-key)"
+	die "--require-sign given but no signing key (set A_SIGN_KEY or pass --sign-key)"
 fi
 
 if [[ $MODE == auto ]]; then
-	if [[ ${DISTRO_USE_CHROOT:-1} != 0 ]] && have pkgctl; then
+	if [[ ${A_USE_CHROOT:-${DISTRO_USE_CHROOT:-1}} != 0 ]] && have pkgctl; then
 		MODE=chroot
 	else
 		MODE=local
@@ -202,7 +202,7 @@ fi
 if [[ -n $SIGN_KEY ]]; then
 	require_cmds repo-add gpg
 else
-	warn "no signing key configured (DISTRO_SIGN_KEY / --sign-key); repository database will be UNSIGNED"
+	warn "no signing key configured (A_SIGN_KEY / --sign-key); repository database will be UNSIGNED"
 fi
 if ! have namcap && ((RUN_NAMCAP)); then
 	warn "namcap not installed; skipping package lint report (install namcap / pacman-contrib)"
@@ -217,7 +217,7 @@ REPO_DIR="$OUT_DIR/repo"
 PUBLISH_DIR="$REPO_DIR/$ARCH"
 ARTIFACTS_DIR="$OUT_DIR/artifacts/$ARCH"
 
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/distro-repo.XXXXXX")
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/a-repo.XXXXXX")
 cleanup() {
 	if ((KEEP_WORK)); then
 		log "keeping work directory: $WORK_DIR"
@@ -232,15 +232,15 @@ work_pubkey=
 if [[ -n $PUBKEY_FILE ]]; then
 	[[ -r $PUBKEY_FILE ]] || die "public key file not readable: $PUBKEY_FILE"
 	work_pubkey=$PUBKEY_FILE
-elif [[ -r "$DISTRO_DIR/ci/keys/distro-pubkey.asc" ]]; then
-	work_pubkey="$DISTRO_DIR/ci/keys/distro-pubkey.asc"
+elif [[ -r "$DISTRO_DIR/ci/keys/a-pubkey.asc" ]]; then
+	work_pubkey="$DISTRO_DIR/ci/keys/a-pubkey.asc"
 elif [[ -n $SIGN_KEY ]]; then
-	if have gpg && gpg --batch --yes --armor --export "$SIGN_KEY" >"$WORK_DIR/distro-pubkey.asc" 2>/dev/null &&
-		[[ -s "$WORK_DIR/distro-pubkey.asc" ]]; then
-		work_pubkey="$WORK_DIR/distro-pubkey.asc"
+	if have gpg && gpg --batch --yes --armor --export "$SIGN_KEY" >"$WORK_DIR/a-pubkey.asc" 2>/dev/null &&
+		[[ -s "$WORK_DIR/a-pubkey.asc" ]]; then
+		work_pubkey="$WORK_DIR/a-pubkey.asc"
 		log "exported public key for '$SIGN_KEY' from local GnuPG keyring"
 	else
-		warn "could not export a public key for '$SIGN_KEY'; distro-keyring will be a placeholder"
+		warn "could not export a public key for '$SIGN_KEY'; a-keyring will be a placeholder"
 	fi
 fi
 if [[ -n $work_pubkey ]] && have gpg; then
@@ -270,7 +270,7 @@ if [[ -n $SIGN_KEY && -n $work_pubkey ]] && have gpg; then
 	fi
 fi
 if [[ -z $work_pubkey ]]; then
-	warn "no public key available (set DISTRO_PUBKEY_FILE, place distro/ci/keys/distro-pubkey.asc, or configure DISTRO_SIGN_KEY)"
+	warn "no public key available (set A_PUBKEY_FILE, place distro/ci/keys/a-pubkey.asc, or configure A_SIGN_KEY)"
 fi
 
 # --- staging ----------------------------------------------------------------
@@ -286,61 +286,68 @@ stage_package() {
 
 	[[ -f "$pkg_src/PKGBUILD" ]] || die "missing $pkg_src/PKGBUILD"
 	rm -rf -- "$stage" "$tarroot"
-	mkdir -p -- "$stage" "$tarroot/packaging"
+	mkdir -p -- "$stage"
 
 	cp -- "$pkg_src/PKGBUILD" "$stage/PKGBUILD"
 	# Bake the resolved version into the staged copy (literal defaults keep
 	# makepkg/pkgctl version parsing simple and work in clean chroots).
 	sed -i -E \
-		-e "s/DISTRO_PKGVER:-[^}]*/DISTRO_PKGVER:-${PKGVER}/" \
-		-e "s/DISTRO_PKGREL:-[^}]*/DISTRO_PKGREL:-${PKGREL}/" \
+		-e "s/A_PKGVER:-[^}]*/A_PKGVER:-${PKGVER}/" \
+		-e "s/A_PKGREL:-[^}]*/A_PKGREL:-${PKGREL}/" \
 		"$stage/PKGBUILD"
 	for f in "$pkg_src"/*.install; do
 		[[ -e $f ]] && cp -- "$f" "$stage/"
 	done
-	for f in "$pkg_src"/*; do
-		[[ -e $f ]] || continue
-		base=${f##*/}
-		[[ $base == PKGBUILD || $base == *.install ]] && continue
-		cp -a -- "$f" "$tarroot/packaging/"
-	done
 
-	case $pkg in
-	distro-keyring)
-		cp -- "$tarroot/packaging/README" "$tarroot/README"
-		if [[ -n $work_pubkey ]]; then
-			cp -- "$work_pubkey" "$tarroot/distro-pubkey.asc"
-		fi
-		;;
-	a)
-		# Monorepo build inputs (see build.zig / mise.toml at the repo root).
-		for f in build.zig build.zig.zon mise.toml src docs README.md; do
-			[[ -e "$REPO_ROOT/$f" ]] && cp -a -- "$REPO_ROOT/$f" "$tarroot/$f"
+	if [[ $pkg == a-meta ]]; then
+		# Metadata-only package: valid empty source tree, no payload.
+		mkdir -p -- "$tarroot"
+	else
+		mkdir -p -- "$tarroot/packaging"
+		for f in "$pkg_src"/*; do
+			[[ -e $f ]] || continue
+			base=${f##*/}
+			[[ $base == PKGBUILD || $base == *.install ]] && continue
+			cp -a -- "$f" "$tarroot/packaging/"
 		done
-		for f in "$REPO_ROOT"/LICENSE*; do
-			[[ -e $f ]] && cp -a -- "$f" "$tarroot/"
-		done
-		;;
-	distro-base)
-		cp -a -- "$DISTRO_DIR/system" "$tarroot/system"
-		;;
-	distro-themes)
-		if [[ -d "$DISTRO_DIR/themes" ]]; then
-			cp -a -- "$DISTRO_DIR/themes" "$tarroot/themes"
-		fi
-		if [[ -d "$DISTRO_DIR/appearance" ]]; then
-			mkdir -p -- "$tarroot/appearance"
-			tar -C "$DISTRO_DIR/appearance" \
-				--exclude=zig-out --exclude=.zig-cache --exclude=zig-cache \
-				-cf - . | tar -C "$tarroot/appearance" -xf -
-		fi
-		# mise-pinned Zig fallback (same as the `a` package).
-		[[ -e "$REPO_ROOT/mise.toml" ]] && cp -a -- "$REPO_ROOT/mise.toml" "$tarroot/mise.toml"
-		;;
-	*)
-		die "no staging rule for package '$pkg'"
-		;;
-	esac
+
+		case $pkg in
+		a-keyring)
+			cp -- "$tarroot/packaging/README" "$tarroot/README"
+			if [[ -n $work_pubkey ]]; then
+				cp -- "$work_pubkey" "$tarroot/a-pubkey.asc"
+			fi
+			;;
+		a)
+			# Monorepo build inputs (see build.zig / mise.toml at the repo root).
+			for f in build.zig build.zig.zon mise.toml src docs README.md; do
+				[[ -e "$REPO_ROOT/$f" ]] && cp -a -- "$REPO_ROOT/$f" "$tarroot/$f"
+			done
+			for f in "$REPO_ROOT"/LICENSE*; do
+				[[ -e $f ]] && cp -a -- "$f" "$tarroot/"
+			done
+			;;
+		a-base)
+			cp -a -- "$DISTRO_DIR/system" "$tarroot/system"
+			;;
+		a-themes)
+			if [[ -d "$DISTRO_DIR/themes" ]]; then
+				cp -a -- "$DISTRO_DIR/themes" "$tarroot/themes"
+			fi
+			if [[ -d "$DISTRO_DIR/appearance" ]]; then
+				mkdir -p -- "$tarroot/appearance"
+				tar -C "$DISTRO_DIR/appearance" \
+					--exclude=zig-out --exclude=.zig-cache --exclude=zig-cache \
+					-cf - . | tar -C "$tarroot/appearance" -xf -
+			fi
+			# mise-pinned Zig fallback (same as the `a` package).
+			[[ -e "$REPO_ROOT/mise.toml" ]] && cp -a -- "$REPO_ROOT/mise.toml" "$tarroot/mise.toml"
+			;;
+		*)
+			die "no staging rule for package '$pkg'"
+			;;
+		esac
+	fi
 
 	COPYFILE_DISABLE=1 tar -C "$WORK_DIR/tarroot" -czf "$stage/$tarball" "${pkg}-${PKGVER}"
 }
@@ -365,9 +372,12 @@ if ((DRY_RUN)); then
 	printf '[dry-run] publish -> %s\n' "$PUBLISH_DIR"
 	if [[ -n $SIGN_KEY ]]; then
 		printf '[dry-run] gpg --batch --yes --no-armor --local-user %q --detach-sign --output <pkg>.sig <pkg>\n' "$SIGN_KEY"
-		printf '[dry-run] (cd %q && repo-add --nocolor --sign --key %q distro.db.tar.gz *.pkg.tar.zst)\n' "$PUBLISH_DIR" "$SIGN_KEY"
+		printf '[dry-run] (cd %q && repo-add --nocolor --sign --key %q a.db.tar.gz *.pkg.tar.zst)\n' "$PUBLISH_DIR" "$SIGN_KEY"
 	else
-		printf '[dry-run] (cd %q && repo-add --nocolor distro.db.tar.gz *.pkg.tar.zst)\n' "$PUBLISH_DIR"
+		printf '[dry-run] (cd %q && repo-add --nocolor a.db.tar.gz *.pkg.tar.zst)\n' "$PUBLISH_DIR"
+	fi
+	if [[ -n $work_pubkey ]]; then
+		printf '[dry-run] copy %s -> %s/a-pubkey.asc\n' "$work_pubkey" "$REPO_DIR"
 	fi
 	exit 0
 fi
@@ -392,7 +402,7 @@ for pkg in "${PACKAGES[@]}"; do
 		log "building $pkg with local makepkg (--nodeps)"
 		(
 			cd "$stage"
-			DISTRO_PKGVER="$PKGVER" DISTRO_PKGREL="$PKGREL" PKGEXT=.pkg.tar.zst \
+			A_PKGVER="$PKGVER" A_PKGREL="$PKGREL" PKGEXT=.pkg.tar.zst \
 				makepkg --force --cleanbuild --nodeps --noconfirm --nocolor
 		) || die "makepkg failed for $pkg (are makedepends and runtime deps installed?)"
 	fi
@@ -422,7 +432,7 @@ shopt -u nullglob
 ((${#built_pkgs[@]} > 0)) || die "no packages were built"
 
 # Detached package signatures: pacman's SigLevel = Required DatabaseOptional
-# (used by the live/target distro.conf) verifies both the database and each
+# (used by the live/target a.conf) verifies both the database and each
 # package, so sign every built package when a signing key is configured.
 if [[ -n $SIGN_KEY ]]; then
 	log "signing package files with ${KEY_FINGERPRINT:-$SIGN_KEY}"
@@ -446,25 +456,35 @@ repo_add_args=(--nocolor)
 if [[ -n $SIGN_KEY ]]; then
 	repo_add_args+=(--sign --key "$SIGN_KEY")
 fi
-log "creating repository database distro.db.tar.gz"
+log "creating repository database a.db.tar.gz"
 (
 	cd "$PUBLISH_DIR"
-	repo-add "${repo_add_args[@]}" distro.db.tar.gz ./*.pkg.tar.zst
+	repo-add "${repo_add_args[@]}" a.db.tar.gz ./*.pkg.tar.zst
 )
 
+[[ -e "$PUBLISH_DIR/a.db" || -L "$PUBLISH_DIR/a.db" ]] || ln -sf a.db.tar.gz "$PUBLISH_DIR/a.db"
+[[ -e "$PUBLISH_DIR/a.files" || -L "$PUBLISH_DIR/a.files" ]] || ln -sf a.files.tar.gz "$PUBLISH_DIR/a.files"
 if [[ -n $SIGN_KEY ]]; then
-	[[ -f "$PUBLISH_DIR/distro.db.tar.gz.sig" ]] ||
-		die "repo-add did not produce distro.db.tar.gz.sig (check the GnuPG key and pinentry)"
-	[[ -f "$PUBLISH_DIR/distro.db.sig" ]] || ln -sf distro.db.tar.gz.sig "$PUBLISH_DIR/distro.db.sig"
+	[[ -f "$PUBLISH_DIR/a.db.tar.gz.sig" ]] ||
+		die "repo-add did not produce a.db.tar.gz.sig (check the GnuPG key and pinentry)"
+	[[ -e "$PUBLISH_DIR/a.db.sig" || -L "$PUBLISH_DIR/a.db.sig" ]] || ln -sf a.db.tar.gz.sig "$PUBLISH_DIR/a.db.sig"
+	[[ -f "$PUBLISH_DIR/a.files.tar.gz" ]] || die "repo-add did not produce a.files.tar.gz"
+	if [[ ! -f "$PUBLISH_DIR/a.files.tar.gz.sig" ]]; then
+		gpg --batch --yes --no-armor --local-user "$SIGN_KEY" --detach-sign \
+			--output "$PUBLISH_DIR/a.files.tar.gz.sig" "$PUBLISH_DIR/a.files.tar.gz" ||
+			die "failed to sign a.files.tar.gz"
+	fi
+	[[ -e "$PUBLISH_DIR/a.files.sig" || -L "$PUBLISH_DIR/a.files.sig" ]] || ln -sf a.files.tar.gz.sig "$PUBLISH_DIR/a.files.sig"
 	for f in "$PUBLISH_DIR"/*.pkg.tar.zst; do
 		[[ -f "${f}.sig" ]] || die "missing package signature: ${f}.sig"
 	done
 else
-	rm -f -- "$PUBLISH_DIR/distro.db.tar.gz.sig" "$PUBLISH_DIR/distro.db.sig"
+	rm -f -- "$PUBLISH_DIR/a.db.tar.gz.sig" "$PUBLISH_DIR/a.db.sig" \
+		"$PUBLISH_DIR/a.files.tar.gz.sig" "$PUBLISH_DIR/a.files.sig"
 fi
 
 if [[ -n $work_pubkey ]]; then
-	cp -f -- "$work_pubkey" "$REPO_DIR/distro-pubkey.asc"
+	cp -f -- "$work_pubkey" "$REPO_DIR/a-pubkey.asc"
 fi
 
 log "published repository: $PUBLISH_DIR"

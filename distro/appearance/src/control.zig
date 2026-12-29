@@ -91,11 +91,12 @@ fn describeTerm(allocator: std.mem.Allocator, term: std.process.Child.Term) []co
     };
 }
 
-/// Locates the `actl` binary: `$DISTRO_ACTL` if set, else the first `actl`
-/// regular file along `$PATH`. Returns a path allocated with `allocator`.
+/// Locates the `actl` binary: `$A_ACTL` if set (with deprecated
+/// `$DISTRO_ACTL` fallback), else the first `actl` regular file along
+/// `$PATH`. Returns a path allocated with `allocator`.
 pub fn locateActl(allocator: std.mem.Allocator, io: Io, env: env_mod.Env) ?[]const u8 {
-    if (env.get("DISTRO_ACTL")) |override| {
-        if (override.len > 0) return allocator.dupe(u8, override) catch null;
+    if (actlOverride(env, "A_ACTL", "DISTRO_ACTL")) |override| {
+        return allocator.dupe(u8, override) catch null;
     }
     const path_env = env.get("PATH") orelse return null;
     var it = std.mem.splitScalar(u8, path_env, ':');
@@ -104,6 +105,15 @@ pub fn locateActl(allocator: std.mem.Allocator, io: Io, env: env_mod.Env) ?[]con
         const candidate = std.fs.path.join(allocator, &.{ dir, "actl" }) catch continue;
         if (fsutil.kind(io, candidate)) |k| {
             if (k == .file) return candidate;
+        }
+    }
+    return null;
+}
+
+fn actlOverride(env: env_mod.Env, primary: []const u8, deprecated: []const u8) ?[]const u8 {
+    for ([_][]const u8{ primary, deprecated }) |key| {
+        if (env.get(key)) |value| {
+            if (value.len > 0) return value;
         }
     }
     return null;
@@ -149,21 +159,21 @@ test "runCapture reports ok, failed and missing commands without erroring" {
     try std.testing.expectEqual(Status.skipped, empty.status);
 }
 
-test "send uses DISTRO_ACTL, captures output, and skips when actl is absent" {
+test "send uses A_ACTL, captures output, and skips when actl is absent" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
 
     const echo_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
-        .{ .key = "DISTRO_ACTL", .value = "/bin/echo" },
+        .{ .key = "A_ACTL", .value = "/bin/echo" },
     });
     const ok = send(a, io, echo_env, &.{ "theme", "set", "catppuccin-mocha" });
     try std.testing.expectEqual(Status.ok, ok.status);
     try std.testing.expectEqualStrings("theme set catppuccin-mocha", ok.detail);
 
     const false_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
-        .{ .key = "DISTRO_ACTL", .value = "/usr/bin/false" },
+        .{ .key = "A_ACTL", .value = "/usr/bin/false" },
     });
     const failed = send(a, io, false_env, &.{ "appearance", "set", "dark" });
     try std.testing.expectEqual(Status.failed, failed.status);
@@ -178,6 +188,18 @@ test "send uses DISTRO_ACTL, captures output, and skips when actl is absent" {
 
     const no_actl = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{});
     try std.testing.expect(locateActl(a, io, no_actl) == null);
+
+    // Deprecated DISTRO_ACTL fallback is still honored when A_ACTL is absent,
+    // and A_ACTL wins when both are set.
+    const legacy_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
+        .{ .key = "DISTRO_ACTL", .value = "/bin/echo" },
+    });
+    try std.testing.expectEqualStrings("/bin/echo", locateActl(a, io, legacy_env).?);
+    const both_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
+        .{ .key = "A_ACTL", .value = "/bin/echo" },
+        .{ .key = "DISTRO_ACTL", .value = "/usr/bin/false" },
+    });
+    try std.testing.expectEqualStrings("/bin/echo", locateActl(a, io, both_env).?);
 }
 
 test "locateActl searches PATH entries in order" {

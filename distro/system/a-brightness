@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# distro-brightness: generic display-backlight control through systemd-logind.
+# a-brightness: generic display-backlight control through systemd-logind.
 #
 # Reads /sys/class/backlight/<device>/{brightness,max_brightness} and writes via
 # org.freedesktop.login1.Session.SetBrightness("backlight", <device>, raw).
 # There is no direct-sysfs fallback: if logind refuses, the command fails with
 # an explanation. No hardware-specific device names are hard-coded; the first
-# backlight device (alphabetical) is used unless --device/DISTRO_BACKLIGHT is set.
+# backlight device (alphabetical) is used unless --device/A_BACKLIGHT is set.
 
 set -u
 
-_lib="${DISTRO_LOGIND_LIB:-/usr/lib/distro/logind.sh}"
+_lib="${A_LOGIND_LIB:-${DISTRO_LOGIND_LIB:-/usr/lib/a/logind.sh}}"
 if [[ ! -r $_lib ]]; then
 	_here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-	[[ -r "$_here/distro-logind.sh" ]] && _lib="$_here/distro-logind.sh"
+	[[ -r "$_here/a-logind.sh" ]] && _lib="$_here/a-logind.sh"
 fi
 if [[ ! -r $_lib ]]; then
-	echo "distro-brightness: cannot locate distro-logind.sh" >&2
+	echo "a-brightness: cannot locate a-logind.sh" >&2
 	exit 1
 fi
-# shellcheck source=distro-logind.sh
+# shellcheck source=a-logind.sh
 source "$_lib"
 
 prog=${0##*/}
 
 usage() {
 	cat <<'EOF'
-Usage: distro-brightness [options] <command> [argument]
+Usage: a-brightness [options] <command> [argument]
 
 Commands:
   list                 list backlight devices with current/max raw values
@@ -35,14 +35,15 @@ Commands:
   down [PERCENT]       decrease by PERCENT (default: --step, 5)
 
 Options:
-  -d, --device NAME    backlight device (default: $DISTRO_BACKLIGHT or first)
+  -d, --device NAME    backlight device (default: $A_BACKLIGHT or first)
   -s, --step PERCENT   default step for up/down (default: 5)
   -h, --help           show this help
 
 Environment:
-  DISTRO_BACKLIGHT     default device name
-  DISTRO_SYSFS_ROOT    alternate sysfs root (testing)
-  DISTRO_DRY_RUN=1     print the logind call without changing anything
+  A_BACKLIGHT          default device name
+  A_SYSFS_ROOT         alternate sysfs root (testing)
+  A_DRY_RUN=1          print the logind call without changing anything
+  (legacy DISTRO_* aliases are accepted as fallbacks)
 
 Brightness changes are requested through systemd-logind SetBrightness; an
 active local session is required. On failure the command prints the logind
@@ -59,7 +60,7 @@ valid_percent() {
 	[[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 0 && 10#$1 <= 100))
 }
 
-device=${DISTRO_BACKLIGHT:-}
+device=${A_BACKLIGHT:-${DISTRO_BACKLIGHT:-}}
 step=5
 action=
 arg=
@@ -119,12 +120,12 @@ valid_percent "$step" || die "invalid step '$step' (expected 0-100)"
 devices=()
 while IFS= read -r d; do
 	[[ -n $d ]] && devices+=("$d")
-done < <(distro_list_class backlight)
+done < <(a_list_class backlight)
 
 resolve_device() {
 	if [[ -z $device ]]; then
 		if ((${#devices[@]} == 0)); then
-			die "no backlight devices found under $(distro_sysfs_root)/class/backlight"
+			die "no backlight devices found under $(a_sysfs_root)/class/backlight"
 		fi
 		device=${devices[0]}
 		return 0
@@ -140,9 +141,9 @@ resolve_device() {
 
 read_numbers() {
 	local _max _cur
-	_max=$(distro_read_sysfs backlight "$device" max_brightness 2>/dev/null) ||
+	_max=$(a_read_sysfs backlight "$device" max_brightness 2>/dev/null) ||
 		die "cannot read max_brightness for backlight '$device'"
-	_cur=$(distro_read_sysfs backlight "$device" brightness 2>/dev/null) ||
+	_cur=$(a_read_sysfs backlight "$device" brightness 2>/dev/null) ||
 		die "cannot read brightness for backlight '$device'"
 	_max=${_max//[[:space:]]/}
 	_cur=${_cur//[[:space:]]/}
@@ -156,14 +157,14 @@ read_numbers() {
 
 describe() {
 	local dev=$1 raw=$2 mx=$3 pct
-	pct=$(distro_raw_to_pct "$raw" "$mx")
+	pct=$(a_raw_to_pct "$raw" "$mx")
 	printf '%s: %s%% (%s/%s)\n' "$dev" "$pct" "$raw" "$mx"
 }
 
 case $action in
 list)
 	if ((${#devices[@]} == 0)); then
-		echo "no backlight devices found under $(distro_sysfs_root)/class/backlight" >&2
+		echo "no backlight devices found under $(a_sysfs_root)/class/backlight" >&2
 		exit 1
 	fi
 	for d in "${devices[@]}"; do
@@ -184,7 +185,7 @@ set)
 	valid_percent "$arg" || die "invalid percentage '$arg' (expected 0-100)"
 	resolve_device
 	read_numbers
-	target=$(distro_pct_to_raw "$((10#$arg))" "$max")
+	target=$(a_pct_to_raw "$((10#$arg))" "$max")
 	((target > max)) && target=$max
 	logind_set_brightness backlight "$device" "$target" || exit 1
 	describe "$device" "$target" "$max"

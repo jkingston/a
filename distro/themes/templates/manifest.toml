@@ -1,4 +1,4 @@
-# Template manifest for the distro theme compiler (`appearance apply`).
+# Template manifest for the `a` theme compiler (`a-appearance apply`).
 #
 # Targets are relative to $XDG_CONFIG_HOME; sources are relative to this
 # templates/ directory. `{id}` expands to the selected theme's meta.id.
@@ -11,7 +11,7 @@ schema = 1
 [btop]
 # Edited surgically: only the active color_theme line is replaced or appended.
 conf = "btop/btop.conf"
-color_theme = "distro-{id}"
+color_theme = "a-{id}"
 
 [hooks.tmux]
 # Sources the generated fragment into the running tmux server. Exits non-zero
@@ -28,19 +28,19 @@ optional = true
 
 [templates.tmux]
 enabled = true
-source = "tmux/distro-theme.conf.tmpl"
-target = "tmux/distro-theme.conf"
+source = "tmux/a-theme.conf.tmpl"
+target = "tmux/a-theme.conf"
 reload = "tmux"
 
 [templates.btop]
 enabled = true
-source = "btop/distro.theme.tmpl"
-target = "btop/themes/distro-{id}.theme"
+source = "btop/a.theme.tmpl"
+target = "btop/themes/a-{id}.theme"
 reload = "btop"
 
 [templates.nvim]
 enabled = true
-source = "nvim/distro.vim.tmpl"
-target = "nvim/colors/distro.vim"
-# No live reload: re-run `:colorscheme distro` (or restart the editor).
+source = "nvim/a.vim.tmpl"
+target = "nvim/colors/a.vim"
+# No live reload: re-run `:colorscheme a` (or restart the editor).
 reload = ""
