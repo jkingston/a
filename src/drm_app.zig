@@ -784,6 +784,8 @@ const DrmApp = struct {
             .render_list = render_list,
             .image_list = image_list,
             .presenter = .{ .allocator = gpa },
+            .input_ctx = input_ctx,
+            .kbd = kbd,
             .pointer = pointer,
             .key_enc = key_enc,
             .mouse_enc = mouse_enc,
