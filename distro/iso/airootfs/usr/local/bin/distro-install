@@ -834,7 +834,10 @@ SigLevel = $siglevel
 Server = file://$OFFLINE_REPO
 EOF
 	log "installing ${#PLAN_PKGS[@]} packages offline from file://$OFFLINE_REPO"
-	run pacstrap -C "$conf" -M "$TARGET" "${PLAN_PKGS[@]}"
+	# -G: keep the target keyring populated above (pacstrap would otherwise
+	# copy the live environment's keyring over it, losing the Arch keys and
+	# breaking offline verification of signed packages).
+	run pacstrap -C "$conf" -G -M "$TARGET" "${PLAN_PKGS[@]}"
 }
 
 # ---------------------------------------------------------------------------

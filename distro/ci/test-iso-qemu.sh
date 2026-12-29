@@ -250,7 +250,9 @@ printf -v GUEST_HOST_Q '%q' "$GUEST_HOST"
 printf -v GUEST_USER_Q '%q' "$GUEST_USER"
 printf -v GUEST_PASSWORD_Q '%q' "$GUEST_PASSWORD"
 INSTALL_CMD="distro-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST_Q --user $GUEST_USER_Q --password $GUEST_PASSWORD_Q"
-VERIFY_CMD="arch-chroot /target distro-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring && grep -q '^User=$GUEST_USER\$' /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[distro\\]' /target/etc/pacman.d/distro.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/distro.conf"
+# distro-install unmounts the target on success, so remount the root partition
+# (GPT layout: p1 ESP, p2 root) before inspecting the installed system.
+VERIFY_CMD="mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target distro-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring && grep -q '^User=$GUEST_USER\$' /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[distro\\]' /target/etc/pacman.d/distro.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/distro.conf"
 
 KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"
 
@@ -366,7 +368,7 @@ dump_log_tail() {
 # echoed command line cannot match the output pattern).
 run_guest_cmd() {
 	local cmd=$1 timeout=$2 wrapped rc
-	wrapped="${cmd} ; __distro_rc=\$?; printf '\\n__DISTRO_\"\"DONE_%s__\\n' \"\$__distro_rc\""
+	wrapped="${cmd} ; __distro_rc=\$?; printf '\\n__DISTRO_%s_%s__\\n' DONE \"\$__distro_rc\""
 	if ! guest_send "$wrapped"; then
 		warn "failed to write to QEMU serial (did QEMU exit?)"
 		return 1

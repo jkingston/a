@@ -90,6 +90,15 @@ cmd_setup() {
 		fi
 	fi
 
+	# Also populate the official Arch keyring so the live environment can
+	# verify the Arch closure packages in the offline repository.
+	if [[ -f "$KEYRING_DIR/archlinux.gpg" ]]; then
+		if ! pacman-key --gpgdir "$GNUPG_DIR" --populate archlinux >/dev/null 2>&1; then
+			warn "pacman-key --populate archlinux failed"
+			rc=1
+		fi
+	fi
+
 	local fpr
 	fpr=$(keyring_trusted_fpr)
 	if [[ -n $fpr ]] && pacman-key --gpgdir "$GNUPG_DIR" --list-keys "$fpr" >/dev/null 2>&1; then
