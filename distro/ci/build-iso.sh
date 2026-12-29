@@ -73,6 +73,9 @@ CLOSURE_REQUIRED=(
   alsa-ucm-conf
   playerctl
   tlp
+  btop
+  tmux
+  neovim
 )
 CLOSURE_OPTIONAL=(
   broadcom-wl-dkms

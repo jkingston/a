@@ -254,7 +254,7 @@ INSTALL_CMD="a-install --yes --disk /dev/vda --target /target --hostname $GUEST_
 # (GPT layout: p1 ESP, p2 root) before inspecting the installed system.
 # a@tty1 uses the login-prompt getty replacement, so no legacy User= drop-in
 # may exist.
-VERIFY_CMD="mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target a-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a a-base a-themes a-keyring a-meta && test ! -e /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[a\\]' /target/etc/pacman.d/a.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/a.conf"
+VERIFY_CMD="mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target a-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a a-base a-themes a-keyring a-meta btop tmux neovim && test ! -e /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[a\\]' /target/etc/pacman.d/a.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/a.conf"
 
 KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"
 

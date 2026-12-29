@@ -63,6 +63,8 @@ a-meta
 # --- live console quality of life ---
 nano
 less
+btop
 tmux
+neovim
 man-db
 terminus-font
