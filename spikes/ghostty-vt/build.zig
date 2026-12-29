@@ -24,7 +24,7 @@ const LinkSource = struct {
 /// With `-Dghostty-prefix=<dir>` the build instead links a separately built
 /// libghostty-vt install tree (`<dir>/include` + `<dir>/lib/libghostty-vt.a`),
 /// which is the path a distribution package or an offline release-tarball
-/// build takes. See README.md for the tarball build commands.
+/// build takes.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});

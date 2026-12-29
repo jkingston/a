@@ -4,7 +4,6 @@
 # templates/ directory. `{id}` expands to the selected theme's meta.id.
 # Hook argv entries may use {config}, {data_home}, {state_home}, {id} and
 # {target} (absolute path of the template that names the hook).
-# See distro/themes/schema.md section 5 for the full contract.
 
 schema = 1
 

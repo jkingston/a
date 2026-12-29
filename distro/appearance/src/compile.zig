@@ -1,7 +1,7 @@
 //! Theme compiler / applier: resolves the effective theme, renders the
 //! manifest templates into native XDG config locations with atomic writes,
 //! updates btop.conf surgically, writes applied state and emits reload and
-//! shell-control requests. See distro/themes/schema.md sections 4-5.
+//! shell-control requests.
 
 const std = @import("std");
 const Io = std.Io;

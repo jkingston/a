@@ -6,7 +6,7 @@
 #   a-${pkgver}.tar.gz
 #     a-${pkgver}/              build.zig, build.zig.zon, mise.toml, src/, ...
 #     a-${pkgver}/packaging/    sibling files of this PKGBUILD
-#                               (xterm-a.terminfo, config.toml, man pages)
+#                               (xterm-a.terminfo, config.toml)
 #
 # Source path note: upstream source is the monorepo root, not this directory.
 # Running `makepkg` by hand only works after that tarball has been staged next
@@ -20,7 +20,6 @@ pkgdesc="DRM/KMS terminal emulator (a) and its control CLI (actl)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/jkingston/a"
 # TODO: replace with the project's SPDX identifier once a LICENSE file lands.
-# Custom SPDX ref until the project LICENSE exists (see packaging/LICENSE-NOTE).
 license=('LicenseRef-a')
 depends=(
   'libdrm'
@@ -99,27 +98,12 @@ package() {
   install -Dm644 "${pkgroot}/config.toml" \
     "${pkgdir}/etc/skel/.config/a/config.toml"
 
-  # Optional man pages.
-  local page
-  for page in a.1 actl.1; do
-    if [[ -f "${pkgroot}/${page}" ]]; then
-      install -Dm644 "${pkgroot}/${page}" "${pkgdir}/usr/share/man/man1/${page}"
-      gzip -9n "${pkgdir}/usr/share/man/man1/${page}"
-    fi
-  done
-
-  # Ship the project license when the monorepo provides one; otherwise install
-  # a placeholder notice so the custom license reference is documented.
-  local lic found=0
+  # Ship the project license when the monorepo provides one.
+  local lic
   for lic in LICENSE LICENSE.md LICENSE.txt COPYING; do
     if [[ -f "${lic}" ]]; then
       install -Dm644 "${lic}" "${pkgdir}/usr/share/licenses/${pkgname}/${lic}"
-      found=1
       break
     fi
   done
-  if ((found == 0)); then
-    install -Dm644 "${pkgroot}/LICENSE-NOTE" \
-      "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-NOTE"
-  fi
 }

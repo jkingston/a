@@ -194,8 +194,6 @@ test "shipped manifest lists tmux, btop and nvim in order and all sources exist"
         const src = try join(a, &.{ themes_dir, "templates", tpl.source });
         try testing.expect(fsutil.exists(io, src));
     }
-    // bat/fzf notes ship alongside the templates.
-    try testing.expect(fsutil.exists(io, try join(a, &.{ themes_dir, "templates", "notes", "bat-fzf.md" })));
 }
 
 test "shipped templates render cleanly for both themes and contain no leftover placeholders" {

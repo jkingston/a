@@ -10,7 +10,7 @@ pkgrel=${A_PKGREL:-1}
 pkgdesc="Meta package installing the complete a console stack (a packages plus audio, media-key and laptop power tools)"
 arch=('any')
 url="https://github.com/jkingston/a"
-# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+# Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
 depends=(
   'a-keyring'

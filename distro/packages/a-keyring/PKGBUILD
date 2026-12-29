@@ -5,13 +5,12 @@
 # which stages:
 #
 #   a-keyring-${pkgver}.tar.gz
-#     a-keyring-${pkgver}/README
 #     a-keyring-${pkgver}/a-pubkey.asc   (optional; public key only)
 #     a-keyring-${pkgver}/a-revoked      (optional; revoked fingerprints)
 #
 # No private key ever belongs in this package or in the repository. When no
 # public key is staged the package still builds (for bootstrap/dev) but only
-# installs README and a NO-PUBLIC-KEY marker; it does not provide a keyring.
+# installs a NO-PUBLIC-KEY marker; it does not provide a keyring.
 # A_PKGVER / A_PKGREL override the version and release (CI uses this).
 
 pkgname=a-keyring
@@ -20,7 +19,7 @@ pkgrel=${A_PKGREL:-1}
 pkgdesc="Public keyring for the a package repository"
 arch=('any')
 url="https://github.com/jkingston/a"
-# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+# Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
 depends=('pacman' 'gnupg')  # pacman-key(8) calls gpg at runtime
 makedepends=('gnupg')
@@ -32,9 +31,6 @@ _keyname='a'
 
 package() {
   cd "${srcdir}/a-keyring-${pkgver}" || return 1
-
-  install -Dm644 README "${pkgdir}/usr/share/a-keyring/README"
-  install -Dm644 README "${pkgdir}/usr/share/licenses/a-keyring/README"
 
   if [[ ! -f a-pubkey.asc ]]; then
     warning "no public key staged (set A_PUBKEY_FILE or A_SIGN_KEY);"

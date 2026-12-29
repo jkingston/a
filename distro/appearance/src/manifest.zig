@@ -1,5 +1,5 @@
 //! Template manifest: which templates exist, where they are written and which
-//! reload hook applies. See distro/themes/schema.md section 5.
+//! reload hook applies.
 
 const std = @import("std");
 const diag_mod = @import("diag.zig");

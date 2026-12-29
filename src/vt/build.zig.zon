@@ -24,6 +24,5 @@
         "terminal.zig",
         "input.zig",
         "tests.zig",
-        "NOTES.md",
     },
 }

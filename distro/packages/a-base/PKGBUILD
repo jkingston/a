@@ -17,7 +17,7 @@ pkgrel=${A_PKGREL:-1}
 pkgdesc="System integration for a: a@.service getty replacement, brightness/LED/volume helpers, update and doctor tools"
 arch=('any')
 url="https://github.com/jkingston/a"
-# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+# Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
 depends=('a' 'systemd' 'pacman' 'bash' 'sh')
 optdepends=(
@@ -54,11 +54,4 @@ package() {
   for bin in a-brightness a-led a-volume a-media a-update a-doctor a-aur; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
-
-  install -Dm644 system/README.md \
-    "${pkgdir}/usr/share/doc/a-base/README.md"
-  # Custom license reference documentation (final license text is a TODO;
-  # see distro/README.md "Licensing").
-  install -Dm644 system/README.md \
-    "${pkgdir}/usr/share/licenses/a-base/README.md"
 }

@@ -317,7 +317,6 @@ stage_package() {
 
 		case $pkg in
 		a-keyring)
-			cp -- "$tarroot/packaging/README" "$tarroot/README"
 			if [[ -n $work_pubkey ]]; then
 				cp -- "$work_pubkey" "$tarroot/a-pubkey.asc"
 			fi
@@ -327,7 +326,7 @@ stage_package() {
 			;;
 		a)
 			# Monorepo build inputs (see build.zig / mise.toml at the repo root).
-			for f in build.zig build.zig.zon mise.toml src docs README.md; do
+			for f in build.zig build.zig.zon mise.toml src README.md; do
 				[[ -e "$REPO_ROOT/$f" ]] && cp -a -- "$REPO_ROOT/$f" "$tarroot/$f"
 			done
 			for f in "$REPO_ROOT"/LICENSE*; do

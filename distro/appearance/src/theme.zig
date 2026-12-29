@@ -1,5 +1,5 @@
 //! Semantic theme model: parsing, validation, template token map and the
-//! WCAG contrast gates documented in distro/themes/schema.md.
+//! WCAG contrast gates.
 
 const std = @import("std");
 const diag_mod = @import("diag.zig");
@@ -311,9 +311,8 @@ pub const Theme = struct {
         return theme;
     }
 
-    /// Checks every rule from schema.md section 3 and appends failures to
-    /// `issues`. Optional diff-tint rules are skipped when those tokens are
-    /// absent.
+    /// Checks the theme contrast rules and appends failures to `issues`.
+    /// Optional diff-tint rules are skipped when those tokens are absent.
     pub fn checkContrast(
         self: *const Theme,
         allocator: std.mem.Allocator,
@@ -425,7 +424,7 @@ fn isKnownKey(key: []const u8) bool {
 }
 
 // ---------------------------------------------------------------------------
-// Contrast rules (mirrors schema.md section 3)
+// Contrast rules
 // ---------------------------------------------------------------------------
 
 pub const RuleKind = enum { ratio, distinct };

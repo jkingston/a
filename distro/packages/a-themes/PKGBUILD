@@ -20,7 +20,7 @@ pkgrel=${A_PKGREL:-1}
 pkgdesc="Theme catalog, semantic light/dark appearance templates and appearance broker for a"
 arch=('x86_64' 'aarch64')
 url="https://github.com/jkingston/a"
-# Custom SPDX ref until the project LICENSE exists (see distro/README.md).
+# Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
 depends=('a')
 makedepends=('zig' 'mise')
@@ -129,9 +129,4 @@ package() {
 
   install -Dm755 "${srcdir}/appearance-out/bin/appearance" \
     "${pkgdir}/usr/bin/a-appearance"
-
-  install -Dm644 packaging/README.md \
-    "${pkgdir}/usr/share/doc/a-themes/README.md"
-  install -Dm644 packaging/README.md \
-    "${pkgdir}/usr/share/licenses/a-themes/README.md"
 }

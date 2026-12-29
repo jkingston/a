@@ -1,5 +1,5 @@
 # Catppuccin Mocha (dark) — semantic theme for `a`.
-# Schema: distro/themes/schema.md (schema = 1)
+# Schema = 1
 #
 # Root keys are the UI tokens; template placeholders use the same names,
 # e.g. {{bg}}, {{fg}}, {{semantic.error}}, {{syntax.keyword}}, {{ansi.red}}.

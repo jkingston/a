@@ -1,10 +1,10 @@
 # Catppuccin Latte (light) — semantic theme for `a`.
-# Schema: distro/themes/schema.md (schema = 1)
+# Schema = 1
 #
 # Latte hues with AA-tuned foreground tokens: the upstream Latte accent set
 # (yellow #df8e1d, green #40a02b, peach #fe640b, ...) drops below 3:1 on the
 # light base, so semantic/syntax/diff foreground tokens are darkened along the
-# same hue until they pass the contrast gates in schema.md. The [ansi] table
+# same hue until they pass the contrast gates. The [ansi] table
 # is kept verbatim from the upstream Catppuccin terminal palette (ANSI is not
 # contrast-gated; it is an application identity table).
 # Source palette: https://github.com/catppuccin/catppuccin (MIT).
