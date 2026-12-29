@@ -699,18 +699,23 @@ pub fn spawn(gpa: Allocator, environ: std.process.Environ, options: SpawnOptions
 
     // Keep the slave and the error pipe out of the 0..2 fd slots so the
     // child's dup2 loop cannot clobber the error pipe.
+    // F_DUPFD clears FD_CLOEXEC: re-set it on every relocated descriptor so
+    // the child cannot inherit the error pipe or unused slave/master fds.
     if (err_pipe[0] < 3) {
-        const moved = try sys.fcntl(err_pipe[0], posix.F.DUPFD, 3);
+        const moved = try sys.fcntl(err_pipe[0], @intCast(posix.F.DUPFD), 3);
+        _ = try sys.fcntl(@intCast(moved), @intCast(posix.F.SETFD), 1);
         sys.close(err_pipe[0]);
         err_pipe[0] = @intCast(moved);
     }
     if (err_pipe[1] < 3) {
-        const moved = try sys.fcntl(err_pipe[1], posix.F.DUPFD, 3);
+        const moved = try sys.fcntl(err_pipe[1], @intCast(posix.F.DUPFD), 3);
+        _ = try sys.fcntl(@intCast(moved), @intCast(posix.F.SETFD), 1);
         sys.close(err_pipe[1]);
         err_pipe[1] = @intCast(moved);
     }
     if (slave < 3) {
-        const moved = try sys.fcntl(slave, posix.F.DUPFD, 3);
+        const moved = try sys.fcntl(slave, @intCast(posix.F.DUPFD), 3);
+        _ = try sys.fcntl(@intCast(moved), @intCast(posix.F.SETFD), 1);
         sys.close(slave);
         slave = @intCast(moved);
     }

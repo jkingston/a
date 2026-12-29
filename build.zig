@@ -29,6 +29,27 @@ fn wireFonts(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTa
     for (font_libs) |lib| mod.linkSystemLibrary(lib, .{});
 }
 
+fn wirePng(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
+    const wf = b.addWriteFiles();
+    const header = wf.add("a_png_bindings.h", "#include <stdint.h>\n#include <stddef.h>\n#include <png.h>\n");
+    const tc = b.addTranslateC(.{
+        .root_source_file = header,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const cflags = b.run(&.{ "pkg-config", "--cflags-only-I", "libpng" });
+    var tokens = std.mem.tokenizeAny(u8, cflags, " \t\r\n");
+    while (tokens.next()) |tok| {
+        if (std.mem.startsWith(u8, tok, "-I") and tok.len > 2) {
+            tc.addIncludePath(.{ .cwd_relative = tok[2..] });
+        }
+    }
+    mod.addImport("c_png", tc.createModule());
+    mod.link_libc = true;
+    mod.linkSystemLibrary("libpng", .{ .use_pkg_config = .yes, .search_strategy = .paths_first });
+}
+
 fn wireLinuxInput(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) void {
     if (target.result.os.tag != .linux) return;
     const tc = b.addTranslateC(.{
@@ -61,6 +82,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     wireFonts(b, mod, target, optimize);
+    wirePng(b, mod, target, optimize);
     wireLinuxInput(b, mod, target, optimize);
     vt_build.attachWithOptions(b, mod, target, optimize, .{ .ghostty_prefix = ghostty_prefix });
     if (is_linux) {
@@ -102,6 +124,16 @@ pub fn build(b: *std.Build) void {
     vt_build.attachWithOptions(b, vt_mod, target, optimize, .{ .ghostty_prefix = ghostty_prefix });
     const vt_tests = b.addTest(.{ .root_module = vt_mod });
     test_step.dependOn(&b.addRunArtifact(vt_tests).step);
+
+    const png_mod = b.createModule(.{
+        .root_source_file = b.path("src/png_decode.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    wirePng(b, png_mod, target, optimize);
+    vt_build.attachWithOptions(b, png_mod, target, optimize, .{ .ghostty_prefix = ghostty_prefix });
+    const png_tests = b.addTest(.{ .root_module = png_mod });
+    test_step.dependOn(&b.addRunArtifact(png_tests).step);
 
     const core_mod = b.createModule(.{
         .root_source_file = b.path("src/core/test_root.zig"),

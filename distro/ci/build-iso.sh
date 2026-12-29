@@ -255,6 +255,22 @@ prepare_offline_repo() {
 			if ! compgen -G "$OFFLINE_REPO_DIR/*.pkg.tar.zst" >/dev/null; then
 				die "--offline-repo contains no packages: $OFFLINE_REPO_DIR"
 			fi
+			if ((!INSECURE)); then
+				# Validate a reused offline repository with the same signed
+				# package/keyring requirements as a freshly assembled one.
+				compgen -G "$OFFLINE_REPO_DIR/distro.db.tar.gz.sig" >/dev/null ||
+					die "--offline-repo database is not signed: $OFFLINE_REPO_DIR/distro.db.tar.gz.sig"
+				local pkg
+				for pkg in "$OFFLINE_REPO_DIR"/*.pkg.tar.zst; do
+					[[ -f "${pkg}.sig" ]] || die "offline package has no signature: ${pkg}.sig"
+				done
+				require_cmds bsdtar
+				local keyring_pkg
+				keyring_pkg=$(compgen -G "$OFFLINE_REPO_DIR/distro-keyring-*.pkg.tar.zst" | head -n1 || true)
+				[[ -n $keyring_pkg ]] || die "distro-keyring package missing from $OFFLINE_REPO_DIR"
+				grep -qx 'usr/share/pacman/keyrings/distro.gpg' < <(bsdtar -tf "$keyring_pkg") ||
+					die "distro-keyring has no public key (placeholder build) in $OFFLINE_REPO_DIR"
+			fi
 		fi
 		OFFLINE_SOURCE=$OFFLINE_REPO_DIR
 		return 0

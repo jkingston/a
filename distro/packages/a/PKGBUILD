@@ -30,9 +30,14 @@ depends=(
   'libxkbcommon'
   'systemd-libs'  # provides libudev.so
   'libghostty-vt' # Ghostty terminal core, shared library
+  'libpng'        # Kitty PNG image decoder callback
+  'libglvnd'      # EGL/GLESv2 dispatch for the GPU renderer
   'freetype2'
   'harfbuzz'
   'fontconfig'
+  'ttf-cascadia-mono-nerd' # default configured font (falls back gracefully)
+  'xkeyboard-config'       # XKB keymap data
+  'libx11'                 # Compose locale data for xkbcommon
 )
 # zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the
 # distro zig lags behind. ncurses: tic(1) compiles xterm-a at package time.
@@ -72,11 +77,8 @@ package() {
   local pkgroot="${srcdir}/a-${pkgver}/packaging"
 
   install -Dm755 "${srcdir}/zig-out/bin/a" "${pkgdir}/usr/bin/a"
-  if [[ -x "${srcdir}/zig-out/bin/actl" ]]; then
-    install -Dm755 "${srcdir}/zig-out/bin/actl" "${pkgdir}/usr/bin/actl"
-  else
-    warning "zig build did not produce actl; packaging a without /usr/bin/actl"
-  fi
+  [[ -x "${srcdir}/zig-out/bin/actl" ]] || error "zig build did not produce actl"
+  install -Dm755 "${srcdir}/zig-out/bin/actl" "${pkgdir}/usr/bin/actl"
 
   # xterm-a terminfo. tic writes the hashed directory layout under
   # usr/share/terminfo (x/xterm-a with ncurses >= 6.1).

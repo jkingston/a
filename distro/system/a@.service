@@ -31,6 +31,7 @@ EnvironmentFile=-/etc/a/session.conf
 ExecStartPre=/usr/lib/a/a-session-guard %I
 ExecStart=/usr/bin/a
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=2
 NoNewPrivileges=yes
 

@@ -23,6 +23,7 @@ const vt = @import("vt/root.zig");
 const render = @import("render/render.zig");
 const grid = render.grid;
 const font_mod = @import("render/font.zig");
+const png_decode = @import("png_decode.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -196,10 +197,12 @@ pub const BuiltFrame = struct {
 pub const RenderScratch = struct {
     cells: std.ArrayList(grid.Cell) = .empty,
     overlay: std.ArrayList(?[]const u8) = .empty,
+    selected: std.ArrayList(bool) = .empty,
 
     pub fn deinit(self: *RenderScratch, gpa: Allocator) void {
         self.cells.deinit(gpa);
         self.overlay.deinit(gpa);
+        self.selected.deinit(gpa);
         self.* = .{};
     }
 
@@ -214,8 +217,9 @@ pub const RenderScratch = struct {
     /// `cursor_on` is the blink phase: a blinking cursor is hidden while false,
     /// a non-blinking cursor ignores it.
     ///
-    /// Selection: VT marks selected cells; the renderer takes one linear
-    /// `grid.Selection`, so the first/last selected cells (row-major) are used.
+    /// Selection: VT marks each selected cell; the snapshot carries that
+    /// per-cell mask so rectangular and multi-span selections render exactly
+    /// as the terminal reports them.
     pub fn build(self: *RenderScratch, gpa: Allocator, snap: *const vt.Snapshot, cursor_on: bool) !BuiltFrame {
         const cols: usize = snap.cols;
         const rows: usize = snap.rows;
@@ -225,9 +229,7 @@ pub const RenderScratch = struct {
         const total = cols * rows;
         try self.cells.resize(gpa, total);
         try self.overlay.resize(gpa, total);
-
-        var first_sel: ?usize = null;
-        var last_sel: usize = 0;
+        try self.selected.resize(gpa, total);
         for (0..rows) |y| {
             for (0..cols) |x| {
                 const idx = y * cols + x;
@@ -275,25 +277,9 @@ pub const RenderScratch = struct {
                     },
                 };
                 self.overlay.items[idx] = overlay;
-
-                if (src.selected) {
-                    if (first_sel == null) first_sel = idx;
-                    last_sel = idx;
-                }
+                self.selected.items[idx] = src.selected;
             }
         }
-
-        const selection: ?grid.Selection = if (first_sel) |first| blk: {
-            const after = last_sel + 1;
-            const end: grid.Position = if (after >= total)
-                .{ .row = @intCast(rows), .col = 0 }
-            else
-                .{ .row = @intCast(after / cols), .col = @intCast(after % cols) };
-            break :blk .{
-                .start = .{ .row = @intCast(first / cols), .col = @intCast(first % cols) },
-                .end = end,
-            };
-        } else null;
 
         const cur = snap.cursor;
         const cursor: ?grid.Cursor = if (cur.in_viewport and cur.visible) .{
@@ -318,29 +304,12 @@ pub const RenderScratch = struct {
                 .cols = @intCast(cols),
                 .rows = @intCast(rows),
                 .graphemes = self.overlay.items,
+                .selected = self.selected.items,
             },
-            .selection = selection,
             .cursor = cursor,
         };
     }
 };
-
-// ---------------------------------------------------------------------------
-// PTY I/O helpers
-// ---------------------------------------------------------------------------
-//
-// NOTE: `core/pty.zig`'s `Pty.read` / `Pty.writeAll` decode raw Linux syscall
-// results with `std.posix.errno`, which follows the libc `-1 + errno`
-// convention whenever libc is linked (the DRM build links libc). On Linux that
-// turns EAGAIN/EIO into a bogus success value and panics in `@intCast`.
-// The app therefore performs PTY master reads/writes itself through libc,
-// where `posix.read` and `std.c.write` + `posix.errno` agree. `Pty` is still
-// used for spawn/resize/wait/signal.
-
-/// Read from the PTY master. Returns 0 on EOF, `error.WouldBlock` when
-/// nonblocking and empty, and `error.InputOutput` for Linux's EIO-on-close.
-/// Write all bytes to the PTY master, waiting for POLLOUT on WouldBlock so
-/// partial writes on a nonblocking master never drop input.
 
 // ---------------------------------------------------------------------------
 // Headless one-frame render
@@ -441,6 +410,9 @@ fn runHeadless(io: Io, gpa: Allocator, environ: std.process.Environ, cfg: *const
 }
 
 pub fn main(init: std.process.Init) !void {
+    if (!png_decode.install()) {
+        try Io.File.stderr().writeStreamingAll(init.io, "a: warning: libghostty-vt PNG image decoder could not be installed\n");
+    }
     const arena = init.arena.allocator();
     const io = init.io;
 

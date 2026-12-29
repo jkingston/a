@@ -36,6 +36,14 @@
 //! disable_while_typing = true
 //! scroll_multiplier = 1.0             # 0.25 .. 4.0
 //!
+//! [keyboard]
+//! layout = ""                         # "" = XKB_DEFAULT_LAYOUT / us
+//! variant = ""                        # XKB variant
+//! model = ""                          # "" = xkbcommon default
+//! options = ""                        # XKB options, comma-separated
+//! repeat_delay_ms = 500               # 100 .. 5000
+//! repeat_interval_ms = 33             # 5 .. 1000 (~30 keys/s)
+//!
 //! [shell]
 //! command = ""                        # "" = $SHELL, then /bin/sh
 //! login = false                       # true = argv[0] is "-<basename>"
@@ -136,6 +144,15 @@ pub const PointerConfig = struct {
     scroll_multiplier: f32 = 1.0,
 };
 
+pub const KeyboardConfig = struct {
+    model: []const u8 = "",
+    layout: []const u8 = "",
+    variant: []const u8 = "",
+    options: []const u8 = "",
+    repeat_delay_ms: u32 = 500,
+    repeat_interval_ms: u32 = 33,
+};
+
 pub const ShellConfig = struct {
     /// Empty means: `$SHELL`, then `/bin/sh`.
     command: []const u8 = "",
@@ -150,6 +167,7 @@ pub const ParseError = toml.Error || error{
     InvalidAccelProfile,
     InvalidClickMethod,
     InvalidScrollMethod,
+    InvalidKeyboardOption,
     InvalidFontFamily,
     InvalidFontSize,
     InvalidFontWeight,
@@ -173,6 +191,7 @@ pub const ValidationError = error{
     InvalidScrollMultiplier,
     InvalidClickMethod,
     InvalidScrollMethod,
+    InvalidKeyboardOption,
     InvalidShellCommand,
     InvalidKeybinding,
 };
@@ -186,6 +205,7 @@ pub const Config = struct {
     scrollback: ScrollbackConfig = .{},
     gamma: GammaConfig = .{},
     pointer: PointerConfig = .{},
+    keyboard: KeyboardConfig = .{},
     shell: ShellConfig = .{},
     /// `[keys]` table: chord (e.g. "ctrl+shift+c") -> action name (e.g. "copy").
     keybindings: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
@@ -250,6 +270,11 @@ pub const Config = struct {
         // Pointer
         if (!(self.pointer.accel_speed >= -1.0 and self.pointer.accel_speed <= 1.0)) return error.InvalidAccelSpeed;
         if (!(self.pointer.scroll_multiplier >= 0.25 and self.pointer.scroll_multiplier <= 4.0)) return error.InvalidScrollMultiplier;
+        if (!validKeyName(self.keyboard.model) or !validKeyName(self.keyboard.layout) or
+            !validKeyName(self.keyboard.variant) or !validKeyOptions(self.keyboard.options))
+            return error.InvalidKeyboardOption;
+        if (self.keyboard.repeat_delay_ms < 100 or self.keyboard.repeat_delay_ms > 5000) return error.InvalidKeyboardOption;
+        if (self.keyboard.repeat_interval_ms < 5 or self.keyboard.repeat_interval_ms > 1000) return error.InvalidKeyboardOption;
 
         // Shell
         if (self.shell.command.len > 4096) return error.InvalidShellCommand;
@@ -368,6 +393,8 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
             try applyGamma(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "pointer")) {
             try applyPointer(cfg, try expectTable(val));
+        } else if (std.mem.eql(u8, key, "keyboard")) {
+            try applyKeyboard(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "shell")) {
             try applyShell(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "keys") or std.mem.eql(u8, key, "keybindings")) {
@@ -450,6 +477,57 @@ fn applyGamma(cfg: *Config, table: *const toml.Table) ParseError!void {
             const d = try expectFloat(val);
             if (!(d >= 0.0 and d <= 1_000_000.0)) return error.InvalidGamma;
             cfg.gamma.max = @floatCast(d);
+        } else {
+            return error.UnknownOption;
+        }
+    }
+}
+
+fn validKeyName(s: []const u8) bool {
+    if (s.len > 128) return false;
+    for (s) |ch| {
+        if (ch < 0x20 or ch >= 0x7f) return false;
+    }
+    return true;
+}
+
+fn validKeyOptions(s: []const u8) bool {
+    if (s.len > 512) return false;
+    for (s) |ch| {
+        if (ch < 0x20 or ch >= 0x7f) return false;
+    }
+    return true;
+}
+
+fn applyKeyboard(cfg: *Config, table: *const toml.Table) ParseError!void {
+    var it = table.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "model")) {
+            const s = try expectString(val);
+            if (!validKeyName(s)) return error.InvalidKeyboardOption;
+            cfg.keyboard.model = try cfg.arena.allocator().dupe(u8, s);
+        } else if (std.mem.eql(u8, key, "layout")) {
+            const s = try expectString(val);
+            if (!validKeyName(s)) return error.InvalidKeyboardOption;
+            cfg.keyboard.layout = try cfg.arena.allocator().dupe(u8, s);
+        } else if (std.mem.eql(u8, key, "variant")) {
+            const s = try expectString(val);
+            if (!validKeyName(s)) return error.InvalidKeyboardOption;
+            cfg.keyboard.variant = try cfg.arena.allocator().dupe(u8, s);
+        } else if (std.mem.eql(u8, key, "options")) {
+            const s = try expectString(val);
+            if (!validKeyOptions(s)) return error.InvalidKeyboardOption;
+            cfg.keyboard.options = try cfg.arena.allocator().dupe(u8, s);
+        } else if (std.mem.eql(u8, key, "repeat_delay_ms")) {
+            const v = try expectInt(val);
+            if (v < 100 or v > 5000) return error.InvalidKeyboardOption;
+            cfg.keyboard.repeat_delay_ms = @intCast(v);
+        } else if (std.mem.eql(u8, key, "repeat_interval_ms")) {
+            const v = try expectInt(val);
+            if (v < 5 or v > 1000) return error.InvalidKeyboardOption;
+            cfg.keyboard.repeat_interval_ms = @intCast(v);
         } else {
             return error.UnknownOption;
         }
@@ -646,6 +724,14 @@ pub const default_text =
     \\natural_scroll = true
     \\disable_while_typing = true
     \\scroll_multiplier = 1.0          # 0.25 .. 4.0
+    \\
+    \\[keyboard]
+    \\layout = ""
+    \\variant = ""
+    \\model = ""
+    \\options = ""
+    \\repeat_delay_ms = 500
+    \\repeat_interval_ms = 33
     \\
     \\[shell]
     \\command = ""                     # "" = $SHELL, then /bin/sh

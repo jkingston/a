@@ -298,6 +298,10 @@ pub const Snapshot = struct {
     cells: []const Cell,
     cols: u32,
     rows: u32,
+    /// Optional per-cell selected mask (same indexing as `cells`). When set
+    /// it takes precedence over the linear `Selection` range, so rectangular
+    /// or otherwise non-contiguous terminal selections render accurately.
+    selected: ?[]const bool = null,
     graphemes: ?[]const ?[]const u8 = null,
 
     pub fn cellAt(self: *const Snapshot, col: u32, row: u32) ?*const Cell {
@@ -442,6 +446,22 @@ pub const ResolvedCell = struct {
 ///   5. Selection tints the background (and optionally overrides foreground).
 ///   6. Block cursor (when `block_cursor` is given) swaps the cell to the
 ///      cursor colour: background = cursor colour, foreground = previous bg.
+fn selectedInSnapshot(snapshot: *const Snapshot, row: u32, col: u32) ?bool {
+    const mask = snapshot.selected orelse return null;
+    if (row >= snapshot.rows or col >= snapshot.cols) return false;
+    const cols: usize = snapshot.cols;
+    const idx: usize = @as(usize, row) * cols + col;
+    if (idx >= mask.len) return false;
+    if (mask[idx]) return true;
+    // A selection covering either half of a wide cell tints both halves.
+    const cell = snapshot.cells[idx];
+    if (cell.width >= 2 and col + 1 < snapshot.cols and idx + 1 < mask.len and mask[idx + 1]) return true;
+    if (cell.width == 0 and col > 0 and idx > 0 and mask[idx - 1]) return true;
+    return false;
+}
+
+/// Resolve a cell's final colours. See `resolveCellColorsEx` for the optional
+/// per-cell selection override used by `Snapshot.selected`.
 pub fn resolveCellColors(
     cell: Cell,
     theme: *const Theme,
@@ -450,6 +470,22 @@ pub fn resolveCellColors(
     cols: u32,
     selection: ?Selection,
     block_cursor: ?Cursor,
+) ResolvedCell {
+    return resolveCellColorsEx(cell, theme, row, col, cols, selection, block_cursor, null);
+}
+
+/// Resolve a cell's final colours with an optional selected override (for
+/// per-cell selection masks in `Snapshot.selected`). Passing `null` falls back
+/// to the linear `Selection` range.
+pub fn resolveCellColorsEx(
+    cell: Cell,
+    theme: *const Theme,
+    row: u32,
+    col: u32,
+    cols: u32,
+    selection: ?Selection,
+    block_cursor: ?Cursor,
+    selected_override: ?bool,
 ) ResolvedCell {
     var fg = theme.resolve(cell.fg, theme.foreground);
     var bg = theme.resolve(cell.bg, theme.background);
@@ -470,12 +506,14 @@ pub fn resolveCellColors(
         fg = bg;
         bg = tmp;
     }
-    if (selection) |sel| {
-        if (sel.coversCell(row, col, cell.width, cols)) {
-            const sb = theme.selection_bg;
-            bg = color.blendRgb(bg, sb.toRgb(), sb.a);
-            if (theme.selection_fg) |sf| fg = sf;
-        }
+    const selected = selected_override orelse if (selection) |sel|
+        sel.coversCell(row, col, cell.width, cols)
+    else
+        false;
+    if (selected) {
+        const sb = theme.selection_bg;
+        bg = color.blendRgb(bg, sb.toRgb(), sb.a);
+        if (theme.selection_fg) |sf| fg = sf;
     }
     if (block_cursor) |cur| {
         const covers = cur.row == row and (cur.col == col or (cell.width >= 2 and cur.col == col + 1));
@@ -620,13 +658,7 @@ fn emitGlyphAtOrigin(
 /// Insert a glyph after an atlas miss. Pages used by the open paint pass are
 /// pinned, so `getOrInsert` only evicts pages this frame has not referenced (or
 /// returns `error.AtlasFull` at the hard cap); earlier output never goes stale.
-fn resolveMiss(
-    sink: PaintSink,
-    atlas: *Atlas,
-    key: GlyphKey,
-    mask: GlyphMask,
-) !?atlas_mod.Atlas.Entry {
-    _ = sink;
+fn resolveMiss(atlas: *Atlas, key: GlyphKey, mask: GlyphMask) !?atlas_mod.Atlas.Entry {
     return (try atlas.getOrInsert(key, mask)) orelse null;
 }
 
@@ -769,13 +801,19 @@ pub fn paint(
     const scratch_alloc = atlas.allocator;
     const run_buf = try scratch_alloc.alloc(RunCell, cols);
     defer scratch_alloc.free(run_buf);
-    var max_cluster: usize = 4;
+    var max_row_bytes: usize = @as(usize, cols) * 4;
     if (snapshot.graphemes) |g| {
-        for (g[0..cell_count]) |maybe| {
-            if (maybe) |bytes| max_cluster = @max(max_cluster, bytes.len);
+        max_row_bytes = 0;
+        for (0..rows) |row| {
+            var row_bytes: usize = 0;
+            for (0..cols) |col| {
+                const idx: usize = row * cols + col;
+                row_bytes += if (g[idx]) |bytes| bytes.len else 4;
+            }
+            max_row_bytes = @max(max_row_bytes, row_bytes);
         }
     }
-    const text_buf = try scratch_alloc.alloc(u8, @as(usize, cols) * max_cluster);
+    const text_buf = try scratch_alloc.alloc(u8, max_row_bytes);
     defer scratch_alloc.free(text_buf);
 
     const block_cursor: ?Cursor = blk: {
@@ -801,7 +839,7 @@ pub fn paint(
                 continue;
             }
             const span: u32 = @min(if (cell.width >= 2) @as(u32, 2) else 1, cols - col);
-            const rc = resolveCellColors(cell, theme, row, col, cols, options.selection, block_cursor);
+            const rc = resolveCellColorsEx(cell, theme, row, col, cols, options.selection, block_cursor, selectedInSnapshot(snapshot, row, col));
             if (!rc.bg.eql(theme.background)) {
                 const x0 = cellLeft(col, m.cell_width);
                 const x1 = cellLeft(col + span, m.cell_width);
@@ -989,7 +1027,7 @@ fn paintRun(
 
             const cell = snapshot.cells[cellIndex(cols, row, first.col)];
             if (!cell.attrs.hidden) {
-                const fg = resolveCellColors(cell, theme, row, first.col, cols, selection, block_cursor).fg;
+                const fg = resolveCellColorsEx(cell, theme, row, first.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, first.col)).fg;
 
                 var pen: f32 = 0;
                 // Colour glyphs (emoji) in a shaped cluster are centred in the
@@ -1021,7 +1059,7 @@ fn paintRun(
                         var lookup = try rasterizeImpl(allocator, font, style, g.glyph_id, first.cp);
                         defer lookup.mask.deinit(allocator);
                         if (!lookup.mask.isEmpty()) {
-                            if (try resolveMiss(sink, atlas, lookup.key, lookup.mask)) |entry| {
+                            if (try resolveMiss(atlas, lookup.key, lookup.mask)) |entry| {
                                 if (atlas.entryFormat(entry) == .rgba) {
                                     if (!drew_color) {
                                         const cx = base_x + roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
@@ -1046,7 +1084,7 @@ fn paintRun(
             if (cp == ' ' or cp < 0x20) continue;
             const cell = snapshot.cells[cellIndex(cols, row, rc.col)];
             if (cell.attrs.hidden) continue;
-            const fg = resolveCellColors(cell, theme, row, rc.col, cols, selection, block_cursor).fg;
+            const fg = resolveCellColorsEx(cell, theme, row, rc.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, rc.col)).fg;
             const span: u32 = @min(if (rc.width >= 2) @as(u32, 2) else 1, cols - rc.col);
             const base_x = cellLeft(rc.col, m.cell_width);
             const span_w = cellLeft(rc.col + span, m.cell_width) - base_x;
@@ -1062,7 +1100,7 @@ fn paintRun(
                 // Centre the glyph's advance box inside the cell span (handles
                 // fallback faces whose advance differs from the cell width).
                 const center = roundToI32((@as(f32, @floatFromInt(span_w)) - lookup.mask.advance) * 0.5);
-                if (try resolveMiss(sink, atlas, lookup.key, lookup.mask)) |entry| {
+                if (try resolveMiss(atlas, lookup.key, lookup.mask)) |entry| {
                     emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg);
                 }
             }
@@ -1078,7 +1116,7 @@ fn paintRun(
         const span: u32 = @min(if (rc.width >= 2) @as(u32, 2) else 1, cols - rc.col);
         const x0 = cellLeft(rc.col, m.cell_width);
         const x1 = cellLeft(rc.col + span, m.cell_width);
-        const fg = resolveCellColors(cell, theme, row, rc.col, cols, selection, block_cursor).fg;
+        const fg = resolveCellColorsEx(cell, theme, row, rc.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, rc.col)).fg;
         drawDecorations(sink, x0, x1, line_top, line_bottom, baseline_y, m, fg, cell.attrs.underline, cell.attrs.strike);
     }
 }
@@ -2548,4 +2586,38 @@ test "graphemes overlay with the bitmap fallback draws the cluster's first codep
     try render(&frame_g, &snap_g, &font, &atlas_g, .{ .theme = &theme });
     // 'A' row 3 is fully inked across x 12..16.
     for (12..17) |x| try testing.expectEqual(fg.toXrgb(), frame_g.getPixel(@intCast(x), 3).?);
+}
+
+test "per-cell selected mask overrides the linear selection range" {
+    const width: u32 = 4 * 6;
+    const height: u32 = 9;
+    var frame = try Frame.init(testing.allocator, width, height);
+    defer frame.deinit(testing.allocator);
+    var fb = fallback_font.FallbackFont.init();
+    var atlas = try Atlas.initDefault(testing.allocator);
+    defer atlas.deinit();
+
+    var cells: [4]Cell = @splat(.{});
+    for (&cells) |*c| c.* = .{ .codepoint = ' ' };
+    const mask = [_]bool{ true, false, false, true };
+    const snap: Snapshot = .{
+        .cells = &cells,
+        .cols = 4,
+        .rows = 1,
+        .selected = &mask,
+    };
+    const theme = Theme.defaultDark();
+    try render(&frame, &snap, &fb, &atlas, .{
+        .theme = &theme,
+        // A linear range spanning col 0..4 would tint every cell; the mask
+        // must win and leave cols 1/2 on the normal background.
+        .selection = .{ .start = .{ .row = 0, .col = 0 }, .end = .{ .row = 0, .col = 4 } },
+    });
+    const normal = theme.background.toXrgb();
+    const selected = color.blendRgb(theme.background, theme.selection_bg.toRgb(), theme.selection_bg.a).toXrgb();
+    const y: u32 = 1;
+    try testing.expectEqual(selected, frame.getPixel(1, y));
+    try testing.expectEqual(normal, frame.getPixel(7, y));
+    try testing.expectEqual(normal, frame.getPixel(13, y));
+    try testing.expectEqual(selected, frame.getPixel(19, y));
 }

@@ -184,10 +184,18 @@ pub fn quadFromPlacement(
     if (placement.cols == 0 or placement.rows == 0) return null;
     const layer_tag: u8 = @intCast(@backingInt(placement.layer));
     if (layer_tag > @backingInt(ImageLayer.above_text)) return null;
-    const col_f: f32 = @floatFromInt(placement.viewport_col);
-    const row_f: f32 = @floatFromInt(placement.viewport_row);
-    const dst_x: i32 = @as(i32, @intFromFloat(@round(col_f * cell_width))) + @as(i32, @intCast(placement.cell_offset_x));
-    const dst_y: i32 = @as(i32, @intFromFloat(@round(row_f * cell_height))) + @as(i32, @intCast(placement.cell_offset_y));
+    const col_f: f64 = @floatFromInt(placement.viewport_col);
+    const row_f: f64 = @floatFromInt(placement.viewport_row);
+    const dst_x_f = @round(col_f * @as(f64, cell_width)) + @as(f64, @floatFromInt(placement.cell_offset_x));
+    const dst_y_f = @round(row_f * @as(f64, cell_height)) + @as(f64, @floatFromInt(placement.cell_offset_y));
+    // Hostile or corrupt placement coordinates must never trigger a safety
+    // panic in @intFromFloat. Reject values far outside any plausible surface
+    // (clients may place images partially off-screen).
+    const coord_limit: f64 = 1 << 24;
+    if (!std.math.isFinite(dst_x_f) or !std.math.isFinite(dst_y_f) or
+        @abs(dst_x_f) > coord_limit or @abs(dst_y_f) > coord_limit) return null;
+    const dst_x: i32 = @intFromFloat(dst_x_f);
+    const dst_y: i32 = @intFromFloat(dst_y_f);
 
     const src_x: u32 = placement.source_x;
     const src_y: u32 = placement.source_y;
@@ -217,7 +225,7 @@ pub fn quadFromPlacement(
         .src_y = src_y,
         .src_w = src_w,
         .src_h = src_h,
-        .layer = @fromBackingInt(@intCast(layer_tag)),
+        .layer = @fromBackingInt(@intCast(@as(u8, layer_tag))),
         .z = placement.z,
         .opacity = 255,
     };
@@ -374,4 +382,34 @@ test "ImageList quadFromPlacement maps VT placement geometry to pixels" {
     try testing.expect(quadFromPlacement(p3, 8.0, 16.0, 1, 100, 50) == null);
     const p4: TestPlacement = .{ .source_x = 100 };
     try testing.expect(quadFromPlacement(p4, 8.0, 16.0, 1, 100, 50) == null);
+}
+
+test "quadFromPlacement rejects extreme coordinates and accepts partial offscreen" {
+    const Base = struct {
+        viewport_col: i32 = 0,
+        viewport_row: i32 = 0,
+        cell_offset_x: i32 = 0,
+        cell_offset_y: i32 = 0,
+        cols: u32 = 1,
+        rows: u32 = 1,
+        pixel_width: u32 = 8,
+        pixel_height: u32 = 8,
+        source_x: u32 = 0,
+        source_y: u32 = 0,
+        source_width: u32 = 8,
+        source_height: u32 = 8,
+        layer: enum(u8) { below_background = 0, below_text = 1, above_text = 2 } = .above_text,
+        z: i32 = 0,
+    };
+    const ok = quadFromPlacement(Base{ .viewport_col = -1, .viewport_row = 2 }, 8.0, 16.0, 1, 8, 8);
+    try testing.expect(ok != null);
+    try testing.expectEqual(@as(i32, -8), ok.?.dst_x);
+    try testing.expectEqual(@as(i32, 32), ok.?.dst_y);
+
+    const huge_col = quadFromPlacement(Base{ .viewport_col = std.math.maxInt(i32) }, 8.0, 16.0, 1, 8, 8);
+    try testing.expect(huge_col == null);
+    const huge_off = quadFromPlacement(Base{ .cell_offset_x = std.math.maxInt(i32) }, 8.0, 16.0, 1, 8, 8);
+    try testing.expect(huge_off == null);
+    const zero = quadFromPlacement(Base{ .cols = 0 }, 8.0, 16.0, 1, 8, 8);
+    try testing.expect(zero == null);
 }

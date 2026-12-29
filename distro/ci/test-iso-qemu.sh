@@ -246,7 +246,10 @@ cleanup() {
 trap cleanup EXIT
 
 # --- guest command line ------------------------------------------------------------
-INSTALL_CMD="distro-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST --user $GUEST_USER --password $GUEST_PASSWORD"
+printf -v GUEST_HOST_Q '%q' "$GUEST_HOST"
+printf -v GUEST_USER_Q '%q' "$GUEST_USER"
+printf -v GUEST_PASSWORD_Q '%q' "$GUEST_PASSWORD"
+INSTALL_CMD="distro-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST_Q --user $GUEST_USER_Q --password $GUEST_PASSWORD_Q"
 VERIFY_CMD="arch-chroot /target distro-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a distro-base distro-themes distro-keyring && grep -q '^User=$GUEST_USER\$' /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[distro\\]' /target/etc/pacman.d/distro.conf && grep -q 'example.invalid\\|^Server' /target/etc/pacman.d/distro.conf"
 
 KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"

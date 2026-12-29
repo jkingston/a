@@ -13,7 +13,7 @@ description = "Check Zig formatting"
 run = "zig fmt --check build.zig src distro/appearance/build.zig distro/appearance/src"
 
 [tasks.test]
-description = "Run shell/support tests"
+description = "Run Zig unit tests"
 run = "zig build test"
 
 [tasks."test:appearance"]

@@ -769,9 +769,13 @@ pub const GlesRenderer = struct {
         h: u32,
         layers: u32,
     ) !void {
+        tex.* = 0;
         c.glGenTextures(1, tex);
         if (tex.* == 0) return error.GenTextureFailed;
-        errdefer c.glDeleteTextures(1, tex);
+        errdefer {
+            c.glDeleteTextures(1, tex);
+            tex.* = 0;
+        }
         c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), tex.*);
         c.glTexImage3D(
             @intCast(c.GL_TEXTURE_2D_ARRAY),

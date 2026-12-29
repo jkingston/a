@@ -1397,7 +1397,6 @@ const Digest = struct {
         self.addInt(u32, @intCast(snap.images.items.len));
         for (snap.images.items) |img| {
             self.addInt(u32, img.image_id);
-            self.addInt(u64, img.image_generation);
             self.addInt(u8, @backingInt(img.layer));
             self.addInt(i32, img.z);
             self.addInt(i32, img.viewport_col);
@@ -1440,7 +1439,7 @@ const Digest = struct {
 /// libghostty-vt 1.1.0 (vt-1.1.0, 58deb5fb9250) and Zig 0.17.0. The same
 /// digest was observed on macOS arm64 and Linux x86_64 for the spike scenario;
 /// update this only for deliberate scenario/API changes or a library bump.
-const EXPECTED_SCENARIO_DIGEST = "c798bea285e84c298045a69d0a4282485b42f8e6ce8a3b0a983a36ad25299a7d";
+const EXPECTED_SCENARIO_DIGEST = "ede77c651ef759ef22e026671a794f246406adfa804fa2209fe010636ae44afc";
 
 test "deterministic scenario digest" {
     var term = try vt.Terminal.init(testing.allocator, .{

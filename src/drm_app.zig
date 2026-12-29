@@ -68,11 +68,10 @@ comptime {
 // ---------------------------------------------------------------------------
 
 const blink_period_ms: u64 = 530;
-const repeat_delay_ms: u64 = 500;
-const repeat_interval_ms: u64 = 33; // ~30 keys/s
 const poll_interval_ms: i32 = 50;
 const pointer_hide_after_ms: u32 = 1500;
 const autoscroll_interval_ms: u64 = 50;
+const image_cache_grace_frames: u64 = 30;
 
 /// Set from the signal handler; checked by the event loop.
 var g_stop = std.atomic.Value(bool).init(false);
@@ -100,6 +99,54 @@ fn nowMs() u64 {
 
 fn log(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("a: " ++ fmt ++ "\n", args);
+}
+
+/// Build the xkb keyboard from config; `null` means keyboard input is
+/// unavailable (logged by the caller). Explicit config names fall back to
+/// xkbcommon defaults when left empty.
+fn initKeyboard(cfg: *const core.Config) ?kb.Keyboard {
+    const kc = &cfg.keyboard;
+    const use_names = kc.model.len > 0 or kc.layout.len > 0 or kc.variant.len > 0 or kc.options.len > 0;
+    if (!use_names) {
+        return kb.Keyboard.init(.{ .keymap = .environment, .compose = true }) catch |err| blk: {
+            log("keyboard init failed ({s}); keyboard disabled", .{@errorName(err)});
+            break :blk null;
+        };
+    }
+    var model_buf: [160]u8 = undefined;
+    var layout_buf: [160]u8 = undefined;
+    var variant_buf: [160]u8 = undefined;
+    var options_buf: [544]u8 = undefined;
+    const model: ?[:0]const u8 = if (cfg.keyboard.model.len > 0)
+        std.fmt.bufPrintSentinel(&model_buf, "{s}", .{cfg.keyboard.model}, 0) catch return null
+    else
+        null;
+    const layout = std.fmt.bufPrintSentinel(
+        &layout_buf,
+        "{s}",
+        .{if (kc.layout.len > 0) kc.layout else "us"},
+        0,
+    ) catch return null;
+    const variant: ?[:0]const u8 = if (cfg.keyboard.variant.len > 0)
+        std.fmt.bufPrintSentinel(&variant_buf, "{s}", .{cfg.keyboard.variant}, 0) catch return null
+    else
+        null;
+    const options: ?[:0]const u8 = if (cfg.keyboard.options.len > 0)
+        std.fmt.bufPrintSentinel(&options_buf, "{s}", .{cfg.keyboard.options}, 0) catch return null
+    else
+        null;
+    return kb.Keyboard.init(.{
+        .keymap = .{ .names = .{
+            .model = model,
+            .layout = layout,
+            .variant = variant,
+            .options = options,
+        } },
+        .compose = true,
+    }) catch |err| blk: {
+        log("keyboard init failed ({s}); keyboard disabled", .{@errorName(err)});
+        break :blk null;
+    };
 }
 
 fn clampKelvin(k: f64, g: *const core.GammaConfig) f64 {
@@ -500,8 +547,12 @@ const CachedImage = struct {
 /// Convert decoded VT image pixels (RGB/RGBA/gray/gray-alpha, tightly packed)
 /// into straight-alpha RGBA8888 for the GPU image texture path.
 fn imageToRgba(gpa: Allocator, img: vt.ImagePixels) ![]u8 {
-    const px_count = @as(usize, img.width) * @as(usize, img.height);
-    const out = try gpa.alloc(u8, px_count * 4);
+    const px_count = std.math.mul(usize, img.width, img.height) catch return error.InvalidImage;
+    const out_len = std.math.mul(usize, px_count, 4) catch return error.InvalidImage;
+    if (img.format.bytesPerPixel() == 0) return error.InvalidImage;
+    const need = std.math.mul(usize, px_count, img.format.bytesPerPixel()) catch return error.InvalidImage;
+    if (img.pixels.len < need) return error.InvalidImage;
+    const out = try gpa.alloc(u8, out_len);
     errdefer gpa.free(out);
     switch (img.format) {
         .rgba => @memcpy(out, img.pixels[0 .. px_count * 4]),
@@ -603,6 +654,7 @@ const DrmApp = struct {
 
     // --- timers / redraw ---
     dirty: bool = true,
+    render_retry_ms: u64 = 0,
     held_dirty: bool = false,
     blink_on: bool = true,
     blink_next_ms: u64 = 0,
@@ -684,13 +736,7 @@ const DrmApp = struct {
         var image_list = image_list_mod.ImageList.init(gpa);
         errdefer image_list.deinit();
 
-        var kbd: ?kb.Keyboard = kb.Keyboard.init(.{
-            .keymap = .environment,
-            .compose = true,
-        }) catch |err| blk: {
-            log("keyboard init failed ({s}); keyboard disabled", .{@errorName(err)});
-            break :blk null;
-        };
+        var kbd: ?kb.Keyboard = initKeyboard(&cfg);
         errdefer if (kbd) |*k| k.deinit();
 
         var input_ctx: ?li.Context = li.Context.init(.{
@@ -1152,6 +1198,13 @@ const DrmApp = struct {
             _ = ctx.reapplyTouchpadConfig();
         }
 
+        // Rebuild the xkb keyboard so [keyboard] RMLVO changes take effect;
+        // modifier state and autoscroll/repeat state reset cleanly.
+        if (self.kbd) |*k| k.deinit();
+        self.kbd = initKeyboard(&self.cfg);
+        self.pointer_mods = .{};
+        self.repeat_key = null;
+
         self.reloadFont() catch |err| log("font reload failed: {s}", .{@errorName(err)});
         self.dirty = true;
     }
@@ -1235,11 +1288,8 @@ const DrmApp = struct {
 
             self.runTimers(nowMs());
 
-            if (self.active and self.dirty) {
-                self.renderFrame() catch |err| {
-                    self.logThrottled("render failed: {s}", .{@errorName(err)});
-                    self.dirty = false;
-                };
+            if (self.active and self.dirty and nowMs() >= self.render_retry_ms) {
+                self.renderFrame() catch |err| self.renderFailed("render failed", err);
             }
         }
         if (self.exit_status) |st| {
@@ -1459,19 +1509,36 @@ const DrmApp = struct {
             }
         }
 
+        // Keep recently-used textures for a short grace period so scrolling
+        // or transient off-screen placements do not thrash uploads; the VT
+        // storage limit bounds total pixel memory.
         var expired_keys: std.ArrayList(ImageKey) = .empty;
         defer expired_keys.deinit(self.gpa);
+        var expired_oom = false;
         var it = self.image_cache.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.last_frame != frame_id) {
-                expired_keys.append(self.gpa, entry.key_ptr.*) catch {};
+            if (frame_id -| entry.value_ptr.last_frame > image_cache_grace_frames) {
+                expired_keys.append(self.gpa, entry.key_ptr.*) catch {
+                    expired_oom = true;
+                    break;
+                };
             }
         }
-        for (expired_keys.items) |key| {
-            if (self.image_cache.fetchRemove(key)) |removed| {
-                gpu.destroyImageTexture(removed.value.handle);
+        if (expired_oom) {
+            self.clearImageCache();
+        } else {
+            for (expired_keys.items) |key| {
+                if (self.image_cache.fetchRemove(key)) |removed| {
+                    gpu.destroyImageTexture(removed.value.handle);
+                }
             }
         }
+    }
+
+    fn renderFailed(self: *DrmApp, comptime what: []const u8, err: anyerror) void {
+        self.logThrottled(what ++ " ({s}); retrying", .{@errorName(err)});
+        self.render_retry_ms = nowMs() + 200;
+        self.dirty = true;
     }
 
     fn renderFrame(self: *DrmApp) !void {
@@ -1480,12 +1547,17 @@ const DrmApp = struct {
             return;
         }
         _ = self.term.updateRenderState() catch |err| {
-            self.logThrottled("updateRenderState failed: {s}", .{@errorName(err)});
-            self.dirty = false;
+            self.renderFailed("updateRenderState failed", err);
             return;
         };
-        try self.term.captureSnapshot(&self.vt_snap);
-        const built = try self.scratch.build(self.gpa, &self.vt_snap, self.blink_on);
+        self.term.captureSnapshot(&self.vt_snap) catch |err| {
+            self.renderFailed("captureSnapshot failed", err);
+            return;
+        };
+        const built = self.scratch.build(self.gpa, &self.vt_snap, self.blink_on) catch |err| {
+            self.renderFailed("render snapshot build failed", err);
+            return;
+        };
         const opts: grid.RenderOptions = .{
             .theme = &self.rtheme,
             .cursor = built.cursor,
@@ -1496,10 +1568,9 @@ const DrmApp = struct {
         if (self.gpu_active) {
             if (self.gpu) |*gpu| {
                 render_list_mod.build(&self.render_list, &built.snapshot, &self.font, &self.atlas, opts) catch |err| {
-                    // e.g. GlyphAtlasOverflow: keep the previous frame, the
-                    // atlas was cleared so a later frame can retry.
-                    self.logThrottled("render list build failed: {s}", .{@errorName(err)});
-                    self.dirty = false;
+                    // e.g. GlyphAtlasOverflow: keep the previous frame on
+                    // screen and retry after a short backoff.
+                    self.renderFailed("render list build failed", err);
                     return;
                 };
                 if (self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
@@ -1521,12 +1592,12 @@ const DrmApp = struct {
                     return;
                 };
                 self.presenter.present(&self.out) catch |err| {
-                    self.logThrottled("present failed: {s}", .{@errorName(err)});
-                    self.dirty = false;
+                    self.renderFailed("present failed", err);
                     return;
                 };
                 self.stats.gpu_frames += 1;
                 self.dirty = false;
+                self.render_retry_ms = 0;
                 return;
             }
         }
@@ -1538,16 +1609,17 @@ const DrmApp = struct {
         const frame = &self.cpu_frame;
         frame.fill(self.rtheme.background);
         grid.render(frame, &built.snapshot, &self.font, &self.atlas, opts) catch |err| {
-            self.logThrottled("CPU render failed: {s}", .{@errorName(err)});
-            self.dirty = false;
+            self.renderFailed("CPU render failed", err);
             return;
         };
         if (self.pointer.cursor.visible) drawPointerCpu(frame, self.pointer.position);
         self.out.presentPixels(frame.pixels, frame.stride) catch |err| {
-            self.logThrottled("presentPixels failed: {s}", .{@errorName(err)});
+            self.renderFailed("presentPixels failed", err);
+            return;
         };
         self.stats.cpu_frames += 1;
         self.dirty = false;
+        self.render_retry_ms = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -1838,8 +1910,8 @@ const DrmApp = struct {
         if (!kev.composing and kev.keysym != 0 and !isModifierKeysym(kev.keysym)) {
             self.repeat_key = .{
                 .code = ev.key_code,
-                .next_ms = now_ms + repeat_delay_ms,
-                .interval_ms = repeat_interval_ms,
+                .next_ms = now_ms + self.cfg.keyboard.repeat_delay_ms,
+                .interval_ms = self.cfg.keyboard.repeat_interval_ms,
             };
         }
     }
@@ -1945,7 +2017,8 @@ const DrmApp = struct {
                 return ctl.Reply.json(arena, .{ .kelvin = kelvinInt(self.gamma_kelvin) });
             },
             .color_temperature_reset => {
-                self.setGamma(6500);
+                const neutral = clampKelvin(self.cfg.gamma.default, &self.cfg.gamma);
+                self.setGamma(kelvinInt(neutral));
                 return ctl.Reply.json(arena, .{ .kelvin = kelvinInt(self.gamma_kelvin) });
             },
         };
