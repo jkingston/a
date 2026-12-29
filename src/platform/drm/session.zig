@@ -79,6 +79,11 @@ pub const Session = struct {
     /// Saved VT mode restored on deinit.
     vt_mode_saved: c.struct_vt_mode = std.mem.zeroes(c.struct_vt_mode),
     have_vt_mode: bool = false,
+    /// Saved keyboard mode restored when leaving KD_GRAPHICS. While `a` owns
+    /// the console the VT keyboard handler is set to K_OFF so keystrokes read
+    /// via libinput are never also buffered/echoed into the kernel VT (which
+    /// would otherwise leak passwords in `/dev/vcsN` if fbcon is exposed).
+    saved_kbd_mode: c_int = -1,
 
     pub const InitOptions = struct {
         /// VT device name (`tty1` .. `tty63`) for the direct backend. When
@@ -203,8 +208,22 @@ pub const Session = struct {
         if (c.ioctl(fd, @intCast(c.KDGETMODE), &mode) != 0) return;
         self.saved_kd_mode = mode;
         if (mode != c.KD_GRAPHICS) {
+            // Clear any stale kernel-console contents before hiding fbcon, then
+            // switch to graphics mode and mute the VT keyboard handler. K_OFF
+            // is essential: without it the kernel maps/echoes every physical
+            // key into the underlying tty1 buffer, so passwords typed into
+            // a's PTY prompts accumulate in /dev/vcs1 and become visible if
+            // fbcon is ever restored.
+            const clear = "\x1b[2J\x1b[H";
+            _ = c.write(fd, clear, clear.len);
             if (c.ioctl(fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_GRAPHICS)) == 0) {
                 self.set_graphics = true;
+                var kbmode: c_int = 0;
+                if (c.ioctl(fd, @intCast(c.KDGKBMODE), &kbmode) == 0) {
+                    self.saved_kbd_mode = kbmode;
+                }
+                _ = c.ioctl(fd, @intCast(c.KDSKBMODE), @as(c_int, c.K_OFF));
+                _ = c.tcflush(fd, @intCast(c.TCIOFLUSH));
             }
         }
     }
@@ -212,6 +231,11 @@ pub const Session = struct {
     fn clearGraphicsMode(self: *Session, fd: c_int) void {
         if (!self.set_graphics or fd < 0) return;
         _ = c.ioctl(fd, @intCast(c.KDSETMODE), @as(c_int, c.KD_TEXT));
+        if (self.saved_kbd_mode >= 0) {
+            _ = c.ioctl(fd, @intCast(c.KDSKBMODE), @as(c_int, self.saved_kbd_mode));
+            self.saved_kbd_mode = -1;
+        }
+        _ = c.tcflush(fd, @intCast(c.TCIOFLUSH));
         self.set_graphics = false;
     }
 

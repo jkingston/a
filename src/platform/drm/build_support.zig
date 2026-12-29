@@ -38,6 +38,7 @@ pub const header_source: []const u8 =
     \\#include <sys/ioctl.h>
     \\#include <linux/kd.h>
     \\#include <linux/vt.h>
+    \\#include <termios.h>
     \\#include <sys/stat.h>
     \\#include <xf86drm.h>
     \\#include <xf86drmMode.h>
