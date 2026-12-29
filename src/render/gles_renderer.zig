@@ -898,18 +898,19 @@ pub const GlesRenderer = struct {
         self.stats.atlas_bytes += @as(usize, w) * @as(usize, h) * page.format.bytesPerPixel();
     }
 
-    /// Layer capacity for a format: starts at the atlas soft cap and doubles
-    /// up to the hard cap only when live pages exceed the current capacity.
-    /// Zero live pages means no GL texture is needed.
-    fn arrayCapacity(soft: u16, hard: u16, live: u32) u32 {
+    /// Layer capacity for a format: start at the live page count and grow
+    /// geometrically up to the hard cap only when another page is needed.
+    /// This keeps the common one-page alpha atlas at 1 MiB instead of eagerly
+    /// reserving the soft cap (4 layers). Zero live pages means no texture.
+    fn arrayCapacity(hard: u16, live: u32) u32 {
         if (live == 0) return 0;
-        var cap: u32 = @max(@as(u32, soft), 1);
-        const max_cap: u32 = @max(@as(u32, hard), cap);
+        const max_cap: u32 = @max(@as(u32, hard), live);
+        var cap: u32 = 1;
         while (cap < live and cap < max_cap) {
             cap = @min(max_cap, cap * 2);
         }
-        // Defensive: if limits were set below the live page count, allocate
-        // at least the live count so no page points past the texture.
+        // Defensive: if the hard cap was set below the live page count,
+        // allocate at least the live count so no page points past the texture.
         return @max(cap, live);
     }
 
@@ -978,7 +979,7 @@ pub const GlesRenderer = struct {
         // exceeds the allocated capacity). Texture arrays cannot be resized,
         // so a growth recreates just that format and re-uploads its pages;
         // the soft->hard headroom keeps this rare.
-        const want_alpha = arrayCapacity(atlas.limits.alpha_pages, atlas.limits.alpha_pages_hard, n_alpha);
+        const want_alpha = arrayCapacity(atlas.limits.alpha_pages_hard, n_alpha);
         if (want_alpha > self.alpha_layers or (want_alpha == 0 and self.alpha_tex != 0)) {
             if (want_alpha == 0) {
                 if (self.alpha_tex != 0) c.glDeleteTextures(1, &self.alpha_tex);
@@ -988,7 +989,7 @@ pub const GlesRenderer = struct {
                 try self.recreateFormatTexture(atlas, .alpha, want_alpha);
             }
         }
-        const want_color = arrayCapacity(atlas.limits.rgba_pages, atlas.limits.rgba_pages_hard, n_color);
+        const want_color = arrayCapacity(atlas.limits.rgba_pages_hard, n_color);
         if (want_color > self.color_layers or (want_color == 0 and self.color_tex != 0)) {
             if (want_color == 0) {
                 if (self.color_tex != 0) c.glDeleteTextures(1, &self.color_tex);

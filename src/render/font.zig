@@ -88,6 +88,10 @@ pub const Font = struct {
         if (!(config.size_px >= 1.0 and config.size_px <= 512.0)) return font;
 
         if (c.FcInit() == 0) return font;
+        // Fontconfig is only needed while resolving/opening faces. Release
+        // its directory/cache heap after initialization; lazy face opens below
+        // re-initialize it for the brief lookup.
+        defer _ = c.FcFini();
 
         var library: c.FT_Library = null;
         if (c.FT_Init_FreeType(&library) != 0 or library == null) return font;
@@ -111,14 +115,8 @@ pub const Font = struct {
         font.using_bitmap_fallback = false;
         font.metrics = computeMetrics(regular.slot.ft_face, &config);
 
-        // Bold / italic / bold-italic are best effort; missing variants fall
-        // back to the regular face in `faceFor`.
-        inline for (1..Style.count) |i| {
-            const st = Style.fromIndex(i);
-            if (openPrimaryFace(library, allocator, &config, st)) |opened| {
-                font.primary[i] = opened.slot;
-            }
-        }
+        // Bold / italic / bold-italic are opened lazily on first use in
+        // `faceFor`; only the regular face is needed at the login prompt.
         return font;
     }
 
@@ -145,10 +143,20 @@ pub const Font = struct {
         self.library = null;
     }
 
-    /// A face for `style`, preferring the exact variant and falling back to
-    /// regular (then any other loaded primary face).
-    fn faceFor(self: *const Font, style: Style) ?*const FaceSlot {
+    /// A face for `style`, opening a missing primary variant on demand and
+    /// falling back to regular (then any other loaded primary face).
+    fn faceFor(self: *Font, style: Style) ?*const FaceSlot {
         const exact = style.index();
+        if (self.primary[exact] == null and exact != 0) {
+            if (self.library) |lib| {
+                if (c.FcInit() != 0) {
+                    defer _ = c.FcFini();
+                    if (openPrimaryFace(lib, self.allocator, &self.config, style)) |opened| {
+                        self.primary[exact] = opened.slot;
+                    }
+                }
+            }
+        }
         if (self.primary[exact]) |*slot| return slot;
         if (self.primary[0]) |*slot| return slot;
         inline for (0..Style.count) |i| {
@@ -268,6 +276,8 @@ pub const Font = struct {
         }
         if (self.library == null) return null;
         if (self.fallback_faces.items.len >= max_fallback_faces) return null;
+        if (c.FcInit() == 0) return null;
+        defer _ = c.FcFini();
 
         // Try configured fallback families, then generic monospace, requiring
         // that the opened face actually covers the codepoint.

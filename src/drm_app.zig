@@ -58,6 +58,12 @@ const csys = @import("c_system");
 const pam_auth = @import("pam_auth.zig");
 const logind_mod = @import("platform/linux/logind.zig");
 const issue_mod = @import("platform/linux/issue.zig");
+const device_mod = @import("platform/drm/device.zig");
+
+extern "c" fn mallopt(param: c_int, value: c_int) c_int;
+extern "c" fn malloc_trim(pad: usize) c_int;
+const M_ARENA_MAX: c_int = -8;
+const M_TRIM_THRESHOLD: c_int = -1;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -773,6 +779,7 @@ const DrmApp = struct {
     shown_pointer_cursor: bool = false,
 
     // --- timers / redraw ---
+    malloc_trimmed: bool = false,
     dirty: bool = true,
     render_retry_ms: u64 = 0,
     held_dirty: bool = false,
@@ -1193,9 +1200,32 @@ const DrmApp = struct {
         }
         self.presenter.deinit();
         if (self.device.valid()) self.session.closeDevice(&self.device);
+        _ = malloc_trim(0);
         self.repeat_key = null;
         self.dpms_off = false;
         self.dpms_blank_attempted = false;
+    }
+
+    fn configuredGpuMode(self: *DrmApp) core.GpuMode {
+        if (std.process.Environ.getPosix(self.environ, "A_RENDERER")) |raw| {
+            if (raw.len > 0) {
+                if (std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "cpu")) return .off;
+                if (std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "gpu")) return .on;
+                if (std.mem.eql(u8, raw, "auto")) return .auto;
+            }
+        }
+        return self.cfg.render.gpu;
+    }
+
+    fn hasRenderNode(self: *DrmApp) bool {
+        var i: u32 = 128;
+        while (i < 192) : (i += 1) {
+            var buf: [40]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "/dev/dri/renderD{d}", .{i}) catch continue;
+            _ = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch continue;
+            return true;
+        }
+        return false;
     }
 
     fn enableSession(self: *DrmApp) void {
@@ -1254,10 +1284,51 @@ const DrmApp = struct {
 
         // 2. GPU path: GBM/EGL presenter + GLES3 renderer. Any failure degrades
         //    to the CPU frame renderer on the existing modeset.
-        self.presenter.init(self.gpa, self.device.fd, self.out.width, self.out.height, 3) catch |err| {
-            log("EGL/GBM presenter unavailable ({s}); using CPU renderer", .{@errorName(err)});
-        };
-        if (self.presenter.egl_initialized and self.presenter.gles_major >= 3) {
+        //
+        //    In `auto` mode, skip Mesa/llvmpipe entirely when the DRM device
+        //    is software-only (no render node, or a known virtual/software
+        //    driver) or when LIBGL_ALWAYS_SOFTWARE is requested. The CPU
+        //    path is fast for console text and avoids ~95 MiB of llvmpipe /
+        //    LLVM memory. `[render] gpu = "on"` / A_RENDERER=gpu forces the
+        //    GL attempt; "off"/cpu always uses the CPU path.
+        const gpu_mode = self.configuredGpuMode();
+        var try_gpu = gpu_mode != .off;
+        var skip_reason: []const u8 = "";
+        if (gpu_mode == .off) {
+            skip_reason = "disabled by [render] gpu/A_RENDERER";
+        } else if (gpu_mode == .auto) {
+            if (std.process.Environ.getPosix(self.environ, "LIBGL_ALWAYS_SOFTWARE")) |sw| {
+                if (sw.len > 0 and !std.mem.eql(u8, sw, "0")) {
+                    try_gpu = false;
+                    skip_reason = "LIBGL_ALWAYS_SOFTWARE";
+                }
+            }
+            if (try_gpu) {
+                var vbuf: [192]u8 = undefined;
+                const ver = device_mod.versionInfo(self.device.fd, &vbuf);
+                if (isSoftwareDrmDriver(ver.name)) {
+                    try_gpu = false;
+                    skip_reason = "software DRM driver";
+                }
+            }
+            if (try_gpu and !self.hasRenderNode()) {
+                try_gpu = false;
+                skip_reason = "no DRM render node";
+            }
+        }
+        if (try_gpu) {
+            self.presenter.init(self.gpa, self.device.fd, self.out.width, self.out.height, 3) catch |err| {
+                log("EGL/GBM presenter unavailable ({s}); using CPU renderer", .{@errorName(err)});
+            };
+        } else {
+            log("GPU renderer skipped ({s}); using CPU renderer", .{skip_reason});
+        }
+        if (self.presenter.egl_initialized and self.presenter.gles_major >= 3 and
+            gpu_mode == .auto and isSoftwareGlRenderer(self.presenter.glRenderer()))
+        {
+            log("software GL renderer ({s}); using CPU renderer", .{self.presenter.glRenderer()});
+            self.presenter.deinit();
+        } else if (self.presenter.egl_initialized and self.presenter.gles_major >= 3) {
             self.gpu = gles.GlesRenderer.init(self.gpa) catch |err| blk: {
                 log("GLES3 renderer init failed ({s}); using CPU renderer", .{@errorName(err)});
                 break :blk null;
@@ -1317,7 +1388,12 @@ const DrmApp = struct {
         }
         self.presenter.deinit();
         self.gpu_active = false;
+        self.out.ensureDumbBuffers() catch |err| {
+            log("CPU fallback dumb buffers unavailable: {s}", .{@errorName(err)});
+        };
         self.ensureCpuFrame() catch |err| log("CPU frame allocation failed: {s}", .{@errorName(err)});
+        _ = mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+        _ = malloc_trim(0);
         self.dirty = true;
     }
 
@@ -2218,6 +2294,11 @@ const DrmApp = struct {
                     return;
                 };
                 self.stats.gpu_frames += 1;
+                if (self.out.fb_count > 0) self.out.releaseDumbBuffers();
+                if (!self.malloc_trimmed) {
+                    _ = malloc_trim(0);
+                    self.malloc_trimmed = true;
+                }
                 self.dirty = false;
                 self.render_retry_ms = 0;
                 return;
@@ -2260,6 +2341,10 @@ const DrmApp = struct {
             return;
         };
         self.stats.cpu_frames += 1;
+        if (!self.malloc_trimmed) {
+            _ = malloc_trim(0);
+            self.malloc_trimmed = true;
+        }
         self.dirty = false;
         self.render_retry_ms = 0;
     }
@@ -3348,6 +3433,23 @@ fn loadThemeForControl(io: Io, gpa: Allocator, environ: std.process.Environ, nam
 // Entry point (called from app.main on Linux)
 // ---------------------------------------------------------------------------
 
+fn isSoftwareDrmDriver(name: []const u8) bool {
+    const exact = [_][]const u8{
+        "vkms", "vgem", "simpledrm", "bochs", "qxl", "cirrus", "mgag200",
+    };
+    for (exact) |d| {
+        if (std.mem.eql(u8, name, d)) return true;
+    }
+    // Some kernel versions expose a hyphenated bochs name.
+    return std.mem.startsWith(u8, name, "bochs-");
+}
+
+fn isSoftwareGlRenderer(renderer: []const u8) bool {
+    return std.mem.indexOf(u8, renderer, "llvmpipe") != null or
+        std.mem.indexOf(u8, renderer, "softpipe") != null or
+        std.mem.indexOf(u8, renderer, "swrast") != null;
+}
+
 pub fn run(init: std.process.Init, cli: *const Cli) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -3357,6 +3459,10 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         log("--login requires root (run it from a system service or as root)", .{});
         return error.PermissionDenied;
     }
+    // Cap glibc malloc arenas before any Mesa/worker threads start; llvmpipe
+    // otherwise reserves one 64 MiB PROT_NONE arena per rasterizer thread.
+    _ = mallopt(M_ARENA_MAX, 2);
+    _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
 
     // Seed the default config on first run (never overwrites an existing file).
     // The root getty service has no user HOME and must not write /root config.

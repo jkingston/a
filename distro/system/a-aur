@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# a-aur — set up an AUR helper and install AUR packages on the installed system.
+#
+# AUR is online-only: this helper installs base-devel + git from the Arch
+# repositories, bootstraps paru-bin (or yay-bin) from AUR, and then hands
+# package installation to that helper. Run it as your normal user (not root);
+# sudo is used for pacman.
+
+set -Eeuo pipefail
+
+prog=${0##*/}
+helper_src=${A_AUR_HELPER:-paru-bin}
+case $helper_src in
+paru-bin | yay-bin) ;;
+*) {
+	echo "$prog: unsupported A_AUR_HELPER='$helper_src' (use paru-bin or yay-bin)" >&2
+	exit 2
+} ;;
+esac
+helper_bin=${helper_src%-bin}
+
+usage() {
+	cat <<'EOF'
+Usage: a-aur [setup | install <package>...]
+
+Set up an AUR helper (paru-bin by default; yay-bin with A_AUR_HELPER=yay-bin)
+and install packages from the Arch User Repository.
+
+Commands:
+  setup              Install base-devel + git, then build/install the helper
+                     from AUR (default when no command is given)
+  install PKG...     Ensure the helper is set up, then install PKG... from AUR
+                     (for example: a-aur install wifitui)
+
+Environment:
+  A_AUR_HELPER       paru-bin (default) or yay-bin
+
+Notes:
+  - Run as your normal user, not root; sudo is used for pacman.
+  - Requires an online Arch system with working core/extra mirrors.
+  - `paru`/`yay` remain available afterwards for normal AUR use.
+EOF
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+log() {
+	printf '==> %s\n' "$*" >&2
+}
+
+if (($# == 0)); then
+	set -- setup
+fi
+
+case $1 in
+-h | --help)
+	usage
+	exit 0
+	;;
+setup) ;;
+install) ;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac
+cmd=$1
+shift
+
+((EUID != 0)) || die "run as your normal user, not root (AUR helpers/makepkg refuse root)"
+command -v pacman >/dev/null 2>&1 || die "pacman not found"
+if ! command -v sudo >/dev/null 2>&1; then
+	die "sudo is required to install packages"
+fi
+
+aur_tmp=
+cleanup() {
+	[[ -n $aur_tmp && -d $aur_tmp ]] && rm -rf -- "$aur_tmp"
+}
+trap cleanup EXIT
+
+setup_helper() {
+	log "installing AUR build prerequisites (base-devel, git)"
+	# -Syu also populates the target's core/extra sync databases on a fresh
+	# offline install.
+	sudo pacman -Syu --needed --noconfirm base-devel git
+
+	log "building AUR helper $helper_src"
+	aur_tmp=$(mktemp -d "${TMPDIR:-/tmp}/a-aur.XXXXXX")
+	git clone --depth 1 "https://aur.archlinux.org/${helper_src}.git" "$aur_tmp/$helper_src"
+	(
+		cd "$aur_tmp/$helper_src"
+		makepkg -si --noconfirm
+	)
+	rm -rf -- "$aur_tmp"
+	aur_tmp=
+	command -v "$helper_bin" >/dev/null 2>&1 ||
+		die "AUR helper '$helper_bin' was not installed"
+	log "installed AUR helper: $helper_bin"
+}
+
+case $cmd in
+setup)
+	(($# == 0)) || die "unexpected argument to setup: $1"
+	setup_helper
+	;;
+install)
+	(($# > 0)) || die "install requires at least one package name"
+	if ! command -v "$helper_bin" >/dev/null 2>&1; then
+		setup_helper
+	fi
+	log "installing from AUR: $*"
+	exec "$helper_bin" -S --needed "$@"
+	;;
+esac

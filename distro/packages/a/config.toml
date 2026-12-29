@@ -10,6 +10,9 @@
 schema = 1                      # config schema version (currently 1)
 backend = "drm"                 # "drm" | "headless"
 
+[render]
+gpu = "auto"                     # "auto" | "on" | "off"
+
 [font]
 family = "CaskaydiaMono NFM"
 size = 14.0                      # pixels, 4.0 .. 200.0
@@ -20,7 +23,10 @@ light = "catppuccin-latte"
 dark = "catppuccin-mocha"
 
 [scrollback]
-limit = 10000                    # lines, 0 disables scrollback
+limit = 2000                     # lines, 0 disables scrollback
+
+[graphics]
+kitty_storage_limit_mb = 4       # 0 disables Kitty graphics images
 
 [gamma]
 default = 6500.0                 # Kelvin, within [min, max]

@@ -94,7 +94,7 @@ test "options validation and library version" {
 
     var term = try vt.Terminal.init(testing.allocator, .{ .cols = 5, .rows = 2 });
     defer term.deinit();
-    try testing.expectEqual(@as(usize, 10_000), term.scrollbackLimit());
+    try testing.expectEqual(@as(usize, 2_000), term.scrollbackLimit());
     try testing.expectEqual(@as(usize, 0), term.scrollbackRows());
     try testing.expect(term.rawHandle() != null);
     try testing.expectEqual(@as(usize, 0), term.pendingResponses().len);

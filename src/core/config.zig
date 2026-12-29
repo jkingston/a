@@ -11,6 +11,9 @@
 //! schema = 1                          # config schema version (currently 1)
 //! backend = "drm"                     # "drm" | "headless"
 //!
+//! [render]
+//! gpu = "auto"                        # "auto" | "on" | "off"
+//!
 //! [font]
 //! family = "CaskaydiaMono NFM"
 //! size = 14.0                         # 4.0 .. 200.0 (pixels)
@@ -21,7 +24,10 @@
 //! dark = "a-dark"
 //!
 //! [scrollback]
-//! limit = 10000                       # lines, 0 disables scrollback
+//! limit = 2000                        # lines, 0 disables scrollback
+//!
+//! [graphics]
+//! kitty_storage_limit_mb = 4          # 0 disables Kitty images
 //!
 //! [gamma]
 //! default = 6500.0                    # Kelvin, inside [min, max]
@@ -76,6 +82,20 @@ pub const Backend = enum {
     }
 };
 
+pub const GpuMode = enum {
+    auto,
+    on,
+    off,
+
+    pub fn name(self: GpuMode) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .on => "on",
+            .off => "off",
+        };
+    }
+};
+
 pub const AccelProfile = enum {
     adaptive,
     flat,
@@ -125,8 +145,22 @@ pub const ThemeConfig = struct {
     dark: []const u8 = "a-dark",
 };
 
+pub const RenderConfig = struct {
+    /// GPU renderer selection: `auto` uses GLES3 when a real GPU/render node
+    /// is available and falls back to the CPU renderer on software DRM/GL;
+    /// `on` forces an attempt; `off` always uses the CPU renderer.
+    gpu: GpuMode = .auto,
+};
+
 pub const ScrollbackConfig = struct {
-    limit: usize = 10000,
+    limit: usize = 2000,
+};
+
+pub const GraphicsConfig = struct {
+    /// Kitty graphics protocol in-memory storage limit, in MiB (0 disables
+    /// image storage; 4 MiB covers ordinary terminal image use without
+    /// retaining multi-megabyte images indefinitely).
+    kitty_storage_limit_mb: u64 = 4,
 };
 
 pub const GammaConfig = struct {
@@ -179,6 +213,8 @@ pub const ParseError = toml.Error || error{
     InvalidOptionType,
     UnknownOption,
     InvalidBackend,
+    InvalidGpuMode,
+    InvalidGraphicsLimit,
     InvalidAccelProfile,
     InvalidClickMethod,
     InvalidScrollMethod,
@@ -220,9 +256,11 @@ pub const Config = struct {
     /// Config schema version; missing in old files means 1.
     schema: u32 = 1,
     backend: Backend = .drm,
+    render: RenderConfig = .{},
     font: FontConfig = .{},
     theme: ThemeConfig = .{},
     scrollback: ScrollbackConfig = .{},
+    graphics: GraphicsConfig = .{},
     gamma: GammaConfig = .{},
     pointer: PointerConfig = .{},
     keyboard: KeyboardConfig = .{},
@@ -413,12 +451,16 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
                 .headless
             else
                 return error.InvalidBackend;
+        } else if (std.mem.eql(u8, key, "render")) {
+            try applyRender(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "font")) {
             try applyFont(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "theme")) {
             try applyTheme(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "scrollback")) {
             try applyScrollback(cfg, try expectTable(val));
+        } else if (std.mem.eql(u8, key, "graphics")) {
+            try applyGraphics(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "gamma")) {
             try applyGamma(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "pointer")) {
@@ -431,6 +473,42 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
             try applyConsole(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "keys") or std.mem.eql(u8, key, "keybindings")) {
             try applyKeys(cfg, try expectTable(val));
+        } else {
+            return error.UnknownOption;
+        }
+    }
+}
+
+fn applyRender(cfg: *Config, table: *const toml.Table) ParseError!void {
+    var it = table.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "gpu")) {
+            const s = try expectString(val);
+            cfg.render.gpu = if (std.mem.eql(u8, s, "auto"))
+                .auto
+            else if (std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "gpu"))
+                .on
+            else if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "cpu"))
+                .off
+            else
+                return error.InvalidGpuMode;
+        } else {
+            return error.UnknownOption;
+        }
+    }
+}
+
+fn applyGraphics(cfg: *Config, table: *const toml.Table) ParseError!void {
+    var it = table.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const val = entry.value_ptr.*;
+        if (std.mem.eql(u8, key, "kitty_storage_limit_mb")) {
+            const i = try expectInt(val);
+            if (i < 0 or i > 1024) return error.InvalidGraphicsLimit;
+            cfg.graphics.kitty_storage_limit_mb = @intCast(i);
         } else {
             return error.UnknownOption;
         }
@@ -775,6 +853,9 @@ pub const default_text =
     \\schema = 1                      # config schema version (currently 1)
     \\backend = "drm"                 # "drm" | "headless"
     \\
+    \\[render]
+    \\gpu = "auto"                    # "auto" | "on" | "off"
+    \\
     \\[font]
     \\family = "CaskaydiaMono NFM"
     \\size = 14.0                      # pixels, 4.0 .. 200.0
@@ -785,7 +866,10 @@ pub const default_text =
     \\dark = "a-dark"
     \\
     \\[scrollback]
-    \\limit = 10000                    # lines, 0 disables scrollback
+    \\limit = 2000                    # lines, 0 disables scrollback
+    \\
+    \\[graphics]
+    \\kitty_storage_limit_mb = 4       # 0 disables Kitty graphics images
     \\
     \\[gamma]
     \\default = 6500.0                 # Kelvin, within [min, max]
@@ -864,7 +948,9 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqual(@as(u16, 400), from_text.font.weight);
     try testing.expectEqualStrings("a-light", from_text.theme.light);
     try testing.expectEqualStrings("a-dark", from_text.theme.dark);
-    try testing.expectEqual(@as(usize, 10000), from_text.scrollback.limit);
+    try testing.expectEqual(@as(usize, 2000), from_text.scrollback.limit);
+    try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
+    try testing.expectEqual(@as(u64, 4), from_text.graphics.kitty_storage_limit_mb);
     try testing.expectEqual(@as(f32, 6500.0), from_text.gamma.default);
     try testing.expectEqual(@as(f32, 2500.0), from_text.gamma.min);
     try testing.expectEqual(@as(f32, 10000.0), from_text.gamma.max);

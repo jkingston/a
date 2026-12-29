@@ -88,7 +88,7 @@ pub const Options = struct {
     cell_width_px: u32 = 8,
     cell_height_px: u32 = 16,
     /// Maximum lines retained in scrollback (primary screen only).
-    scrollback_limit: usize = 10_000,
+    scrollback_limit: usize = 2_000,
     /// Kitty graphics image storage limit in bytes. `null` keeps the library
     /// default (10 MB); 0 disables the Kitty graphics protocol entirely.
     kitty_storage_limit: ?u64 = null,

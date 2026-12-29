@@ -168,12 +168,17 @@ pub fn terminalOptions(
     appearance: core_theme.Appearance,
     palette: *const [256]vt.Rgb,
 ) vt.Options {
+    const kitty_limit: ?u64 = if (cfg.graphics.kitty_storage_limit_mb == 0)
+        0
+    else
+        cfg.graphics.kitty_storage_limit_mb * 1024 * 1024;
     return .{
         .cols = cols,
         .rows = rows,
         .cell_width_px = cell_w_px,
         .cell_height_px = cell_h_px,
         .scrollback_limit = cfg.scrollback.limit,
+        .kitty_storage_limit = kitty_limit,
         .foreground = toVtRgb(th.foreground),
         .background = toVtRgb(th.background),
         .cursor = toVtRgb(th.cursor),

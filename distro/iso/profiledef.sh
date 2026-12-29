@@ -21,7 +21,7 @@ airootfs_image_type="squashfs"
 # The offline repository inside airootfs consists of already-compressed zstd
 # packages; use zstd at a moderate level instead of slow xz on incompressible
 # data.
-airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '6' '-b' '1M')
+airootfs_image_tool_options=('-comp' 'zstd' '-Xcompression-level' '19' '-b' '1M')
 
 file_permissions=(
   ["/etc/shadow"]="0:0:400"

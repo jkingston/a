@@ -34,6 +34,7 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-media
 	"$DISTRO_DIR"/system/a-update
 	"$DISTRO_DIR"/system/a-doctor
+	"$DISTRO_DIR"/system/a-aur
 	"$DISTRO_DIR"/packages/*/*.install
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
@@ -252,13 +253,31 @@ fi
 if [[ -f $ISO_DIR/packages.x86_64 ]]; then
 	pkgs=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$ISO_DIR/packages.x86_64" | sed '/^$/d')
 	for need in mkinitcpio mkinitcpio-archiso syslinux linux \
-		a a-base a-keyring a-themes a-meta \
-		networkmanager iwd arch-install-scripts \
-		broadcom-wl-dkms linux-headers dkms; do
+		a-keyring networkmanager iwd arch-install-scripts; do
 		if grep -qx "$need" <<<"$pkgs"; then
 			pass "packages.x86_64 contains $need"
 		else
 			fail "packages.x86_64 lacks required package: $need"
+		fi
+	done
+	# Live ISO must not carry the DKMS toolchain, the full a desktop stack or
+	# non-GPU firmware splits; those belong in the target offline repo only.
+	for unwanted in a a-base a-themes a-meta dkms linux-headers broadcom-wl-dkms \
+		linux-firmware-atheros linux-firmware-broadcom linux-firmware-cirrus \
+		linux-firmware-marvell linux-firmware-mediatek linux-firmware-other \
+		linux-firmware-realtek linux-firmware-ti; do
+		if grep -qx "$unwanted" <<<"$pkgs"; then
+			fail "packages.x86_64 still contains live-unneeded package: $unwanted"
+		else
+			pass "packages.x86_64 omits live-unneeded $unwanted"
+		fi
+	done
+	for need in linux-firmware-amd linux-firmware-amdgpu linux-firmware-intel \
+		linux-firmware-nvidia linux-firmware-radeon; do
+		if grep -qx "$need" <<<"$pkgs"; then
+			pass "packages.x86_64 contains GPU firmware $need"
+		else
+			fail "packages.x86_64 lacks GPU firmware: $need"
 		fi
 	done
 fi

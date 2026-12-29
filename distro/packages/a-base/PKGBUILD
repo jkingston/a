@@ -51,7 +51,7 @@ package() {
   install -Dm644 system/a-logind.sh \
     "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in a-brightness a-led a-volume a-media a-update a-doctor; do
+  for bin in a-brightness a-led a-volume a-media a-update a-doctor a-aur; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 

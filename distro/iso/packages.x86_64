@@ -16,24 +16,15 @@ intel-ucode
 # --- firmware vendor set for the live hardware ---
 linux-firmware-amd
 linux-firmware-amdgpu
-linux-firmware-atheros
-linux-firmware-broadcom
-linux-firmware-cirrus
 linux-firmware-intel
-linux-firmware-marvell
-linux-firmware-mediatek
 linux-firmware-nvidia
-linux-firmware-other
 linux-firmware-radeon
-linux-firmware-realtek
-linux-firmware-ti
 
 # --- storage / filesystem tools used by a-install ---
 gptfdisk
 dosfstools
 e2fsprogs
 util-linux
-parted
 
 # --- installer dependencies ---
 arch-install-scripts
@@ -49,16 +40,9 @@ iwd
 
 # --- optional non-free Wi-Fi driver + DKMS prerequisites ---
 # dkms pulls gcc/make/patch; linux-headers matches the live kernel.
-broadcom-wl-dkms
-dkms
-linux-headers
 
 # --- a packages (built by build-repo.sh, resolved from the offline repo) ---
 a-keyring
-a
-a-base
-a-themes
-a-meta
 
 # --- live console quality of life ---
 nano

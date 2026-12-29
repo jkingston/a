@@ -63,8 +63,6 @@ CLOSURE_REQUIRED=(
   a-base
   a-themes
   a-meta
-  dkms
-  linux-headers
   pipewire
   wireplumber
   pipewire-pulse
@@ -78,7 +76,6 @@ CLOSURE_REQUIRED=(
   neovim
 )
 CLOSURE_OPTIONAL=(
-  broadcom-wl-dkms
   # linux-firmware is a meta package depending on the vendor split packages
   # (amd, amdgpu, atheros, broadcom, cirrus, intel, mediatek, nvidia, other,
   # radeon, realtek, ti). marvell is not part of the meta package.
@@ -273,6 +270,113 @@ verify_offline_repo() {
 	return "$rc"
 }
 
+# Build a prebuilt Broadcom `wl` module package against the exact kernel in
+# the offline closure. This lets Broadcom/MacBook targets avoid installing the
+# entire DKMS toolchain (gcc, linux-headers, dkms, ...) just to compile Wi-Fi.
+build_broadcom_module() {
+	local offline_dir=$1 closure_conf=$2 closure_db=$3 closure_cache=$4 closure_log=$5
+	local need
+	for need in gcc make ld pahole bsdtar; do
+		have "$need" || die "building the prebuilt Broadcom module needs '$need' on the ISO build host"
+	done
+
+	local linux_pkg headers_pkg wl_pkg
+	linux_pkg=$(compgen -G "$closure_cache/linux-[0-9]*.pkg.tar.zst" | head -n1 || true)
+	[[ -n $linux_pkg ]] || die "closure cache has no linux package; cannot build prebuilt Broadcom module"
+	local linux_fullver
+	linux_fullver=$(bsdtar -xOf "$linux_pkg" .PKGINFO | awk -F' = ' '/^pkgver = /{print $2; exit}')
+	[[ -n $linux_fullver ]] || die "cannot read linux package version"
+
+	# Only headers + driver source are needed; --nodeps avoids pulling the
+	# DKMS dependency tree into the download cache.
+	run_root pacman -Syw --noconfirm --nodeps --config "$closure_conf" --dbpath "$closure_db" \
+		--cachedir "$closure_cache" --logfile "$closure_log" linux-headers broadcom-wl-dkms >/dev/null
+	headers_pkg=$(compgen -G "$closure_cache/linux-headers-${linux_fullver}-*.pkg.tar.zst" | head -n1 || true)
+	wl_pkg=$(compgen -G "$closure_cache/broadcom-wl-dkms-[0-9]*.pkg.tar.zst" | head -n1 || true)
+	[[ -n $headers_pkg ]] || die "linux-headers-${linux_fullver} not found in repo for prebuilt Broadcom module"
+	[[ -n $wl_pkg ]] || die "broadcom-wl-dkms package not found in repo for prebuilt Broadcom module"
+
+	local tmp
+	tmp=$(mktemp -d "${WORK_DIR%/}/wlbuild.XXXXXX")
+	mkdir -p "$tmp/headers" "$tmp/wl"
+	bsdtar -xf "$headers_pkg" -C "$tmp/headers"
+	bsdtar -xf "$wl_pkg" -C "$tmp/wl"
+
+	local kver="" d
+	for d in "$tmp/headers/usr/lib/modules"/*; do
+		[[ -d $d ]] || continue
+		kver=${d##*/}
+		break
+	done
+	[[ -n $kver ]] || die "could not determine kernel release from linux-headers package"
+	local build_dir="$tmp/headers/usr/lib/modules/$kver/build"
+	[[ -d $build_dir ]] || die "kernel build tree missing in linux-headers package ($build_dir)"
+
+	local wl_src="" s
+	for s in "$tmp/wl/usr/src/broadcom-wl-"*; do
+		[[ -d $s ]] || continue
+		wl_src=$s
+		break
+	done
+	[[ -n $wl_src ]] || die "broadcom-wl source tree missing in broadcom-wl-dkms package"
+	local wl_fullver
+	wl_fullver=$(bsdtar -xOf "$wl_pkg" .PKGINFO | awk -F' = ' '/^pkgver = /{print $2; exit}')
+	[[ -n $wl_fullver ]] || die "cannot read broadcom-wl-dkms package version"
+	local wl_ver=${wl_fullver%-*}
+	local wl_obj="$tmp/wl/usr/lib/broadcom-wl-dkms/wlc_hybrid.o_shipped"
+	[[ -f $wl_obj ]] || die "wlc_hybrid.o_shipped missing from broadcom-wl-dkms package"
+
+	log "building prebuilt Broadcom wl module for kernel $kver"
+	make -C "$build_dir" M="$wl_src" ldflags-y="$wl_obj" modules >"$tmp/build.log" 2>&1 || {
+		tail -40 "$tmp/build.log" >&2 || true
+		die "failed to build Broadcom wl module for kernel $kver"
+	}
+	[[ -f "$wl_src/wl.ko" ]] || die "Broadcom module build produced no wl.ko"
+
+	local pkgroot="$tmp/pkg"
+	mkdir -p "$pkgroot/usr/lib/modules/$kver/updates" \
+		"$pkgroot/usr/lib/modprobe.d" \
+		"$pkgroot/usr/share/licenses/a-broadcom-wl"
+	install -m644 "$wl_src/wl.ko" "$pkgroot/usr/lib/modules/$kver/updates/wl.ko"
+	install -m644 "$tmp/wl/usr/lib/modprobe.d/broadcom-wl-dkms.conf" \
+		"$pkgroot/usr/lib/modprobe.d/a-broadcom-wl.conf"
+	install -m644 "$tmp/wl/usr/share/licenses/broadcom-wl-dkms/LICENSE" \
+		"$pkgroot/usr/share/licenses/a-broadcom-wl/LICENSE"
+
+	local installed_size builddate pkgname
+	pkgname="a-broadcom-wl"
+	installed_size=$(find "$pkgroot" -type f -printf '%s\n' | awk '{s+=$1} END{print s+0}')
+	builddate=$(date +%s)
+	cat >"$pkgroot/.PKGINFO" <<EOF
+pkgname = $pkgname
+pkgbase = $pkgname
+pkgver = $wl_fullver
+pkgdesc = Prebuilt Broadcom wl module for kernel $kver
+url = https://github.com/jkingston/a
+builddate = $builddate
+packager = a ISO build
+size = $installed_size
+arch = $ARCH
+license = MIXED/Proprietary
+depend = linux=$linux_fullver
+EOF
+	(
+		cd "$pkgroot"
+		bsdtar -czf .MTREE --format=mtree \
+			--options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+			.PKGINFO usr
+	)
+	local pkg_out="$offline_dir/${pkgname}-${wl_fullver}-${ARCH}.pkg.tar.zst"
+	(cd "$pkgroot" && bsdtar -caf "$pkg_out" .PKGINFO .MTREE usr)
+	if ((!INSECURE)); then
+		gpg --batch --yes --no-armor --local-user "$SIGN_KEY" --detach-sign \
+			--output "${pkg_out}.sig" "$pkg_out" ||
+			die "failed to sign prebuilt Broadcom module package"
+	fi
+	log "prebuilt Broadcom module: $(basename -- "$pkg_out") (wl $wl_ver for $kver)"
+	rm -rf -- "$tmp"
+}
+
 prepare_offline_repo() {
 	local offline_dir="$1"
 	local closure_conf="$WORK_DIR/closure-pacman.conf"
@@ -329,14 +433,14 @@ prepare_offline_repo() {
 	[[ -r $MIRRORLIST ]] || die "mirrorlist not readable: $MIRRORLIST (needed to resolve Arch core/extra closure)"
 	compgen -G "$PUBLISH_DIR/*.pkg.tar.zst" >/dev/null || die "no built packages in $PUBLISH_DIR"
 	mkdir -p -- "$offline_dir" "$closure_db" "$closure_cache"
-	cp -f -- "$PUBLISH_DIR"/*.pkg.tar.zst "$offline_dir/"
-	# Package signatures are needed by pacman in the live environment (and
-	# are embedded into the database entries by repo-add). A signed build must
-	# have a .sig next to every built package.
-	local sig
-	for sig in "$PUBLISH_DIR"/*.pkg.tar.zst.sig; do
-		[[ -e $sig ]] || continue
-		cp -f -- "$sig" "$offline_dir/"
+	local built_pkg base
+	for built_pkg in "$PUBLISH_DIR"/*.pkg.tar.zst; do
+		[[ -f $built_pkg ]] || continue
+		base=${built_pkg##*/}
+		# Debug packages are never installed by the target or live closure.
+		[[ $base == *-debug-*.pkg.tar.zst ]] && continue
+		cp -f -- "$built_pkg" "$offline_dir/$base"
+		if [[ -f "${built_pkg}.sig" ]]; then cp -f -- "${built_pkg}.sig" "$offline_dir/${base}.sig"; fi
 	done
 	if ((!INSECURE)); then
 		for sig in "$offline_dir"/*.pkg.tar.zst; do
@@ -412,12 +516,19 @@ EOF
 	for f in "$closure_cache"/*.pkg.tar.zst "$closure_cache"/*.pkg.tar.zst.sig; do
 		[[ -e $f ]] || continue
 		base=${f##*/}
+		if [[ $base == *-debug-*.pkg.tar.zst || $base == *-debug-*.pkg.tar.zst.sig ]]; then
+			continue
+		fi
 		if [[ ! -e "$offline_dir/$base" ]]; then
 			cp -f -- "$f" "$offline_dir/$base"
 			((copied += 1))
 		fi
 	done
 	log "closure added $copied cached files; offline repo now has $(find "$offline_dir" -maxdepth 1 -name '*.pkg.tar.zst' | wc -l | tr -d '[:space:]') packages"
+
+	# Prebuilt Broadcom wl module (built in-repo against the exact closure
+	# kernel) so Broadcom targets do not need the DKMS toolchain.
+	build_broadcom_module "$offline_dir" "$closure_conf" "$closure_db" "$closure_cache" "$closure_log"
 
 	# Final database (signed unless --insecure).
 	rm -f -- "$offline_dir"/a.db* "$offline_dir"/a.files* "$offline_dir"/a.db.tar.gz.old
@@ -465,6 +576,7 @@ stage_profile() {
 		log "dry-run: would stage archiso profile at $PROFILE from $DISTRO_DIR/iso"
 		printf '[dry-run] copy offline repo %s -> %s/airootfs/usr/share/a/repo/%s\n' "$OFFLINE_SOURCE" "$PROFILE" "$ARCH"
 		printf '[dry-run] write %s/airootfs/etc/a/release.conf (A_ONLINE_REPO_URL=%s)\n' "$PROFILE" "$ONLINE_REPO_URL"
+		printf '[dry-run] install mirrorlist %s -> %s/airootfs/etc/pacman.d/mirrorlist\n' "$MIRRORLIST" "$PROFILE"
 		printf '[dry-run] sed iso_version="%s" in %s/profiledef.sh\n' "$ISO_VERSION" "$PROFILE"
 		if ((INSECURE)); then
 			printf '[dry-run] relax SigLevel to Optional TrustAll in live airootfs pacman configs\n'
@@ -473,6 +585,14 @@ stage_profile() {
 	fi
 
 	cp -a -- "$DISTRO_DIR/iso/." "$PROFILE/"
+
+	# Bake the build host's working Arch mirrorlist into the live image. The
+	# profile ships no mirrorlist; without this the live/target copy is the
+	# all-commented pacman-mirrorlist default and post-install `pacman -Sy`
+	# fails with "no servers configured for repository".
+	if [[ -r $MIRRORLIST ]]; then
+		install -D -m644 -- "$MIRRORLIST" "$PROFILE/airootfs/etc/pacman.d/mirrorlist"
+	fi
 
 	# Offline repository baked into the live squashfs. The live pacman config
 	# reaches it through /run/a-repo -> /usr/share/a/repo.

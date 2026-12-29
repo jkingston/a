@@ -239,6 +239,38 @@ pub const Output = struct {
         return self.present(.solid, rgb);
     }
 
+    /// Release the dumb-buffer pair once the GPU path has presented its first
+    /// GBM frame. They are only needed for the initial modeset and CPU
+    /// fallback; dropping them saves ~2 framebuffers of resident memory.
+    pub fn releaseDumbBuffers(self: *Output) void {
+        if (self.fd < 0) return;
+        if (self.flip_pending) self.waitFlip(250) catch {};
+        var i: usize = 0;
+        while (i < self.fb_count) : (i += 1) self.destroyDumb(&self.fbs[i]);
+        self.fb_count = 0;
+        self.front = 0;
+    }
+
+    /// Allocate the dumb-buffer pair on demand when falling back to the CPU
+    /// presenter after the GPU path released them.
+    pub fn ensureDumbBuffers(self: *Output) !void {
+        if (self.fb_count >= 2) return;
+        if (!self.modeset_done or !self.active) return error.OutputInactive;
+        if (!self.caps.dumb_buffer) return error.DumbBufferUnsupported;
+        if (self.flip_pending) self.waitFlip(250) catch {};
+        while (self.fb_count < 2) {
+            const idx = self.fb_count;
+            self.createDumb(&self.fbs[idx]) catch |err| {
+                var i: usize = 0;
+                while (i < self.fb_count) : (i += 1) self.destroyDumb(&self.fbs[i]);
+                self.fb_count = 0;
+                return err;
+            };
+            self.fb_count += 1;
+        }
+        self.front = 0;
+    }
+
     /// Copy a top-left XRGB8888 pixel buffer into the back dumb buffer and
     /// flip. CPU fallback used when EGL/GBM presentation is unavailable.
     pub fn presentPixels(self: *Output, pixels: []const u32, pixel_stride: usize) !void {

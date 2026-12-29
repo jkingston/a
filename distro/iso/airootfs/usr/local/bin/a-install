@@ -536,7 +536,14 @@ select_packages() {
 	if ((skip_auto_drivers == 0)); then
 		for v in "${NET_VENDORS[@]}"; do
 			if [[ $v == 0x14e4 ]]; then
-				add_driver broadcom-wl-dkms
+				# Prefer the prebuilt module from the offline repo (no DKMS
+				# toolchain needed on the target); fall back to DKMS if only
+				# the Arch package is available.
+				if repo_has_pkg a-broadcom-wl; then
+					add_driver a-broadcom-wl
+				else
+					add_driver broadcom-wl-dkms
+				fi
 			fi
 		done
 	fi
@@ -873,7 +880,10 @@ prepare_target_keyring() {
 		return 0
 	fi
 	mkdir -p -- "$gpgdir"
-	chmod 700 -- "$gpgdir"
+	# Match pacman-key's normal 0755 gnupg dir so unprivileged pacman/paru
+	# queries (AUR helpers) can read the keyring; private keys are in
+	# private-keys-v1.d (0700 files).
+	chmod 755 -- "$gpgdir"
 	pacman-key --gpgdir "$gpgdir" --init
 	if [[ -f /usr/share/pacman/keyrings/archlinux.gpg ]]; then
 		pacman-key --gpgdir "$gpgdir" --populate archlinux ||
@@ -904,6 +914,9 @@ pacstrap_target() {
 [options]
 Architecture = auto
 SigLevel = $siglevel
+NoExtract = usr/share/man/* usr/share/doc/* usr/share/info/* usr/share/gtk-doc/*
+NoExtract = usr/share/fonts/TTF/CaskaydiaMonoNerdFont-* usr/share/fonts/TTF/CaskaydiaMonoNerdFontPropo-*
+NoExtract = usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-ExtraLight* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-Light* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-SemiLight* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-SemiBold*
 
 [a]
 SigLevel = $siglevel
@@ -914,6 +927,14 @@ EOF
 	# copy the live environment's keyring over it, losing the Arch keys and
 	# breaking offline verification of signed packages).
 	run pacstrap -C "$conf" -G -M "$TARGET" "${PLAN_PKGS[@]}"
+	# pacstrap copies every installed archive from file://$OFFLINE_REPO into
+	# the target's pacman cache; those archives are not needed at runtime and
+	# waste several hundred MiB on the installed rootfs.
+	if ((DRY_RUN)); then
+		printf '[dry-run] clear %s/var/cache/pacman/pkg after pacstrap\n' "$TARGET" >&2
+	elif [[ -d "$TARGET/var/cache/pacman/pkg" ]]; then
+		find "$TARGET/var/cache/pacman/pkg" -mindepth 1 -delete 2>/dev/null || true
+	fi
 }
 
 # ---------------------------------------------------------------------------
@@ -981,10 +1002,18 @@ EOF
 		die "missing $tmpl in the live environment"
 	fi
 
-	if [[ -r /etc/pacman.d/mirrorlist ]]; then
+	if [[ -r /etc/pacman.d/mirrorlist ]] &&
+		grep -Eq '^[[:space:]]*Server[[:space:]]*=' /etc/pacman.d/mirrorlist; then
 		run cp -f -- /etc/pacman.d/mirrorlist "$TARGET/etc/pacman.d/mirrorlist"
-	elif ((!DRY_RUN)); then
-		warn "live /etc/pacman.d/mirrorlist not found; target keeps the package default"
+	else
+		if ((!DRY_RUN)); then
+			warn "live mirrorlist has no active Server entries; writing official fallback mirrors"
+		fi
+		twrite /etc/pacman.d/mirrorlist 644 <<'EOF'
+# Written by a-install: official Arch Linux fallback mirrors.
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
+EOF
 	fi
 }
 
@@ -997,6 +1026,9 @@ configure_chroot() {
 	if ! chroot_run hwclock --systohc; then
 		warn "hwclock --systohc failed (harmless in some VMs); system clock remains UTC"
 	fi
+	# Refresh module dependencies so prebuilt out-of-tree modules (for
+	# example a-broadcom-wl) and blacklists are visible to the initramfs.
+	chroot_run depmod -a
 	chroot_run mkinitcpio -P
 
 	log "creating user $USER_NAME"
