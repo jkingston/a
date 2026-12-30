@@ -12,8 +12,9 @@
 //! libghostty-vt is not thread-safe. Every method on `Terminal`, and every
 //! encoder that reads a terminal (`KeyEncoder.sync`, `MouseEncoder.sync`), must
 //! be serialized by the caller. Callbacks run synchronously inside `feed`,
-//! `resize`, `reset` and `paste`; they only append to the response buffer and
-//! bump counters, so they never re-enter libghostty-vt.
+//! `resize`, `reset` and `paste`; they only append to the response buffer,
+//! copy clipboard writes into the terminal-owned buffer and bump counters, so
+//! they never re-enter libghostty-vt.
 //!
 //! # Typical frame loop
 //!
@@ -50,6 +51,11 @@ const ColorScheme = types.ColorScheme;
 const Scrollbar = types.Scrollbar;
 const Point = types.Point;
 const Selection = types.Selection;
+
+/// Maximum decoded text stored from one clipboard write (OSC 52, iTerm2
+/// Copy or a text/plain representation of the Kitty clipboard protocol).
+/// Larger payloads and payloads containing NUL are rejected.
+pub const max_clipboard_bytes: usize = 1024 * 1024;
 
 pub const Snapshot = snapshot_mod.Snapshot;
 pub const ImagePixels = snapshot_mod.ImagePixels;
@@ -200,6 +206,12 @@ const Impl = struct {
     responses: std.ArrayList(u8) = .empty,
     response_oom: bool = false,
 
+    /// Last accepted clipboard write. Terminal-owned so the write callback is
+    /// allocation-safe and stays independent of the front-end's own copy.
+    clipboard: std.ArrayList(u8) = .empty,
+    clipboard_generation: u64 = 0,
+    clipboard_rejects: u64 = 0,
+
     color_scheme: ColorScheme = .dark,
     render_held: bool = false,
     title_changes: u64 = 0,
@@ -287,6 +299,78 @@ fn onWritePty(_: c.GhosttyTerminal, userdata: ?*anyopaque, data: [*c]const u8, l
     impl.pushResponse(data[0..len]);
 }
 
+fn stringSlice(value: c.GhosttyString) ?[]const u8 {
+    if (value.len == 0) return "";
+    if (value.ptr == null) return null;
+    return value.ptr[0..value.len];
+}
+
+/// `text/plain` with optional parameters, case-insensitive. OSC 52 and
+/// iTerm2 Copy always use `text/plain`; Kitty clipboard writes may also
+/// carry image or HTML representations we do not store.
+fn isPlainTextMime(mime: []const u8) bool {
+    const semi = std.mem.indexOfScalar(u8, mime, ';') orelse mime.len;
+    const base = std.mem.trim(u8, mime[0..semi], " \t");
+    return std.ascii.eqlIgnoreCase(base, "text/plain");
+}
+
+/// Clipboard write callback for OSC 52, iTerm2 OSC 1337 Copy and Kitty
+/// clipboard writes. Write-only: no read callback is installed, so reads
+/// are denied by libghostty-vt and never return the stored contents.
+fn onClipboardWrite(_: c.GhosttyTerminal, userdata: ?*anyopaque, write: [*c]const c.GhosttyClipboardWrite) callconv(.c) void {
+    const impl: *Impl = @ptrCast(@alignCast(userdata.?));
+    if (write == null) return;
+    const req: *const c.GhosttyClipboardWrite = @ptrCast(write);
+    var result: c.GhosttyClipboardWriteResult = c.GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS;
+
+    if (req.contents_len == 0) {
+        // Zero representations is the protocol's clear request.
+        impl.clipboard.clearRetainingCapacity();
+        impl.clipboard_generation +%= 1;
+    } else write_blk: {
+        if (req.contents == null) {
+            result = c.GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;
+            break :write_blk;
+        }
+        var selected: ?[]const u8 = null;
+        for (req.contents[0..req.contents_len]) |entry| {
+            const mime = stringSlice(entry.mime) orelse continue;
+            if (!isPlainTextMime(mime)) continue;
+            if (stringSlice(entry.data)) |data| {
+                selected = data;
+                break;
+            }
+        }
+        const data = selected orelse {
+            result = c.GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED;
+            break :write_blk;
+        };
+        if (data.len > max_clipboard_bytes or std.mem.indexOfScalar(u8, data, 0) != null) {
+            result = c.GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA;
+            break :write_blk;
+        }
+        // Reserve before clearing so a failed allocation leaves the previous
+        // clipboard contents intact.
+        impl.clipboard.ensureUnusedCapacity(impl.gpa, data.len) catch {
+            result = c.GHOSTTY_CLIPBOARD_WRITE_RESULT_IO_ERROR;
+            break :write_blk;
+        };
+        impl.clipboard.clearRetainingCapacity();
+        impl.clipboard.appendSliceAssumeCapacity(data);
+        impl.clipboard_generation +%= 1;
+    }
+
+    if (result != c.GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS) impl.clipboard_rejects +%= 1;
+    if (req.reply) |reply_fn| {
+        var reply = c.GhosttyClipboardWriteReply{
+            .size = @sizeOf(c.GhosttyClipboardWriteReply),
+            .result = result,
+            .remember = false,
+        };
+        reply_fn(req, &reply);
+    }
+}
+
 fn onTitleChanged(_: c.GhosttyTerminal, userdata: ?*anyopaque) callconv(.c) void {
     const impl: *Impl = @ptrCast(@alignCast(userdata.?));
     impl.title_changes += 1;
@@ -329,6 +413,7 @@ pub const Terminal = struct {
         errdefer {
             impl.freeHandles();
             impl.responses.deinit(gpa);
+            impl.clipboard.deinit(gpa);
             gpa.destroy(impl);
         }
 
@@ -343,6 +428,9 @@ pub const Terminal = struct {
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_WRITE_PTY, @ptrCast(&onWritePty));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, @ptrCast(&onTitleChanged));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_PWD_CHANGED, @ptrCast(&onPwdChanged));
+        // Text clipboard writes only. GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ is
+        // deliberately left unset: OSC 52 reads must not expose the clipboard.
+        try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, @ptrCast(&onClipboardWrite));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_RENDER_HOLD, @ptrCast(&onRenderHold));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, @ptrCast(&onColorScheme));
 
@@ -398,6 +486,7 @@ pub const Terminal = struct {
         const impl = self.impl;
         impl.freeHandles();
         impl.responses.deinit(impl.gpa);
+        impl.clipboard.deinit(impl.gpa);
         impl.gpa.destroy(impl);
         self.impl = undefined;
     }
@@ -889,6 +978,27 @@ pub const Terminal = struct {
         impl.response_oom = false;
         impl.pushResponse(buf[0..written]);
         if (impl.response_oom) return error.OutOfMemory;
+    }
+
+    // -- Clipboard writes (OSC 52 / OSC 1337 Copy / Kitty clipboard) -----------
+
+    /// Last accepted clipboard write, or an empty slice after a clear. The
+    /// buffer is terminal-owned and remains valid until the next `feed`,
+    /// `resize`, `reset` or `deinit`.
+    pub fn clipboardContents(self: *const Terminal) []const u8 {
+        return self.impl.clipboard.items;
+    }
+
+    /// Number of accepted clipboard writes or clears. Rejected writes and
+    /// read requests do not bump it.
+    pub fn clipboardChangeCount(self: *const Terminal) u64 {
+        return self.impl.clipboard_generation;
+    }
+
+    /// Number of clipboard writes rejected for being empty of text, too large,
+    /// containing NUL, or out of memory.
+    pub fn clipboardRejectCount(self: *const Terminal) u64 {
+        return self.impl.clipboard_rejects;
     }
 
     // -- Selection / clipboard -------------------------------------------------

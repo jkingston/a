@@ -482,6 +482,82 @@ test "title, pwd, split sequences and reset" {
     try testing.expectEqualStrings("", rowText(&snap, 0, &buf));
 }
 
+test "clipboard: OSC 52 write, read ignored, clear, iTerm2 and split sequences" {
+    var term = try vt.Terminal.init(testing.allocator, baseOptions(20, 5));
+    defer term.deinit();
+
+    try testing.expectEqualStrings("", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 0), term.clipboardChangeCount());
+
+    var b64: [128]u8 = undefined;
+    const text = "hello from osc 52\nline two";
+    const enc = b64[0..std.base64.standard.Encoder.calcSize(text.len)];
+    _ = std.base64.standard.Encoder.encode(enc, text);
+    var seq_buf: [256]u8 = undefined;
+    const seq = try std.fmt.bufPrint(&seq_buf, "\x1b]52;c;{s}\x1b\\", .{enc});
+    try term.feed(seq);
+    try testing.expectEqual(@as(usize, 0), term.pendingResponses().len);
+    try testing.expectEqualStrings(text, term.clipboardContents());
+    try testing.expectEqual(@as(u64, 1), term.clipboardChangeCount());
+
+    // OSC 52 reads are never answered and do not change the clipboard.
+    try term.feed("\x1b]52;c;?\x1b\\");
+    try testing.expectEqual(@as(usize, 0), term.pendingResponses().len);
+    try testing.expectEqualStrings(text, term.clipboardContents());
+    try testing.expectEqual(@as(u64, 1), term.clipboardChangeCount());
+
+    // iTerm2 Copy= reaches the same buffer; the primary selector is accepted.
+    try term.feed("\x1b]1337;Copy=:aVRlcm0=\x1b\\");
+    try testing.expectEqualStrings("iTerm", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 2), term.clipboardChangeCount());
+    try term.feed("\x1b]52;p;cHJpbWFyeQ==\x07");
+    try testing.expectEqualStrings("primary", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 3), term.clipboardChangeCount());
+
+    // An empty payload is the protocol's clear request.
+    try term.feed("\x1b]52;c;\x1b\\");
+    try testing.expectEqualStrings("", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 4), term.clipboardChangeCount());
+
+    // A split OSC commits exactly once.
+    try term.feed("\x1b]52;c;c3BsaXR0");
+    try testing.expectEqualStrings("", term.clipboardContents());
+    try term.feed("ZWQ=\x1b\\");
+    try testing.expectEqualStrings("splitted", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 5), term.clipboardChangeCount());
+    try testing.expectEqual(@as(u64, 0), term.clipboardRejectCount());
+}
+
+test "clipboard: rejects NUL and oversized writes without changing previous contents" {
+    var term = try vt.Terminal.init(testing.allocator, baseOptions(20, 5));
+    defer term.deinit();
+
+    // "keep"
+    try term.feed("\x1b]52;c;a2VlcA==\x1b\\");
+    try testing.expectEqualStrings("keep", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 1), term.clipboardChangeCount());
+
+    // "a\0b": NUL is rejected for text pasted into a shell.
+    try term.feed("\x1b]52;c;YQBi\x1b\\");
+    try testing.expectEqualStrings("keep", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 1), term.clipboardChangeCount());
+    try testing.expectEqual(@as(u64, 1), term.clipboardRejectCount());
+
+    // One byte over the adapter limit must fail atomically.
+    const big = try testing.allocator.alloc(u8, vt.terminal.max_clipboard_bytes + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    const enc = try testing.allocator.alloc(u8, std.base64.standard.Encoder.calcSize(big.len));
+    defer testing.allocator.free(enc);
+    _ = std.base64.standard.Encoder.encode(enc, big);
+    const seq = try std.fmt.allocPrint(testing.allocator, "\x1b]52;c;{s}\x1b\\", .{enc});
+    defer testing.allocator.free(seq);
+    try term.feed(seq);
+    try testing.expectEqualStrings("keep", term.clipboardContents());
+    try testing.expectEqual(@as(u64, 1), term.clipboardChangeCount());
+    try testing.expectEqual(@as(u64, 2), term.clipboardRejectCount());
+}
+
 test "modes: alternate screen, cursor keys, paste, mouse, focus, kitty flags" {
     var term = try vt.Terminal.init(testing.allocator, baseOptions(20, 4));
     defer term.deinit();

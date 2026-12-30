@@ -796,6 +796,8 @@ const DrmApp = struct {
     // --- internal clipboard (Ctrl+Shift+C/V, PRIMARY) ---
     clipboard: std.ArrayList(u8) = .empty,
     primary: std.ArrayList(u8) = .empty,
+    /// Last `Terminal.clipboardChangeCount` mirrored into the buffers above.
+    clipboard_sync: u64 = 0,
 
     last_log_ms: u64 = 0,
     suppressed_logs: u64 = 0,
@@ -1957,6 +1959,7 @@ const DrmApp = struct {
             }
             self.stats.pty_bytes += n;
             self.term.feed(buf[0..n]) catch |err| self.logThrottled("vt feed failed: {s}", .{@errorName(err)});
+            self.syncClipboard();
             self.flushReplies();
             self.syncPointerMode();
             self.dirty = true;
@@ -2942,6 +2945,23 @@ const DrmApp = struct {
             .end = vt.Point.viewport(ex, ey),
         }) catch |err| self.logThrottled("setSelection failed: {s}", .{@errorName(err)});
         self.dirty = true;
+    }
+
+    /// Mirror accepted OSC 52 / OSC 1337 Copy / Kitty clipboard writes (stored
+    /// inside the VT adapter) into the front-end's Ctrl+Shift+V and PRIMARY
+    /// buffers. Terminal writes replace both, matching copySelection().
+    fn syncClipboard(self: *DrmApp) void {
+        const generation = self.term.clipboardChangeCount();
+        if (generation == self.clipboard_sync) return;
+        const data = self.term.clipboardContents();
+        self.clipboard.clearRetainingCapacity();
+        self.primary.clearRetainingCapacity();
+        self.clipboard.appendSlice(self.gpa, data) catch |err| {
+            self.logThrottled("clipboard store failed: {s}", .{@errorName(err)});
+            return;
+        };
+        self.primary.appendSlice(self.gpa, data) catch {};
+        self.clipboard_sync = generation;
     }
 
     fn copySelection(self: *DrmApp) void {

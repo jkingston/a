@@ -333,6 +333,13 @@ if [[ -f "$DISTRO_DIR/packages/a/tmux.conf" ]] &&
 else
 	fail "default tmux.conf missing status helper or theme fragment source"
 fi
+if [[ -f "$DISTRO_DIR/packages/a/tmux.conf" ]] &&
+	grep -q 'set -s set-clipboard on' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'terminal-features.*xterm-a:.*clipboard' "$DISTRO_DIR/packages/a/tmux.conf"; then
+	pass "default tmux.conf enables the xterm-a clipboard feature and set-clipboard on"
+else
+	fail "default tmux.conf missing xterm-a terminal features or set-clipboard on"
+fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)
 shopt -u nullglob
