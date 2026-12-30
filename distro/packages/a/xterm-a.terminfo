@@ -10,9 +10,13 @@
 #   - clipboard: Ms (OSC 52)
 #   - focus reporting: XF flag, kxIN/kxOUT (CSI I / CSI O, mode 1004)
 #   - synchronized output: Sync (mode 2026, parameter 1 = begin, 0 = end)
-#   - styled underlines: Smulx (SGR 4:x) and Setulc (SGR 58:2::r:g:b)
 #   - bracketed paste: BE/BD/PS/PE (mode 2004, CSI 200~ / 201~)
 #   - E3 (CSI 3 J, clear scrollback)
+#
+# Not advertised yet: styled/coloured underlines (Smulx/Setulc) and overline
+# (Smol/Rmol). The VT adapter captures them, but the renderer still draws only
+# a single-colour plain underline and no overline; advertising them would lie
+# to applications. Re-add once the painter and both frame paths support them.
 #
 # Base capabilities (cursor movement, alternate screen, SGR mouse, function
 # keys, xterm-256color fallbacks) come from xterm-256color at compile time.
@@ -28,8 +32,6 @@ xterm-a|xterm-a truecolor terminal for a,
 	kxIN=\E[I,
 	kxOUT=\E[O,
 	Sync=\E[?2026%?%p1%{1}%-%tl%eh%;,
-	Smulx=\E[4:%p1%dm,
-	Setulc=\E[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m,
 	E3=\E[3J,
 	BD=\E[?2004l,
 	BE=\E[?2004h,
