@@ -235,7 +235,10 @@ test "shipped templates render cleanly for both themes and contain no leftover p
                 try testing.expect(std.mem.indexOf(u8, rendered, "set -g status-position bottom") != null);
                 try testing.expect(std.mem.indexOf(u8, rendered, th.getToken("accent").?) != null);
                 // tmux format strings keep their single-brace syntax.
-                try testing.expect(std.mem.indexOf(u8, rendered, "#{pane_current_command}") != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, "#(a-laptop-status --tmux") != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "--accent '{s}'", .{th.getToken("accent").?})) != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "--ok '{s}'", .{th.getToken("semantic.success").?})) != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, "set -g status-interval 10") != null);
                 try testing.expect(std.mem.indexOf(u8, rendered, "#[fg=") != null);
             } else if (std.mem.eql(u8, tpl.id, "btop")) {
                 try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "theme[main_bg]=\"{s}\"", .{th.getToken("bg").?})) != null);

@@ -5,9 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         // libghostty-vt 1.1.0 == tag `vt-1.1.0`, commit 58deb5fb9250.
-        // Same lazy dependency as spikes/ghostty-vt/build.zig.zon (the spike
-        // proved this pin). Root build.zig.zon must carry the same entry when
-        // src/vt is wired into the root build.
+        // Root build.zig.zon carries the same pin.
         .ghostty = .{
             .url = "git+https://github.com/ghostty-org/ghostty#58deb5fb92503433c9da25047f9e7932b0ef1a2c",
             .hash = "ghostty-1.4.1-dev-5UdBC9VIsAXr_WTePhvqdPvkznxtDut6pE0flQdofJ-u",

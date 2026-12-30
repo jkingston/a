@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+# a-laptop-status: compact one-line status for the tmux right side.
+#
+# Shows a Wi-Fi icon, a battery icon + percentage, and an icon-only power
+# mode when it is not the default balanced mode. Hidden modules disappear:
+# desktops have no battery, no Wi-Fi means no Wi-Fi icon, balanced has no
+# mode icon. Intended to be called from tmux status-right as
+# `#(a-laptop-status --tmux ...)`; a-appearance supplies the active theme's
+# colors. Without --tmux the output is plain UTF-8.
+
+set -u
+
+TMUX=0
+BASE=default
+ACCENT=blue
+OK=green
+WARN=yellow
+ERR=red
+INFO=cyan
+SYSFS=${A_STATUS_SYSFS:-/sys/class/power_supply}
+NMCLI=${A_STATUS_NMCLI:-}
+PLATFORM_PROFILE_DIR=${A_STATUS_PLATFORM_PROFILE_DIR:-/sys/class/platform-profile}
+PLATFORM_PROFILE=${A_STATUS_PLATFORM_PROFILE:-/sys/firmware/acpi/platform_profile}
+POWERPROFILES=${A_STATUS_POWERPROFILES:-}
+
+usage() {
+	cat <<'EOF'
+Usage: a-laptop-status [options]
+
+Prints the laptop status segments for tmux status-right: Wi-Fi icon, battery
+icon and percentage, and an icon-only non-balanced power mode. Missing data
+is omitted. No clock is included (tmux appends it as a native format).
+
+Options:
+  --tmux             emit tmux #[fg=...] markup
+  --base COLOR       tmux color for separators/reset (default: default)
+  --accent COLOR     Wi-Fi color (default: blue)
+  --ok COLOR         healthy battery / power-saver color (default: green)
+  --warn COLOR       low battery / performance color (default: yellow)
+  --err COLOR        critical battery color (default: red)
+  --info COLOR       charging color (default: cyan)
+  -h, --help         show this help
+
+COLOR may be a tmux color name or #rrggbb. The generated tmux theme passes
+the active theme's semantic colors.
+
+Environment overrides:
+  A_STATUS_SYSFS, A_STATUS_NMCLI, A_STATUS_PLATFORM_PROFILE_DIR,
+  A_STATUS_PLATFORM_PROFILE, A_STATUS_POWERPROFILES,
+  A_STATUS_BATTERY, A_STATUS_BATTERY_STATUS,
+  A_STATUS_WIFI_SSID, A_STATUS_WIFI_SIGNAL, A_STATUS_PROFILE.
+EOF
+}
+
+die() {
+	printf 'a-laptop-status: %s\n' "$*" >&2
+	exit 2
+}
+
+valid_color() {
+	[[ $1 =~ ^#[0-9a-fA-F]{6}$ || $1 =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]
+}
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--tmux)
+		TMUX=1
+		shift
+		;;
+	--base | --accent | --ok | --warn | --err | --info)
+		(($# >= 2)) || die "$1 requires a color"
+		case $1 in
+		--base) BASE=$2 ;;
+		--accent) ACCENT=$2 ;;
+		--ok) OK=$2 ;;
+		--warn) WARN=$2 ;;
+		--err) ERR=$2 ;;
+		--info) INFO=$2 ;;
+		esac
+		shift 2
+		;;
+	--base=*)
+		BASE=${1#*=}
+		shift
+		;;
+	--accent=*)
+		ACCENT=${1#*=}
+		shift
+		;;
+	--ok=*)
+		OK=${1#*=}
+		shift
+		;;
+	--warn=*)
+		WARN=${1#*=}
+		shift
+		;;
+	--err=*)
+		ERR=${1#*=}
+		shift
+		;;
+	--info=*)
+		INFO=${1#*=}
+		shift
+		;;
+	*)
+		die "unknown option '$1' (try --help)"
+		;;
+	esac
+done
+
+for _color in "$BASE" "$ACCENT" "$OK" "$WARN" "$ERR" "$INFO"; do
+	valid_color "$_color" || die "invalid color '$_color' (use a tmux color name or #rrggbb)"
+done
+unset _color
+
+style() {
+	local color=$1 text=$2 reset
+	if ((TMUX)); then
+		if [[ $BASE == default ]]; then
+			reset='#[default]'
+		else
+			reset="#[fg=$BASE]"
+		fi
+		printf '#[fg=%s]%s%s' "$color" "$text" "$reset"
+	else
+		printf '%s' "$text"
+	fi
+}
+
+# --- battery ---------------------------------------------------------------
+battery_cap=
+battery_status=
+read_battery() {
+	if [[ -n ${A_STATUS_BATTERY:-} ]]; then
+		battery_cap=${A_STATUS_BATTERY}
+		battery_status=${A_STATUS_BATTERY_STATUS:-}
+		return
+	fi
+	[[ -n ${A_STATUS_BATTERY_STATUS:-} ]] && battery_status=$A_STATUS_BATTERY_STATUS
+	local dir type cap status sum=0 count=0 any_charging=0 all_full=1
+	for dir in "$SYSFS"/*; do
+		[[ -d $dir ]] || continue
+		type=
+		cap=
+		status=
+		[[ -r $dir/type ]] && type=$(cat "$dir/type" 2>/dev/null || true)
+		[[ $type == Battery ]] || continue
+		[[ -r $dir/capacity ]] && cap=$(cat "$dir/capacity" 2>/dev/null || true)
+		if [[ -z $cap && -r $dir/energy_now && -r $dir/energy_full ]]; then
+			local now full
+			now=$(cat "$dir/energy_now" 2>/dev/null || true)
+			full=$(cat "$dir/energy_full" 2>/dev/null || true)
+			if [[ $now =~ ^[0-9]+$ && $full =~ ^[0-9]+$ ]] && ((full > 0)); then
+				cap=$(((now * 100) / full))
+			fi
+		fi
+		[[ $cap =~ ^[0-9]+$ ]] || continue
+		[[ -r $dir/status ]] && status=$(cat "$dir/status" 2>/dev/null || true)
+		sum=$((sum + cap))
+		count=$((count + 1))
+		[[ $status == Charging ]] && any_charging=1
+		[[ $status != Full ]] && all_full=0
+	done
+	((count > 0)) || return
+	battery_cap=$(((sum + count / 2) / count))
+	if ((any_charging)); then
+		battery_status=Charging
+	elif ((all_full)); then
+		battery_status=Full
+	else
+		battery_status=${battery_status:-Discharging}
+	fi
+}
+
+read_battery
+
+# --- Wi-Fi -----------------------------------------------------------------
+wifi_connected=0
+wifi_signal=
+read_wifi() {
+	if [[ -n ${A_STATUS_WIFI_SSID:-} ]]; then
+		wifi_connected=1
+		wifi_signal=${A_STATUS_WIFI_SIGNAL:-}
+		return
+	fi
+	[[ -n ${A_STATUS_WIFI_SIGNAL:-} ]] && wifi_signal=$A_STATUS_WIFI_SIGNAL
+	local nmcli_bin=$NMCLI
+	if [[ -z $nmcli_bin ]]; then
+		command -v nmcli >/dev/null 2>&1 || return 0
+		nmcli_bin=$(command -v nmcli)
+	fi
+	local line
+	line=$("$nmcli_bin" -t -f IN-USE,SIGNAL dev wifi 2>/dev/null | awk -F: '$1 == "*" { print $2; exit }')
+	[[ -n $line ]] || return 0
+	wifi_connected=1
+	wifi_signal=$line
+}
+
+read_wifi
+
+# --- power profile ---------------------------------------------------------
+# Prefer the kernel platform profile: firmware-independent class devices, then
+# legacy ACPI sysfs. Fall back to tlpctl (tlp-pd), powerprofilesctl, or
+# tlp-stat -m. Default `a` installs carry TLP, not power-profiles-daemon.
+profile=
+read_profile() {
+	if [[ -n ${A_STATUS_PROFILE:-} ]]; then
+		profile=$A_STATUS_PROFILE
+		return
+	fi
+	local f val first='' count=0 multi=0
+	for f in "$PLATFORM_PROFILE_DIR"/platform-profile-*/profile; do
+		[[ -r $f ]] || continue
+		val=$(cat "$f" 2>/dev/null || true)
+		[[ -n $val ]] || continue
+		if ((count == 0)); then
+			first=$val
+		elif [[ $val != "$first" ]]; then
+			multi=1
+		fi
+		count=$((count + 1))
+	done
+	if ((multi)); then
+		profile=custom
+	elif ((count > 0)); then
+		profile=$first
+	fi
+	if [[ -z $profile && -r $PLATFORM_PROFILE ]]; then
+		profile=$(cat "$PLATFORM_PROFILE" 2>/dev/null || true)
+	fi
+	local bin
+	if [[ -z $profile ]] && bin=$(command -v tlpctl 2>/dev/null); then
+		profile=$("$bin" get 2>/dev/null || true)
+	fi
+	if [[ -z $profile ]]; then
+		bin=$POWERPROFILES
+		if [[ -z $bin ]] && command -v powerprofilesctl >/dev/null 2>&1; then
+			bin=$(command -v powerprofilesctl)
+		fi
+		[[ -n $bin ]] && profile=$("$bin" get 2>/dev/null || true)
+	fi
+	if [[ -z $profile ]] && command -v tlp-stat >/dev/null 2>&1; then
+		val=$(tlp-stat -m 2>/dev/null | head -n 1 || true)
+		val=${val%%/*}
+		case $val in
+		performance | balanced | power-saver | low-power | cool | quiet) profile=$val ;;
+		esac
+	fi
+	case $profile in
+	low-power | cool | quiet | SAV) profile=power-saver ;;
+	PRF | max-power) profile=performance ;;
+	BAL) profile=balanced ;;
+	esac
+}
+
+read_profile
+
+# --- formatting ------------------------------------------------------------
+battery_color() {
+	local cap=$1 status=$2
+	if [[ $status == Charging ]]; then
+		printf '%s' "$INFO"
+	elif ((cap <= 10)); then
+		printf '%s' "$ERR"
+	elif ((cap <= 20)); then
+		printf '%s' "$WARN"
+	else
+		printf '%s' "$OK"
+	fi
+}
+
+battery_glyph() {
+	local cap=$1 status=$2
+	if [[ $status == Charging ]]; then
+		printf '󰂄'
+	elif ((cap <= 10)); then
+		printf '󰁺'
+	elif ((cap <= 30)); then
+		printf '󰁻'
+	elif ((cap <= 50)); then
+		printf '󰁽'
+	elif ((cap <= 70)); then
+		printf '󰁿'
+	elif ((cap <= 90)); then
+		printf '󰂁'
+	else
+		printf '󰁹'
+	fi
+}
+
+wifi_segment() {
+	((wifi_connected)) || return 0
+	local glyph='󰖩'
+	if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+		glyph='󰤯'
+	fi
+	style "$ACCENT" "$glyph"
+}
+
+battery_segment() {
+	[[ -n $battery_cap ]] || return 0
+	local color glyph
+	color=$(battery_color "$battery_cap" "${battery_status:-}")
+	glyph=$(battery_glyph "$battery_cap" "${battery_status:-}")
+	style "$color" "$glyph $battery_cap%"
+}
+
+profile_segment() {
+	[[ -n $profile && $profile != balanced ]] || return 0
+	local color glyph
+	case $profile in
+	power-saver)
+		color=$OK
+		glyph='󰌪'
+		;;
+	performance)
+		color=$WARN
+		glyph='󰓅'
+		;;
+	*)
+		color=$BASE
+		glyph='󰊚'
+		;;
+	esac
+	style "$color" "$glyph"
+}
+
+segments=()
+wifi_seg=$(wifi_segment)
+[[ -n $wifi_seg ]] && segments+=("$wifi_seg")
+battery_seg=$(battery_segment)
+[[ -n $battery_seg ]] && segments+=("$battery_seg")
+profile_seg=$(profile_segment)
+[[ -n $profile_seg ]] && segments+=("$profile_seg")
+
+if ((TMUX)); then
+	sep=' · '
+else
+	sep='  '
+fi
+out=
+for seg in ${segments[@]+"${segments[@]}"}; do
+	if [[ -z $out ]]; then
+		out=$seg
+	else
+		out+="${sep}${seg}"
+	fi
+done
+printf '%s' "$out"

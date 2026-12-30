@@ -6,7 +6,7 @@
 #   a-${pkgver}.tar.gz
 #     a-${pkgver}/              build.zig, build.zig.zon, mise.toml, src/, ...
 #     a-${pkgver}/packaging/    sibling files of this PKGBUILD
-#                               (xterm-a.terminfo, config.toml)
+#                               (xterm-a.terminfo, config.toml, tmux.conf)
 #
 # Source path note: upstream source is the monorepo root, not this directory.
 # Running `makepkg` by hand only works after that tarball has been staged next
@@ -53,7 +53,7 @@ optdepends=(
 source=("a-${pkgver}.tar.gz")
 # The tarball is generated from the monorepo working tree by build-repo.sh.
 sha256sums=('SKIP')
-backup=('etc/skel/.config/a/config.toml')
+backup=('etc/skel/.config/a/config.toml' 'etc/skel/.config/tmux/tmux.conf')
 
 _zig() {
   # Prefer a system zig that satisfies build.zig.zon's minimum_zig_version
@@ -101,6 +101,9 @@ package() {
   install -Dm644 "${pkgroot}/config.toml" "${pkgdir}/usr/share/a/config.toml"
   install -Dm644 "${pkgroot}/config.toml" \
     "${pkgdir}/etc/skel/.config/a/config.toml"
+  install -Dm644 "${pkgroot}/tmux.conf" "${pkgdir}/usr/share/a/tmux.conf"
+  install -Dm644 "${pkgroot}/tmux.conf" \
+    "${pkgdir}/etc/skel/.config/tmux/tmux.conf"
 
   # Ship the project license when the monorepo provides one.
   local lic

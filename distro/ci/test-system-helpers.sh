@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Offline tests for a-brightness, a-led, a-volume and a-media (fake sysfs and
-# fake backends; no system bus, audio daemon or player required).
+# Offline tests for a-brightness, a-led, a-volume, a-media and a-laptop-status
+# (fake sysfs and backends; no system bus, audio daemon, player or NetworkManager
+# required).
 
 set -u
 
@@ -167,6 +168,54 @@ if env LOG="$TMP/media.log" PATH="$TMP/bin:$PATH" A_MEDIA_BACKEND=busctl DBUS_SE
 else
 	assert_contains "$(cat "$TMP/err")" "no MPRIS media player" "a-media fails cleanly with no MPRIS player"
 fi
+
+# --- a-laptop-status --------------------------------------------------------
+mkdir -p "$TMP/status-sys/BAT0" "$TMP/status-class/platform-profile-0" "$TMP/status-bin"
+printf 'Battery\n' >"$TMP/status-sys/BAT0/type"
+printf '78\n' >"$TMP/status-sys/BAT0/capacity"
+printf 'Discharging\n' >"$TMP/status-sys/BAT0/status"
+mkdir -p "$TMP/status-empty-sys"
+cat >"$TMP/status-bin/nmcli" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${FAKE_NMCLI_OUT-*:72}"
+EOF
+chmod +x "$TMP/status-bin/nmcli"
+status_env=(
+	"PATH=$TMP/status-bin:/usr/bin:/bin"
+	"A_STATUS_SYSFS=$TMP/status-sys"
+	"A_STATUS_NMCLI=$TMP/status-bin/nmcli"
+	"A_STATUS_PLATFORM_PROFILE=/nonexistent"
+	"A_STATUS_PLATFORM_PROFILE_DIR=$TMP/status-class"
+	"A_STATUS_POWERPROFILES=/nonexistent"
+	"A_STATUS_PROFILE=balanced"
+)
+out=$(env -i "${status_env[@]}" "$SYS/a-laptop-status")
+assert_eq "$out" "󰖩  󰂁 78%" "a-laptop-status healthy hides balanced profile and SSID"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:30' \
+	A_STATUS_BATTERY=9 A_STATUS_BATTERY_STATUS=Discharging A_STATUS_PROFILE=power-saver \
+	"$SYS/a-laptop-status")
+assert_eq "$out" "󰤯  󰁺 9%  󰌪" "a-laptop-status low + weak Wi-Fi + power-saver is icon-only"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' \
+	A_STATUS_BATTERY=64 A_STATUS_BATTERY_STATUS=Charging A_STATUS_PROFILE=performance \
+	"$SYS/a-laptop-status")
+assert_eq "$out" "󰂄 64%  󰓅" "a-laptop-status charging + performance is icon-only"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	"$SYS/a-laptop-status")
+assert_eq "$out" "" "a-laptop-status emits nothing without battery/Wi-Fi/profile"
+printf 'low-power\n' >"$TMP/status-class/platform-profile-0/profile"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
+	"$SYS/a-laptop-status")
+assert_eq "$out" "󰂁 78%  󰌪" "a-laptop-status reads class platform profile and maps low-power to leaf"
+rm -f "$TMP/status-class/platform-profile-0/profile"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:72' A_STATUS_PROFILE=balanced \
+	"$SYS/a-laptop-status")
+assert_eq "$out" "󰖩  󰂁 78%" "a-laptop-status reads battery sysfs"
+# Explicit tmux colors (as passed by the generated theme fragment).
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
+	A_STATUS_PLATFORM_PROFILE=/nonexistent "$SYS/a-laptop-status" --tmux \
+	--base '#93a1a1' --accent '#4fa8e0' --ok '#b6c94a' --warn '#e0b23a' \
+	--err '#ff7268' --info '#59b7ea')
+assert_eq "$out" '#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]' "a-laptop-status --tmux wraps colored battery and resets to base"
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

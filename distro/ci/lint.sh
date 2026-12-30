@@ -32,6 +32,7 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-led
 	"$DISTRO_DIR"/system/a-volume
 	"$DISTRO_DIR"/system/a-media
+	"$DISTRO_DIR"/system/a-laptop-status
 	"$DISTRO_DIR"/system/a-update
 	"$DISTRO_DIR"/system/a-doctor
 	"$DISTRO_DIR"/packages/*/*.install
@@ -43,6 +44,7 @@ terminfo="$DISTRO_DIR/packages/a/xterm-a.terminfo"
 # so their syntax is actually checked and PKGBUILDs stage the expected payloads.
 required_integration_files=(
 	packages/a/PKGBUILD
+	packages/a/tmux.conf
 	packages/a-keyring/PKGBUILD
 	packages/a-keyring/a-keyring.install
 	packages/a-base/PKGBUILD
@@ -52,6 +54,7 @@ required_integration_files=(
 	system/a-update
 	system/a-doctor
 	system/a-media
+	system/a-laptop-status
 	system/a-logind.sh
 	system/a-session-guard
 )
@@ -322,6 +325,13 @@ if grep -q '^default 01-a-linux\.conf$' "$ISO_DIR/efiboot/loader/loader.conf"; t
 	pass "EFI loader default points at 01-a-linux.conf"
 else
 	fail "EFI loader.conf does not default to 01-a-linux.conf"
+fi
+if [[ -f "$DISTRO_DIR/packages/a/tmux.conf" ]] &&
+	grep -q 'a-laptop-status' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'source-file -q ~/.config/tmux/a-theme.conf' "$DISTRO_DIR/packages/a/tmux.conf"; then
+	pass "default tmux.conf uses a-laptop-status and sources the theme fragment"
+else
+	fail "default tmux.conf missing status helper or theme fragment source"
 fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)

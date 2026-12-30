@@ -736,13 +736,18 @@ if ((EUID != 0)) && ! have sudo; then
 fi
 
 # mkarchiso installs packages through the system pacman cache. A previous
-# build with the same [a] version but different package content would leave
-# stale a-* files there, which pacman then rejects as corrupted checksums.
-# Drop only our own cached packages so they are fetched fresh from the staged
-# offline repository.
+# build with the same version but different package content would leave
+# stale packages there, which pacman then rejects as corrupted checksums.
+# Drop our own packages and the bundled AUR packages so they are fetched
+# fresh from the staged offline repository.
 while IFS= read -r cache_dir; do
 	[[ -n $cache_dir ]] || continue
-	run_root sh -c 'rm -f -- "$1"/a-*.pkg.tar.zst "$1"/a-*.pkg.tar.zst.sig' sh "$cache_dir" || true
+	run_root sh -c '
+		set -u
+		for pat in "a-*.pkg.tar.zst" "paru-bin-*.pkg.tar.zst" "wifitui-bin-*.pkg.tar.zst"; do
+			rm -f -- "$1"/$pat "$1"/$pat.sig
+		done
+	' sh "$cache_dir" || true
 done < <(pacman-conf --config "$PROFILE/pacman.conf" CacheDir 2>/dev/null || printf '%s\n' /var/cache/pacman/pkg)
 
 log "running mkarchiso (root required; this takes a while)"
