@@ -289,6 +289,11 @@ pub const KeyEvent = struct {
     text_len: u8 = 0,
     /// Effective keyboard modifiers at the time of the event.
     mods: Modifiers = .{},
+    /// Modifiers consumed by translating this key into its text/keysym (for
+    /// example Shift for `Shift+;` -> `:`). Only meaningful when text is
+    /// produced; used by Kitty keyboard encoders to distinguish text input
+    /// from an explicit modified key chord.
+    consumed_mods: Modifiers = .{},
     /// True when the key was swallowed by the compose state (still composing
     /// or cancelled).
     composing: bool = false,
@@ -429,6 +434,17 @@ pub const Keyboard = struct {
         };
     }
 
+    fn modsFromMask(self: *const Keyboard, mask: c.xkb_mod_mask_t) Modifiers {
+        return .{
+            .shift = modMaskActive(mask, self.idx_shift),
+            .ctrl = modMaskActive(mask, self.idx_ctrl),
+            .alt = modMaskActive(mask, self.idx_alt),
+            .super = modMaskActive(mask, self.idx_super),
+            .caps_lock = modMaskActive(mask, self.idx_caps),
+            .num_lock = modMaskActive(mask, self.idx_num),
+        };
+    }
+
     /// Update xkb/compose state with an evdev key event (evdev code + 8 = xkb
     /// keycode) and return the encoded result. Releases update the state and
     /// return an empty event carrying the new modifier snapshot.
@@ -443,6 +459,17 @@ pub const Keyboard = struct {
         _ = c.xkb_state_update_key(self.state, keycode, direction);
         ev.mods = self.modifiers();
         if (action == .released) return ev;
+
+        // Modifiers used to produce this key's text (Shift for shifted
+        // punctuation/letters, etc.). Kitty/modifyOtherKeys encoders need this
+        // to avoid turning `Shift+;` into a modified-key chord instead of `:`.
+        // GTK mode matches Ghostty's own GTK frontend.
+        const consumed = c.xkb_state_key_get_consumed_mods2(
+            self.state,
+            keycode,
+            c.XKB_CONSUMED_MODE_GTK,
+        );
+        ev.consumed_mods = self.modsFromMask(consumed);
 
         var keysym: c.xkb_keysym_t = c.xkb_state_key_get_one_sym(self.state, keycode);
         ev.keysym = keysym;
@@ -593,6 +620,12 @@ fn setBytes(ev: *KeyEvent, src: []const u8) void {
 fn modActive(state: *c.xkb_state, idx: c.xkb_mod_index_t, which: c.xkb_state_component) bool {
     if (idx == c.XKB_MOD_INVALID) return false;
     return c.xkb_state_mod_index_is_active(state, idx, which) > 0;
+}
+
+fn modMaskActive(mask: c.xkb_mod_mask_t, idx: c.xkb_mod_index_t) bool {
+    if (idx == c.XKB_MOD_INVALID or idx >= @bitSizeOf(c.xkb_mod_mask_t)) return false;
+    const bit: c.xkb_mod_mask_t = @as(c.xkb_mod_mask_t, 1) << @intCast(idx);
+    return (mask & bit) != 0;
 }
 
 fn resolveLocale(explicit: ?[:0]const u8) [*:0]const u8 {
@@ -947,6 +980,22 @@ test "linux: xkb keymap from explicit us names and key processing" {
         const ev = kbd.processKey(c.KEY_A, .pressed);
         try testing.expectEqualStrings("A", ev.bytesSlice());
         try testing.expect(ev.mods.shift);
+        try testing.expect(ev.consumed_mods.shift);
+
+        // Shifted punctuation consumes Shift so Kitty/Neovim see text ':'.
+        const semi = kbd.processKey(c.KEY_SEMICOLON, .pressed);
+        try testing.expectEqualStrings(":", semi.textSlice());
+        try testing.expectEqualStrings(":", semi.bytesSlice());
+        try testing.expectEqual(@as(u32, ':'), semi.keysym);
+        try testing.expect(semi.mods.shift);
+        try testing.expect(semi.consumed_mods.shift);
+        try testing.expect(!semi.consumed_mods.ctrl);
+        // Shift+Space does not change the text, so Shift is not consumed.
+        const space = kbd.processKey(c.KEY_SPACE, .pressed);
+        try testing.expectEqualStrings(" ", space.textSlice());
+        try testing.expect(space.mods.shift);
+        try testing.expect(!space.consumed_mods.shift);
+
         // Modified arrow: CSI 1 ; 2 A.
         const up = kbd.processKey(c.KEY_UP, .pressed);
         try testing.expectEqualStrings("\x1b[1;2A", up.bytesSlice());

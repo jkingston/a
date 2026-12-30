@@ -3218,6 +3218,7 @@ const DrmApp = struct {
             .action = action,
             .key = vtKeyFromKeysym(kev.keysym),
             .mods = toVtMods(kev.mods),
+            .consumed_mods = toVtMods(kev.consumed_mods),
             .utf8 = utf8,
             .unshifted_codepoint = unshiftedCodepoint(kev.keysym, utf8),
             .composing = kev.composing,

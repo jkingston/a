@@ -34,7 +34,6 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-media
 	"$DISTRO_DIR"/system/a-update
 	"$DISTRO_DIR"/system/a-doctor
-	"$DISTRO_DIR"/system/a-aur
 	"$DISTRO_DIR"/packages/*/*.install
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)

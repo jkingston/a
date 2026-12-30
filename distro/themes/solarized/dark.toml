@@ -1,0 +1,68 @@
+# Solarized Dark — semantic theme for `a`.
+# Schema = 1
+#
+# Based on Ethan Schoonover's Solarized palette (base03/base02/base01/base00/
+# base0/base1 plus the accent set). Foregrounds and syntax accents are lifted
+# where needed to pass the theme contrast gates.
+
+schema = 1
+
+bg           = "#002b36"   # base03
+surface      = "#073642"   # base02
+overlay      = "#0b4a58"   # raised panel
+fg           = "#c5d1d1"   # adjusted base1/base0 for AAA body contrast
+muted        = "#93a1a1"   # base1
+subtle       = "#6d8a90"   # base01-adjusted
+border       = "#2a5a67"
+accent       = "#4fa8e0"   # lifted Solarized blue
+selection_bg = "#0f5160"
+selection_fg = "#e6eeee"
+cursor       = "#4fa8e0"
+cursor_text  = "#002b36"
+
+[meta]
+id         = "solarized-dark"
+name       = "Solarized Dark"
+family     = "solarized"
+appearance = "dark"
+source     = "https://ethanschoonover.com/solarized"
+license    = "MIT"
+
+[semantic]
+success = "#b6c94a"   # lifted Solarized green
+warning = "#e0b23a"   # lifted Solarized yellow
+error   = "#ff7268"   # lifted Solarized red
+info    = "#59b7ea"   # lifted Solarized blue
+
+[diff]
+added      = "#b6c94a"
+removed    = "#ff7268"
+added_bg   = "#0b3a32"
+removed_bg = "#48262b"
+
+[syntax]
+keyword  = "#f27ab2"   # lifted magenta
+string   = "#b6c94a"   # green
+function = "#59b7ea"   # blue
+type     = "#e0b23a"   # yellow
+comment  = "#7f9da3"
+constant = "#ff9466"   # lifted orange
+operator = "#5ec9be"   # lifted cyan
+
+[ansi]
+black          = "#073642"   # base02
+red            = "#dc322f"
+green          = "#859900"
+yellow         = "#b58900"
+blue           = "#268bd2"
+magenta        = "#d33682"
+cyan           = "#2aa198"
+white          = "#eee8d5"   # base2
+bright_black   = "#002b36"   # base03
+bright_red     = "#cb4b16"   # orange
+bright_green   = "#586e75"   # base01
+bright_yellow  = "#657b83"   # base00
+bright_blue    = "#839496"   # base0
+bright_magenta = "#6c71c4"   # violet
+bright_cyan    = "#93a1a1"   # base1
+bright_white   = "#fdf6e3"   # base3

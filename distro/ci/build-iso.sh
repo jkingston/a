@@ -3,9 +3,9 @@
 #
 # Pipeline:
 #   1. build the a packages + signed repository (build-repo.sh)
-#   2. stage an offline repository: built a packages + the full dependency
-#      closure for a target install (pacman -Syw --cachedir into a private cache),
-#      then repo-add --sign it
+#   2. stage an offline repository: built a packages + pinned AUR packages
+#      (paru-bin, wifitui-bin) + the full dependency closure for a target
+#      install (pacman -Syw --cachedir into a private cache), then repo-add --sign it
 #   3. inject that repository into a scratch copy of distro/iso/airootfs at
 #      /usr/share/a/repo/$arch, write the online repo URL and relax
 #      signature policy only for --insecure dev builds
@@ -44,6 +44,7 @@ INSECURE=0
 SKIP_REPO=0
 KEEP_WORK=0
 OFFLINE_REPO_DIR=${A_OFFLINE_REPO_DIR:-${DISTRO_OFFLINE_REPO_DIR:-}}
+AUR_TMP=
 
 # Target install closure. Must be a superset of what a-install selects
 # (essential packages + auto microcode/firmware/driver packages + --firmware all).
@@ -63,6 +64,10 @@ CLOSURE_REQUIRED=(
   a-base
   a-themes
   a-meta
+  base-devel
+  git
+  paru-bin
+  wifitui-bin
   pipewire
   wireplumber
   pipewire-pulse
@@ -74,6 +79,11 @@ CLOSURE_REQUIRED=(
   btop
   tmux
   neovim
+  ttf-cascadia-code-nerd
+  ttf-cascadia-mono-nerd
+  ttf-jetbrains-mono-nerd
+  ttf-firacode-nerd
+  ttf-nerd-fonts-symbols-mono
 )
 CLOSURE_OPTIONAL=(
   # linux-firmware is a meta package depending on the vendor split packages
@@ -220,6 +230,9 @@ safe_abs_dir "$WORK_BASE" || die "refusing to use unsafe work directory"
 WORK_DIR=$(mktemp -d "${WORK_BASE%/}/run.XXXXXX")
 cleanup() {
 	local rc=$?
+	if [[ -n ${AUR_TMP:-} && -d $AUR_TMP ]]; then
+		rm -rf -- "$AUR_TMP" 2>/dev/null || true
+	fi
 	if ((KEEP_WORK)); then
 		log "keeping work directory: $WORK_DIR"
 	elif [[ -d $WORK_DIR ]]; then
@@ -377,6 +390,85 @@ EOF
 	rm -rf -- "$tmp"
 }
 
+# Build pinned AUR packages with their upstream PKGBUILDs (normal AUR
+# workflow; no custom wrapper package) and put the signed results into the
+# offline repo before the install closure is resolved.
+build_aur_packages() {
+	local offline_dir=$1
+	if ((DRY_RUN)); then
+		printf '[dry-run] build pinned AUR packages (paru-bin, wifitui-bin) and sign them -> %s\n' "$offline_dir"
+		return 0
+	fi
+	[[ $ARCH == x86_64 ]] || die "bundled AUR packages currently require --arch x86_64"
+	require_cmds git makepkg fakeroot gpg bsdtar
+
+	local build_user=""
+	if ((EUID == 0)); then
+		if [[ -n ${SUDO_USER:-} && ${SUDO_USER:-} != root ]] && id "$SUDO_USER" >/dev/null 2>&1; then
+			build_user=$SUDO_USER
+		else
+			local u
+			for u in builder nobody; do
+				if id "$u" >/dev/null 2>&1; then
+					build_user=$u
+					break
+				fi
+			done
+		fi
+		[[ -n $build_user ]] || die "building AUR packages as root needs an unprivileged user (builder or nobody)"
+	fi
+
+	AUR_TMP=$(mktemp -d "${TMPDIR:-/tmp}/a-aur.XXXXXX")
+	local home="$AUR_TMP/home" srcdest="$AUR_TMP/src" pkgdest="$AUR_TMP/pkg"
+	mkdir -p -- "$home" "$srcdest" "$pkgdest"
+	if [[ -n $build_user ]]; then chown -R "$build_user" "$AUR_TMP"; fi
+
+	# Pinned AUR PKGBUILD revisions; the PKGBUILDs pin upstream source hashes.
+	local pkgs=(paru-bin wifitui-bin)
+	local refs=(
+		1f8f309d0a77ce6ff76d39900a0bc0a8b564cd71
+		0151678af58292256816b569c5f0939ba30b5bbb
+	)
+	local i pkg ref dir
+	for i in "${!pkgs[@]}"; do
+		pkg=${pkgs[$i]}
+		ref=${refs[$i]}
+		dir="$AUR_TMP/$pkg"
+		git clone --quiet "https://aur.archlinux.org/${pkg}.git" "$dir"
+		git -C "$dir" checkout --quiet "$ref"
+		if [[ -n $build_user ]]; then chown -R "$build_user" "$dir"; fi
+		log "building AUR package $pkg"
+		if [[ -n $build_user ]]; then
+			command -v runuser >/dev/null 2>&1 || die "runuser is required to build AUR packages as $build_user"
+			runuser -u "$build_user" -- env HOME="$home" SRCDEST="$srcdest" PKGDEST="$pkgdest" \
+				bash -c 'cd "$1" || exit 1; shift; exec "$@"' _ "$dir" \
+				makepkg --cleanbuild --nodeps --noconfirm --nocolor
+		else
+			(
+				cd "$dir" || exit 1
+				HOME="$home" SRCDEST="$srcdest" PKGDEST="$pkgdest" \
+					makepkg --cleanbuild --nodeps --noconfirm --nocolor
+			)
+		fi
+	done
+
+	local p base matches
+	for pkg in "${pkgs[@]}"; do
+		matches=( "$pkgdest/${pkg}-"*.pkg.tar.zst )
+		[[ -f ${matches[0]} ]] || die "AUR build produced no package for $pkg"
+		for p in "${matches[@]}"; do
+			base=${p##*/}
+			cp -f -- "$p" "$offline_dir/$base"
+			if ((!INSECURE)); then
+				gpg --batch --yes --no-armor --local-user "$SIGN_KEY" --detach-sign \
+					--output "$offline_dir/${base}.sig" "$offline_dir/$base" ||
+					die "failed to sign AUR package $base"
+			fi
+		done
+	done
+	log "bundled AUR packages: ${pkgs[*]}"
+}
+
 prepare_offline_repo() {
 	local offline_dir="$1"
 	local closure_conf="$WORK_DIR/closure-pacman.conf"
@@ -422,6 +514,7 @@ prepare_offline_repo() {
 	if ((DRY_RUN)); then
 		log "dry-run: would assemble offline repo at $offline_dir"
 		printf '[dry-run] copy %s/*.pkg.tar.zst{,.sig} -> %s and repo-add (unsigned, for resolution)\n' "$PUBLISH_DIR" "$offline_dir"
+		printf '[dry-run] build pinned AUR packages (paru-bin, wifitui-bin) and sign them -> %s\n' "$offline_dir"
 		printf '[dry-run] pacman -Sy --dbpath %q --cachedir %q --config %q\n' "$closure_db" "$closure_cache" "$closure_conf"
 		printf '[dry-run] pacman -Syw %s %s\n' "${CLOSURE_REQUIRED[*]}" "${CLOSURE_OPTIONAL[*]}"
 		printf '[dry-run] repo-add %s a.db.tar.gz <all packages in %s>\n' \
@@ -442,6 +535,7 @@ prepare_offline_repo() {
 		cp -f -- "$built_pkg" "$offline_dir/$base"
 		if [[ -f "${built_pkg}.sig" ]]; then cp -f -- "${built_pkg}.sig" "$offline_dir/${base}.sig"; fi
 	done
+	build_aur_packages "$offline_dir"
 	if ((!INSECURE)); then
 		for sig in "$offline_dir"/*.pkg.tar.zst; do
 			[[ -f "${sig}.sig" ]] || die "built package has no signature: ${sig}.sig (rebuild the repo with A_SIGN_KEY)"

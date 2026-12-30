@@ -14,13 +14,13 @@ backend = "drm"                 # "drm" | "headless"
 gpu = "auto"                     # "auto" | "on" | "off"
 
 [font]
-family = "CaskaydiaMono NFM"
+family = "CaskaydiaCove NFM"
 size = 14.0                      # pixels, 4.0 .. 200.0
 weight = 400                     # CSS weight 100 .. 900
 
 [theme]
-light = "catppuccin-latte"
-dark = "catppuccin-mocha"
+light = "solarized-light"
+dark = "solarized-dark"
 
 [scrollback]
 limit = 2000                     # lines, 0 disables scrollback

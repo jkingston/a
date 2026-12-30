@@ -467,7 +467,7 @@ select_packages() {
 
 	# Core target system. Keep this list in sync with the closure list in
 	# distro/ci/build-iso.sh (which must contain a superset of these packages).
-	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd a-keyring a a-base a-themes a-meta pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils alsa-ucm-conf playerctl tlp btop tmux neovim)
+	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd a-keyring a a-base a-themes a-meta base-devel git paru-bin wifitui-bin pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils alsa-ucm-conf playerctl tlp btop tmux neovim ttf-cascadia-code-nerd ttf-cascadia-mono-nerd ttf-jetbrains-mono-nerd ttf-firacode-nerd ttf-nerd-fonts-symbols-mono)
 	for pkg in "${required_pkgs[@]}"; do
 		_PLAN_SEEN[$pkg]=1
 		PLAN_PKGS+=("$pkg")
@@ -915,8 +915,13 @@ pacstrap_target() {
 Architecture = auto
 SigLevel = $siglevel
 NoExtract = usr/share/man/* usr/share/doc/* usr/share/info/* usr/share/gtk-doc/*
+NoExtract = usr/share/fonts/TTF/CaskaydiaCoveNerdFont-* usr/share/fonts/TTF/CaskaydiaCoveNerdFontPropo-*
+NoExtract = usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-ExtraLight* usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Light* usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-SemiLight* usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-SemiBold*
 NoExtract = usr/share/fonts/TTF/CaskaydiaMonoNerdFont-* usr/share/fonts/TTF/CaskaydiaMonoNerdFontPropo-*
 NoExtract = usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-ExtraLight* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-Light* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-SemiLight* usr/share/fonts/TTF/CaskaydiaMonoNerdFontMono-SemiBold*
+NoExtract = usr/share/fonts/TTF/JetBrainsMonoNLNerdFont* usr/share/fonts/TTF/JetBrainsMonoNerdFont-* usr/share/fonts/TTF/JetBrainsMonoNerdFontPropo-*
+NoExtract = usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Extra* usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Light* usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Medium* usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-SemiBold* usr/share/fonts/TTF/JetBrainsMonoNerdFontMono-Thin*
+NoExtract = usr/share/fonts/TTF/FiraCodeNerdFont-* usr/share/fonts/TTF/FiraCodeNerdFontPropo-*
 
 [a]
 SigLevel = $siglevel

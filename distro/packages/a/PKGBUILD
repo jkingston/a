@@ -34,7 +34,8 @@ depends=(
   'freetype2'
   'harfbuzz'
   'fontconfig'
-  'ttf-cascadia-mono-nerd' # default configured font (falls back gracefully)
+  'ttf-cascadia-code-nerd' # default configured font (Cascadia Code Nerd Font)
+  'ttf-nerd-fonts-symbols-mono' # Nerd Font glyph fallback
   'xkeyboard-config'       # XKB keymap data
   'libx11'                 # Compose locale data for xkbcommon
   'pam'                    # lock-screen authentication
@@ -45,6 +46,9 @@ depends=(
 makedepends=('zig' 'mise' 'ncurses' 'pkgconf')
 optdepends=(
   'tmux: optional multiplexer integration'
+  'ttf-cascadia-mono-nerd: alternative Cascadia Mono Nerd Font'
+  'ttf-jetbrains-mono-nerd: alternative JetBrains Mono Nerd Font'
+  'ttf-firacode-nerd: alternative Fira Code Nerd Font'
 )
 source=("a-${pkgver}.tar.gz")
 # The tarball is generated from the monorepo working tree by build-repo.sh.

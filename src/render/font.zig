@@ -1,5 +1,5 @@
 //! Native font backend for the terminal renderer:
-//!   * fontconfig  — family/style matching (default `CaskaydiaMono NFM`)
+//!   * fontconfig  — family/style matching (default `CaskaydiaCove NFM`)
 //!   * FreeType    — face loading, glyph rasterization to 8-bit coverage
 //!   * HarfBuzz    — UTF-8 run shaping (kerning, ligatures, clusters)
 //!
@@ -864,7 +864,7 @@ const atlas_mod = @import("atlas.zig");
 const Rgb = @import("color.zig").Rgb;
 const GlyphKey = font_types.GlyphKey;
 
-test "native font: default family (CaskaydiaMono NFM) loads with sane metrics and rasterizes" {
+test "native font: default family (CaskaydiaCove NFM) loads with sane metrics and rasterizes" {
     const alloc = testing.allocator;
     var font = try Font.init(alloc, .{});
     defer font.deinit();

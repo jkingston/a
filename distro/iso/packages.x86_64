@@ -43,6 +43,8 @@ iwd
 
 # --- a packages (built by build-repo.sh, resolved from the offline repo) ---
 a-keyring
+# Wi-Fi TUI built from its AUR PKGBUILD and bundled for the live/target env.
+wifitui-bin
 
 # --- live console quality of life ---
 nano

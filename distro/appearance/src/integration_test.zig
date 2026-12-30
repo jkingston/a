@@ -51,17 +51,19 @@ fn tmpBase(tmp: *testing.TmpDir, rbuf: []u8) ![]const u8 {
 // Shipped themes: parse + contrast gates
 // ---------------------------------------------------------------------------
 
-test "shipped Catppuccin pair parses fully and passes every contrast gate" {
+test "shipped Catppuccin and Solarized pairs parse fully and pass every contrast gate" {
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const themes_dir = try repoThemesDir(io, a);
 
-    const Case = struct { file: []const u8, id: []const u8, appearance: theme_mod.Appearance };
+    const Case = struct { file: []const u8, id: []const u8, family: []const u8, appearance: theme_mod.Appearance };
     const cases = [_]Case{
-        .{ .file = "catppuccin/mocha.toml", .id = "catppuccin-mocha", .appearance = .dark },
-        .{ .file = "catppuccin/latte.toml", .id = "catppuccin-latte", .appearance = .light },
+        .{ .file = "catppuccin/mocha.toml", .id = "catppuccin-mocha", .family = "catppuccin", .appearance = .dark },
+        .{ .file = "catppuccin/latte.toml", .id = "catppuccin-latte", .family = "catppuccin", .appearance = .light },
+        .{ .file = "solarized/dark.toml", .id = "solarized-dark", .family = "solarized", .appearance = .dark },
+        .{ .file = "solarized/light.toml", .id = "solarized-light", .family = "solarized", .appearance = .light },
     };
     for (cases) |case| {
         const path = try join(a, &.{ themes_dir, case.file });
@@ -70,7 +72,7 @@ test "shipped Catppuccin pair parses fully and passes every contrast gate" {
         var th = try theme_mod.Theme.parse(a, text, &d);
         defer th.deinit();
         try testing.expectEqualStrings(case.id, th.meta.id);
-        try testing.expectEqualStrings("catppuccin", th.meta.family);
+        try testing.expectEqualStrings(case.family, th.meta.family);
         try testing.expectEqual(case.appearance, th.meta.appearance);
         try testing.expectEqualStrings("MIT", th.meta.license);
         try testing.expect(th.meta.source.len > 0);
@@ -516,6 +518,9 @@ test "CLI family list/set, temperature and invalid input handling" {
     try testing.expect(std.mem.indexOf(u8, list.stdout, "catppuccin (2 themes)") != null);
     try testing.expect(std.mem.indexOf(u8, list.stdout, "catppuccin-latte") != null);
     try testing.expect(std.mem.indexOf(u8, list.stdout, "catppuccin-mocha") != null);
+    try testing.expect(std.mem.indexOf(u8, list.stdout, "solarized (2 themes)") != null);
+    try testing.expect(std.mem.indexOf(u8, list.stdout, "solarized-light") != null);
+    try testing.expect(std.mem.indexOf(u8, list.stdout, "solarized-dark") != null);
     try testing.expect(std.mem.indexOf(u8, list.stdout, "system") != null);
     try testing.expect(std.mem.indexOf(u8, list.stdout, "templates") == null);
 
@@ -524,9 +529,11 @@ test "CLI family list/set, temperature and invalid input handling" {
     try testing.expectEqual(@as(u8, 0), list_json.code);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, list_json.stdout, .{});
     const fams = parsed.value.object.get("families").?.array;
-    try testing.expectEqual(@as(usize, 1), fams.items.len);
+    try testing.expectEqual(@as(usize, 2), fams.items.len);
     try testing.expectEqualStrings("catppuccin", fams.items[0].object.get("family").?.string);
     try testing.expectEqual(@as(usize, 2), fams.items[0].object.get("themes").?.array.items.len);
+    try testing.expectEqualStrings("solarized", fams.items[1].object.get("family").?.string);
+    try testing.expectEqual(@as(usize, 2), fams.items[1].object.get("themes").?.array.items.len);
 
     // family set unknown -> exit 1, state untouched.
     const bad_family = try fx.run(&.{ "a-appearance", "family", "set", "nope", "--no-reload", "--no-control" }, NOON_UTC);

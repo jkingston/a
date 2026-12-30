@@ -15,13 +15,13 @@
 //! gpu = "auto"                        # "auto" | "on" | "off"
 //!
 //! [font]
-//! family = "CaskaydiaMono NFM"
+//! family = "CaskaydiaCove NFM"
 //! size = 14.0                         # 4.0 .. 200.0 (pixels)
 //! weight = 400                        # 100 .. 900
 //!
 //! [theme]
-//! light = "a-light"
-//! dark = "a-dark"
+//! light = "solarized-light"
+//! dark = "solarized-dark"
 //!
 //! [scrollback]
 //! limit = 2000                        # lines, 0 disables scrollback
@@ -133,7 +133,7 @@ pub const ScrollMethod = enum {
 };
 
 pub const FontConfig = struct {
-    family: []const u8 = "CaskaydiaMono NFM",
+    family: []const u8 = "CaskaydiaCove NFM",
     /// Pixel size.
     size: f32 = 14.0,
     /// CSS-style weight (100..900).
@@ -141,8 +141,8 @@ pub const FontConfig = struct {
 };
 
 pub const ThemeConfig = struct {
-    light: []const u8 = "a-light",
-    dark: []const u8 = "a-dark",
+    light: []const u8 = "solarized-light",
+    dark: []const u8 = "solarized-dark",
 };
 
 pub const RenderConfig = struct {
@@ -857,13 +857,13 @@ pub const default_text =
     \\gpu = "auto"                    # "auto" | "on" | "off"
     \\
     \\[font]
-    \\family = "CaskaydiaMono NFM"
+    \\family = "CaskaydiaCove NFM"
     \\size = 14.0                      # pixels, 4.0 .. 200.0
     \\weight = 400                     # 100 .. 900
     \\
     \\[theme]
-    \\light = "a-light"
-    \\dark = "a-dark"
+    \\light = "solarized-light"
+    \\dark = "solarized-dark"
     \\
     \\[scrollback]
     \\limit = 2000                    # lines, 0 disables scrollback
@@ -946,8 +946,8 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqualStrings(defaults.font.family, from_text.font.family);
     try testing.expectEqual(@as(f32, 14.0), from_text.font.size);
     try testing.expectEqual(@as(u16, 400), from_text.font.weight);
-    try testing.expectEqualStrings("a-light", from_text.theme.light);
-    try testing.expectEqualStrings("a-dark", from_text.theme.dark);
+    try testing.expectEqualStrings("solarized-light", from_text.theme.light);
+    try testing.expectEqualStrings("solarized-dark", from_text.theme.dark);
     try testing.expectEqual(@as(usize, 2000), from_text.scrollback.limit);
     try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
     try testing.expectEqual(@as(u64, 4), from_text.graphics.kitty_storage_limit_mb);
@@ -1016,7 +1016,7 @@ test "parse overrides defaults and keeps unspecified values" {
     try testing.expectEqualStrings("JetBrainsMono Nerd Font", cfg.font.family);
     try testing.expectEqual(@as(f32, 15.0), cfg.font.size);
     try testing.expectEqual(@as(u16, 600), cfg.font.weight);
-    try testing.expectEqualStrings("a-light", cfg.theme.light); // default kept
+    try testing.expectEqualStrings("solarized-light", cfg.theme.light); // default kept
     try testing.expectEqualStrings("my-dark", cfg.theme.dark);
     try testing.expectEqual(@as(usize, 0), cfg.scrollback.limit);
     try testing.expectEqual(@as(f32, 4200.0), cfg.gamma.default);

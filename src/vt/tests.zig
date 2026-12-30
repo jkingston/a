@@ -1069,6 +1069,38 @@ test "key encoding: legacy, DECCKM, DECBKM, Kitty flags" {
     try testing.expectEqualStrings("\x1b[97;1:3u", try ke.encode(.{ .action = .release, .key = @intCast(c.GHOSTTY_KEY_A), .utf8 = "a", .unshifted_codepoint = 'a' }, &buf));
     try testing.expectEqualStrings("a", try ke.encode(.{ .action = .repeat, .key = @intCast(c.GHOSTTY_KEY_A), .utf8 = "a", .unshifted_codepoint = 'a' }, &buf));
 
+    // Neovim enables flags 1+2 and expects Shift+; to arrive as ':' text.
+    // The consumed Shift is what turns the event from a Kitty chord into text.
+    const shift_semi = vt.KeyEvent{
+        .key = @intCast(c.GHOSTTY_KEY_SEMICOLON),
+        .mods = .{ .shift = true },
+        .consumed_mods = .{ .shift = true },
+        .utf8 = ":",
+        .unshifted_codepoint = ';',
+    };
+    try testing.expectEqualStrings(":", try ke.encode(shift_semi, &buf));
+    try testing.expectEqualStrings("{", try ke.encode(.{
+        .key = @intCast(c.GHOSTTY_KEY_BRACKET_LEFT),
+        .mods = .{ .shift = true },
+        .consumed_mods = .{ .shift = true },
+        .utf8 = "{",
+        .unshifted_codepoint = '[',
+    }, &buf));
+    try testing.expectEqualStrings("}", try ke.encode(.{
+        .key = @intCast(c.GHOSTTY_KEY_BRACKET_RIGHT),
+        .mods = .{ .shift = true },
+        .consumed_mods = .{ .shift = true },
+        .utf8 = "}",
+        .unshifted_codepoint = ']',
+    }, &buf));
+    // Without consumed_mods the encoder reports a shifted key chord instead.
+    try testing.expectEqualStrings("\x1b[59;2u", try ke.encode(.{
+        .key = @intCast(c.GHOSTTY_KEY_SEMICOLON),
+        .mods = .{ .shift = true },
+        .utf8 = ":",
+        .unshifted_codepoint = ';',
+    }, &buf));
+
     // Pop all Kitty flags: legacy encoding returns.
     try term.feed("\x1b[<u\x1b[<u\x1b[<u\x1b[<u");
     try ke.sync(&term);

@@ -1,0 +1,67 @@
+# Solarized Light — semantic theme for `a`.
+# Schema = 1
+#
+# Based on Ethan Schoonover's Solarized palette. Foregrounds and syntax accents
+# are darkened along the same hues so every contrast gate passes on base3.
+
+schema = 1
+
+bg           = "#fdf6e3"   # base3
+surface      = "#eee8d5"   # base2
+overlay      = "#e2dac5"
+fg           = "#073642"   # base02
+muted        = "#3f5c64"
+subtle       = "#657b83"   # base00
+border       = "#93a1a1"   # base1
+accent       = "#0f5f93"   # darkened Solarized blue
+selection_bg = "#d6cfb9"
+selection_fg = "#073642"
+cursor       = "#0f5f93"
+cursor_text  = "#fdf6e3"
+
+[meta]
+id         = "solarized-light"
+name       = "Solarized Light"
+family     = "solarized"
+appearance = "light"
+source     = "https://ethanschoonover.com/solarized"
+license    = "MIT"
+
+[semantic]
+success = "#4d6b00"   # darkened Solarized green
+warning = "#7a5b00"   # darkened Solarized yellow
+error   = "#b3261e"   # darkened Solarized red
+info    = "#1a6fa8"   # darkened Solarized blue
+
+[diff]
+added      = "#4d6b00"
+removed    = "#b3261e"
+added_bg   = "#e1ead2"
+removed_bg = "#f3d9d3"
+
+[syntax]
+keyword  = "#9e1f5a"   # darkened magenta
+string   = "#4d6b00"   # green
+function = "#1a6fa8"   # blue
+type     = "#7a5b00"   # yellow
+comment  = "#657b83"
+constant = "#a43a0f"   # darkened orange
+operator = "#0b6f69"   # darkened cyan
+
+[ansi]
+black          = "#073642"   # base02
+red            = "#dc322f"
+green          = "#859900"
+yellow         = "#b58900"
+blue           = "#268bd2"
+magenta        = "#d33682"
+cyan           = "#2aa198"
+white          = "#eee8d5"   # base2
+bright_black   = "#002b36"   # base03
+bright_red     = "#cb4b16"   # orange
+bright_green   = "#586e75"   # base01
+bright_yellow  = "#657b83"   # base00
+bright_blue    = "#839496"   # base0
+bright_magenta = "#6c71c4"   # violet
+bright_cyan    = "#93a1a1"   # base1
+bright_white   = "#fdf6e3"   # base3

@@ -3,7 +3,7 @@
 //!
 //! Build/run from `src/render`:
 //!   mise exec -- zig build demo -- /tmp/card.ppm
-//!   mise exec -- zig build demo -- /tmp/card.ppm "CaskaydiaMono NFM" 15
+//!   mise exec -- zig build demo -- /tmp/card.ppm "CaskaydiaCove NFM" 15
 //!
 //! Convert for viewing on macOS: `sips -s format png /tmp/card.ppm --out /tmp/card.png`.
 
@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
 
     const out_path: []const u8 = if (args.len > 1) args[1] else "render-card.ppm";
-    const family: []const u8 = if (args.len > 2) args[2] else "CaskaydiaMono NFM";
+    const family: []const u8 = if (args.len > 2) args[2] else "CaskaydiaCove NFM";
     const size_px: f32 = if (args.len > 3) (std.fmt.parseFloat(f32, args[3]) catch 15.0) else 15.0;
 
     var font = try font_mod.Font.init(arena, .{

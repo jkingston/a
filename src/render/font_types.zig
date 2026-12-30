@@ -173,7 +173,7 @@ pub const ShapedList = std.ArrayListUnmanaged(ShapedGlyph);
 pub const Config = struct {
     /// Fontconfig family name. The default matches the Nerd Font "Mono"
     /// variant (fixed advance width, patched for icons).
-    family: []const u8 = "CaskaydiaMono NFM",
+    family: []const u8 = "CaskaydiaCove NFM",
     /// Em size in pixels at 72 DPI (1 pt == 1 px).
     size_px: f32 = 14.0,
     /// CSS-style font weight (100..900, 400 = regular). Matches the terminal
