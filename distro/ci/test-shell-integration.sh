@@ -103,3 +103,100 @@ if command -v zsh >/dev/null 2>&1; then
 	run_shell_test "$(command -v zsh)" "$SHELL_DIR/a.zsh"
 	echo "zsh integration ok"
 fi
+
+# Console tmux loop hook: retry/attach loop on local console; skip for SSH and
+# nested tmux. Uses a fake tmux executable so no real sessions are touched.
+python3 - "$SHELL_DIR/a-tmux.sh" <<'PY'
+import os, pty, select, sys, tempfile, time
+from pathlib import Path
+
+script = os.path.abspath(sys.argv[1])
+
+def run(extra_env, expect_calls):
+    tmp = Path(tempfile.mkdtemp(prefix="a-tmux-loop-"))
+    bindir = tmp / "bin"
+    bindir.mkdir()
+    fake = bindir / "tmux"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'printf "%s\\n" "$*" >> "$TMUX_CALL_LOG"\n'
+        'n=$(cat "$TMUX_CALL_COUNT" 2>/dev/null || echo 0)\n'
+        'n=$((n + 1))\n'
+        'printf "%s\\n" "$n" > "$TMUX_CALL_COUNT"\n'
+        '[ "$n" -le 2 ] && exit 0\n'
+        "exit 1\n"
+    )
+    fake.chmod(0o755)
+    log = tmp / "calls"
+    count = tmp / "count"
+    env = dict(
+        os.environ,
+        TERM="xterm-ghostty",
+        PATH=str(bindir) + ":" + os.environ["PATH"],
+        TMUX_CALL_LOG=str(log),
+        TMUX_CALL_COUNT=str(count),
+    )
+    for key in ("TMUX", "SSH_CONNECTION", "A_NO_TMUX"):
+        env.pop(key, None)
+    env.update(extra_env)
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvpe("bash", ["bash", "--noprofile", "--norc", "-i"], env)
+    out = b""
+
+    def drain_for(seconds):
+        nonlocal out
+        end = time.time() + seconds
+        while time.time() < end:
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            out += data
+
+    time.sleep(0.5)
+    os.write(fd, f". {script}\n".encode())
+    if expect_calls:
+        # Drain the PTY while waiting for two rc=0 loops + three failure
+        # retries (0.2s apart) to finish.
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            drain_for(0.1)
+            calls_now = log.read_text().splitlines() if log.exists() else []
+            if len(calls_now) >= expect_calls:
+                break
+        drain_for(0.3)
+    else:
+        drain_for(0.7)
+        os.write(fd, b"echo still-here\nexit\n")
+        drain_for(0.4)
+    try:
+        os.kill(pid, 9)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+
+    calls = log.read_text().splitlines() if log.exists() else []
+    if len(calls) != expect_calls:
+        raise SystemExit(f"expected {expect_calls} tmux calls, got {calls}; output={out[-300:]!r}")
+    if expect_calls == 5 and any(call != "new-session -A" for call in calls):
+        raise SystemExit(f"unexpected tmux arguments: {calls}")
+    if expect_calls == 0 and b"still-here" not in out:
+        raise SystemExit("guard test shell did not stay alive")
+
+# Two rc=0 returns (detach/last-session close) then three rc=1 failures break
+# the loop: five calls total, proving the loop and the failure guard.
+run({}, 5)
+run({"SSH_CONNECTION": "1 2 3 4"}, 0)
+run({"TMUX": "/tmp/sock,1,0"}, 0)
+print("tmux loop hook ok")
+PY

@@ -38,6 +38,7 @@ shell_files=(
 	"$DISTRO_DIR"/packages/*/*.install
 	"$DISTRO_DIR"/packages/a/shell/a.bash
 	"$DISTRO_DIR"/packages/a/shell/a-shell-integration.sh
+	"$DISTRO_DIR"/packages/a/shell/a-tmux.sh
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
 terminfo="$DISTRO_DIR/packages/a/xterm-ghostty.terminfo"
@@ -53,6 +54,7 @@ required_integration_files=(
 	packages/a/shell/a.fish
 	packages/a/shell/a-shell-integration.sh
 	packages/a/shell/fish-a.fish
+	packages/a/shell/a-tmux.sh
 	packages/a-keyring/PKGBUILD
 	packages/a-keyring/a-keyring.install
 	packages/a-base/PKGBUILD
@@ -160,6 +162,22 @@ for f in "$shell_integration_dir"/a.bash "$shell_integration_dir"/a.zsh "$shell_
 		fail "shell integration ${f##*/} missing OSC 133/7 marks"
 	fi
 done
+if grep -q 'tmux new-session -A' "$shell_integration_dir/a-tmux.sh" &&
+	grep -q 'SSH_CONNECTION' "$shell_integration_dir/a-tmux.sh" &&
+	grep -q 'A_NO_TMUX' "$shell_integration_dir/a-tmux.sh" &&
+	grep -q 'TMUX-' "$shell_integration_dir/a-tmux.sh" &&
+	grep -q 'xterm-ghostty' "$shell_integration_dir/a-tmux.sh" &&
+	grep -q 'etc/profile.d/a-tmux.sh' "$DISTRO_DIR/packages/a/PKGBUILD"; then
+	pass "console tmux loop hook is guarded and installed via /etc/profile.d"
+else
+	fail "console tmux loop hook missing guards, loop or package install"
+fi
+if grep -q '^set -g detach-on-destroy off' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'source-file -q ~/.config/tmux/a-theme.conf' "$DISTRO_DIR/packages/a/tmux.conf"; then
+	pass "default tmux.conf switches on session destroy and keeps the theme fragment"
+else
+	fail "default tmux.conf missing detach-on-destroy off or theme source"
+fi
 
 # --- terminfo -------------------------------------------------------------------
 if [[ -f $terminfo ]] && have tic; then

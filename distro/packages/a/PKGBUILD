@@ -130,6 +130,10 @@ package() {
     "${pkgdir}/etc/profile.d/a-shell-integration.sh"
   install -Dm644 "${pkgroot}/shell/fish-a.fish" \
     "${pkgdir}/etc/fish/conf.d/a.fish"
+  # Console login hook: loops tmux attach-or-create so closing every session
+  # starts a fresh one instead of dropping to a bare login prompt.
+  install -Dm644 "${pkgroot}/shell/a-tmux.sh" \
+    "${pkgdir}/etc/profile.d/a-tmux.sh"
 
   # Ship the project license when the monorepo provides one.
   local lic
