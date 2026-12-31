@@ -108,7 +108,7 @@ pub const Options = struct {
     palette: ?*const [256]Rgb = null,
     /// Appearance reported for CSI ? 996 n and mode 2031 reports.
     color_scheme: ColorScheme = .dark,
-    /// Terminfo entry name reported for XTGETTCAP "TN" (e.g. "xterm-a").
+    /// Terminfo entry name reported for XTGETTCAP "TN" (e.g. "xterm-ghostty").
     /// Must be at most 128 bytes. `null` reports nothing.
     terminfo_name: ?[]const u8 = null,
     /// Version string reported for XTVERSION (CSI > q), e.g. "a 0.1.0".

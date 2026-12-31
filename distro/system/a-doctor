@@ -18,7 +18,7 @@ Usage: a-doctor [--help]
 
 Read-only diagnostics for the a layer:
   - base packages (a, a-base required; a-themes, a-keyring, a-meta optional)
-  - binaries, xterm-a terminfo, a@.service root getty unit
+  - binaries, xterm-ghostty terminfo, a@.service root getty unit
   - helpers (/usr/lib/a/a-session-guard, /usr/lib/a/logind.sh, preset)
   - DRM devices, backlight/LED devices, logind seats
   - systemd-boot installation and boot entry
@@ -121,12 +121,12 @@ else
 	warn "a helpers missing: ${missing_bins[*]}"
 fi
 
-if have infocmp && infocmp -x xterm-a >/dev/null 2>&1; then
-	ok "terminfo entry xterm-a resolves (infocmp)"
-elif [[ -e /usr/share/terminfo/x/xterm-a || -e /usr/share/terminfo/78/xterm-a ]]; then
-	ok "terminfo file for xterm-a present"
+if have infocmp && infocmp -x xterm-ghostty >/dev/null 2>&1; then
+	ok "terminfo entry xterm-ghostty resolves (infocmp)"
+elif [[ -e /usr/share/terminfo/x/xterm-ghostty || -e /usr/share/terminfo/78/xterm-ghostty ]]; then
+	ok "terminfo file for xterm-ghostty present"
 else
-	fail "terminfo entry xterm-a not found (reinstall package a)"
+	fail "terminfo entry xterm-ghostty not found (reinstall package a)"
 fi
 if [[ -f /usr/share/a/config.toml ]]; then
 	ok "default config reference: /usr/share/a/config.toml"

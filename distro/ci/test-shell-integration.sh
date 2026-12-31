@@ -30,7 +30,7 @@ if shell_name == "bash":
         "PS1='AFTER> '\n"   # replaced after sourcing: precmd must repair the B mark
     )
     argv = ["bash", "--noprofile", "--rcfile", str(rc), "-i"]
-    env = dict(os.environ, TERM="xterm-a")
+    env = dict(os.environ, TERM="xterm-ghostty")
 elif shell_name == "zsh":
     (Path(tmp) / ".zshrc").write_text(
         "PROMPT='Z-BEFORE> '\n"
@@ -38,7 +38,7 @@ elif shell_name == "zsh":
         "PROMPT='Z-AFTER> '\n"  # prompt theme replacement after sourcing
     )
     argv = ["zsh", "-i"]
-    env = dict(os.environ, TERM="xterm-a", ZDOTDIR=tmp)
+    env = dict(os.environ, TERM="xterm-ghostty", ZDOTDIR=tmp)
 else:
     raise SystemExit(f"unsupported shell {shell_name}")
 

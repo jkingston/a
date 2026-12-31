@@ -40,7 +40,7 @@ shell_files=(
 	"$DISTRO_DIR"/packages/a/shell/a-shell-integration.sh
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
-terminfo="$DISTRO_DIR/packages/a/xterm-a.terminfo"
+terminfo="$DISTRO_DIR/packages/a/xterm-ghostty.terminfo"
 shell_integration_dir="$DISTRO_DIR/packages/a/shell"
 
 # Files owned by the packaging/system agents; they must exist by integration
@@ -165,24 +165,24 @@ done
 if [[ -f $terminfo ]] && have tic; then
 	mkdir -p "$TMP/terminfo"
 	if tic -x -o "$TMP/terminfo" "$terminfo" 2>"$TMP/err"; then
-		pass "tic -x xterm-a.terminfo"
+		pass "tic -x xterm-ghostty.terminfo"
 		if have infocmp; then
-			out=$(infocmp -x -A "$TMP/terminfo" xterm-a 2>/dev/null || true)
+			out=$(infocmp -x -A "$TMP/terminfo" xterm-ghostty 2>/dev/null || true)
 			for cap in 'Ms=' 'setrgbf=' 'setrgbb=' 'Sync=' 'kxIN=' 'kxOUT=' 'colors#' \
 				'kbs=\177' 'Se=\E[0 q' 'Ss=\E[%p1%d q' 'kmous=\E[<' \
-				'XM=' 'xm=' 'Smulx=' 'Smol=' 'Rmol=' 'Setulc=' 'fullkbd' 'RGB'; do
+				'XM=' 'xm=' 'Smulx=' 'Smol=' 'Rmol=' 'Setulc=' 'fullkbd' 'Tc'; do
 				if [[ $out == *"$cap"* ]]; then
-					pass "xterm-a capability $cap"
+					pass "xterm-ghostty capability $cap"
 				else
-					fail "xterm-a compiled entry lacks $cap"
+					fail "xterm-ghostty compiled entry lacks $cap"
 				fi
 			done
 		fi
 	else
-		fail "tic failed on xterm-a.terminfo: $(cat "$TMP/err")"
+		fail "tic failed on xterm-ghostty.terminfo: $(cat "$TMP/err")"
 	fi
 else
-	skip "tic or xterm-a.terminfo not available"
+	skip "tic or xterm-ghostty.terminfo not available"
 fi
 
 # --- systemd unit sanity (basic INI structure; systemd-analyze when available) ---
@@ -376,10 +376,10 @@ else
 fi
 if [[ -f "$DISTRO_DIR/packages/a/tmux.conf" ]] &&
 	grep -q 'set -s set-clipboard on' "$DISTRO_DIR/packages/a/tmux.conf" &&
-	grep -q 'terminal-features.*xterm-a:.*clipboard' "$DISTRO_DIR/packages/a/tmux.conf"; then
-	pass "default tmux.conf enables the xterm-a clipboard feature and set-clipboard on"
+	grep -q 'terminal-features.*xterm-ghostty:.*clipboard' "$DISTRO_DIR/packages/a/tmux.conf"; then
+	pass "default tmux.conf enables the xterm-ghostty clipboard feature and set-clipboard on"
 else
-	fail "default tmux.conf missing xterm-a terminal features or set-clipboard on"
+	fail "default tmux.conf missing xterm-ghostty terminal features or set-clipboard on"
 fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)

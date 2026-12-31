@@ -38,7 +38,9 @@ const drm_app = if (builtin.os.tag == .linux) @import("drm_app.zig") else struct
 pub const version = "0.1.0-dev";
 
 /// Terminal identity advertised to programs (`TERM`, XTGETTCAP "TN").
-pub const term_name = "xterm-a";
+/// Matches Ghostty's default so existing Ghostty terminfo entries and remote
+/// hosts work without another name.
+pub const term_name = "xterm-ghostty";
 
 // ---------------------------------------------------------------------------
 // Theme / colour adapters

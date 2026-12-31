@@ -7,7 +7,7 @@ pub const usage_text =
     \\usage: a [options] [-- command [args...]]
     \\  --version              print version
     \\  --help                 show this help
-    \\  --print-terminfo       print the xterm-a terminfo source (for tic -x)
+    \\  --print-terminfo       print the xterm-ghostty terminfo source (for tic -x)
     \\  --backend <drm|headless> override config backend
     \\  --headless            force headless backend
     \\  --dump <path.ppm>     render one frame to a PPM file and exit

@@ -19,7 +19,7 @@ fn baseOptions(cols: u16, rows: u16) vt.Options {
         .background = BG,
         .cursor = CUR,
         .scrollback_limit = 500,
-        .terminfo_name = "xterm-a",
+        .terminfo_name = "xterm-ghostty",
     };
 }
 
@@ -428,7 +428,7 @@ test "replies: DA, DSR, DECRQM, colour scheme, XTVERSION via response buffer" {
     // Terminfo name is reported for XTGETTCAP "TN" (uppercase hex, wrapped
     // in the XTGETTCAP success envelope).
     try term.feed("\x1bP+q544e\x1b\\");
-    try expectNext(&term, "\x1bP1+r544E=787465726D2D61\x1b\\");
+    try expectNext(&term, "\x1bP1+r544E=787465726D2D67686F73747479\x1b\\");
 
     // In-band size reports (mode 2048) use the pixel geometry passed to
     // resize: CSI 48 ; rows ; cols ; height_px ; width_px t.
@@ -572,11 +572,11 @@ test "XTVERSION identity and XTGETTCAP parity" {
     try term.feed("\x1b[>q");
     try expectNext(&term, "\x1bP>|a 0.1.0-test\x1b\\");
 
-    // TN reflects the configured terminfo name, not Ghostty's.
+    // TN reflects the configured terminfo name (Ghostty's primary name).
     try term.feed("\x1bP+q544e\x1b\\");
-    try expectNext(&term, "\x1bP1+r544E=787465726D2D61\x1b\\");
+    try expectNext(&term, "\x1bP1+r544E=787465726D2D67686F73747479\x1b\\");
 
-    // Values match the capability table used to generate xterm-a.terminfo:
+    // Values match the capability table used to generate xterm-ghostty.terminfo:
     // critical base fixes, truecolor, keyboard, decorations, clipboard.
     try term.feed("\x1bP+q6B6273\x1b\\");
     try expectNext(&term, "\x1bP1+r6B6273=7F\x1b\\"); // kbs = ^?

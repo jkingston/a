@@ -12,7 +12,7 @@
 //! Child environment (see `buildEnv`): a small allow-list of the parent's
 //! environment is passed through (HOME, USER, LOGNAME, SHELL, PATH, LANG,
 //! LC_*, TZ, TMPDIR, PWD and every `XDG_*` variable), then `TERM` (default
-//! `xterm-a`), `COLORTERM` (default `truecolor`) and any `extra_env` entries
+//! `xterm-ghostty`), `COLORTERM` (default `truecolor`) and any `extra_env` entries
 //! are set/overridden.
 
 const std = @import("std");
@@ -431,7 +431,7 @@ fn putVar(vars: *std.StringArrayHashMapUnmanaged([:0]const u8), a: Allocator, en
 
 /// Convenience wrapper around `buildEnv` with `a`'s defaults.
 pub fn buildDefaultEnv(gpa: Allocator, environ: std.process.Environ) !EnvBlock {
-    return buildEnv(gpa, environ, "xterm-a", "truecolor", &.{});
+    return buildEnv(gpa, environ, "xterm-ghostty", "truecolor", &.{});
 }
 
 // ===========================================================================
@@ -446,7 +446,7 @@ pub const SpawnOptions = struct {
     /// Put the master fd into O_NONBLOCK mode (reads may return
     /// `error.WouldBlock`).
     nonblocking: bool = false,
-    term: []const u8 = "xterm-a",
+    term: []const u8 = "xterm-ghostty",
     colorterm: []const u8 = "truecolor",
     /// Extra `KEY=VALUE` environment entries (override inherited values).
     extra_env: []const []const u8 = &.{},
@@ -844,13 +844,13 @@ test "buildEnv filters, injects TERM/COLORTERM and honors extra_env" {
     });
     defer env.deinit();
 
-    var block = try buildEnv(testing.allocator, env.environ(), "xterm-a", "truecolor", &.{
+    var block = try buildEnv(testing.allocator, env.environ(), "xterm-ghostty", "truecolor", &.{
         "A_EXTRA=1",
         "LANG=C.UTF-8",
     });
     defer block.deinit();
 
-    try testing.expectEqualStrings("xterm-a", block.get("TERM").?);
+    try testing.expectEqualStrings("xterm-ghostty", block.get("TERM").?);
     try testing.expectEqualStrings("truecolor", block.get("COLORTERM").?);
     try testing.expectEqualStrings("/home/tester", block.get("HOME").?);
     try testing.expectEqualStrings("/usr/bin:/bin", block.get("PATH").?);
@@ -873,10 +873,10 @@ test "buildEnv filters, injects TERM/COLORTERM and honors extra_env" {
     try testing.expectEqual(@as(usize, 1), term_count);
     try testing.expectEqual(@as(usize, 1), lang_count);
 
-    try testing.expectError(error.InvalidEnvironmentEntry, buildEnv(testing.allocator, env.environ(), "xterm-a", "truecolor", &.{"NO_EQUALS"}));
+    try testing.expectError(error.InvalidEnvironmentEntry, buildEnv(testing.allocator, env.environ(), "xterm-ghostty", "truecolor", &.{"NO_EQUALS"}));
 
     // clear_env drops stale session variables before extra_env is applied.
-    var filtered = try buildEnvFiltered(testing.allocator, env.environ(), "xterm-a", "truecolor", &.{"XDG_VTNR=2"}, &.{ "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME" });
+    var filtered = try buildEnvFiltered(testing.allocator, env.environ(), "xterm-ghostty", "truecolor", &.{"XDG_VTNR=2"}, &.{ "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME" });
     defer filtered.deinit();
     try testing.expect(filtered.get("XDG_RUNTIME_DIR") == null);
     try testing.expect(filtered.get("XDG_CONFIG_HOME") == null);
@@ -966,7 +966,7 @@ test "environment and TERM/COLORTERM reach the child" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try readAll(&pty, &out, 5000);
-    try testing.expectEqualStrings("xterm-a|truecolor|C.UTF-8|/run/user/1234|unset", out.items);
+    try testing.expectEqualStrings("xterm-ghostty|truecolor|C.UTF-8|/run/user/1234|unset", out.items);
     const status = try pty.wait();
     try testing.expectEqual(@as(?u8, 0), status.exitCode());
 }

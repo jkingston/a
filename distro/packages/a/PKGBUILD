@@ -6,7 +6,7 @@
 #   a-${pkgver}.tar.gz
 #     a-${pkgver}/              build.zig, build.zig.zon, mise.toml, src/, ...
 #     a-${pkgver}/packaging/    sibling files of this PKGBUILD
-#                               (xterm-a.terminfo, config.toml, tmux.conf)
+#                               (xterm-ghostty.terminfo, config.toml, tmux.conf, shell/)
 #
 # Source path note: upstream source is the monorepo root, not this directory.
 # Running `makepkg` by hand only works after that tarball has been staged next
@@ -21,6 +21,12 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/jkingston/a"
 # TODO: replace with the project's SPDX identifier once a LICENSE file lands.
 license=('LicenseRef-a')
+# a ships Ghostty's xterm-ghostty terminfo (identical capability set) so
+# TERM=xterm-ghostty works out of the box and sudo/SSH tools find the entry.
+# Providing it lets the official ghostty package satisfy its dependency
+# without installing ghostty-terminfo over the same file.
+provides=('ghostty-terminfo')
+conflicts=('ghostty-terminfo')
 depends=(
   'libdrm'
   'mesa'          # provides GBM and EGL
@@ -42,7 +48,7 @@ depends=(
   'util-linux'             # /bin/login for the root getty service
 )
 # zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the
-# distro zig lags behind. ncurses: tic(1) compiles xterm-a at package time.
+# distro zig lags behind. ncurses: tic(1) compiles xterm-ghostty at package time.
 makedepends=('zig' 'mise' 'ncurses' 'pkgconf')
 optdepends=(
   'tmux: optional multiplexer integration'
@@ -90,12 +96,17 @@ package() {
   [[ -x "${srcdir}/zig-out/bin/actl" ]] || error "zig build did not produce actl"
   install -Dm755 "${srcdir}/zig-out/bin/actl" "${pkgdir}/usr/bin/actl"
 
-  # xterm-a terminfo. tic writes the hashed directory layout under
-  # usr/share/terminfo (x/xterm-a with ncurses >= 6.1).
-  install -d "${pkgdir}/usr/share/terminfo"
-  tic -x -o "${pkgdir}/usr/share/terminfo" "${pkgroot}/xterm-a.terminfo"
-  install -Dm644 "${pkgroot}/xterm-a.terminfo" \
-    "${pkgdir}/usr/share/a/terminfo/xterm-a.terminfo"
+  # xterm-ghostty terminfo. Compile into a scratch root so the `ghostty` alias
+  # does not overwrite ncurses's g/ghostty; install only x/xterm-ghostty,
+  # matching Arch's ghostty-terminfo layout (which this package provides).
+  local tinfo_dir="${srcdir}/terminfo-out"
+  rm -rf -- "${tinfo_dir}"
+  mkdir -p -- "${tinfo_dir}"
+  tic -x -o "${tinfo_dir}" "${pkgroot}/xterm-ghostty.terminfo"
+  install -Dm644 "${tinfo_dir}/x/xterm-ghostty" \
+    "${pkgdir}/usr/share/terminfo/x/xterm-ghostty"
+  install -Dm644 "${pkgroot}/xterm-ghostty.terminfo" \
+    "${pkgdir}/usr/share/a/terminfo/xterm-ghostty.terminfo"
 
   # Configuration defaults: pristine reference and the skel copy new users get.
   install -Dm644 "${pkgroot}/config.toml" "${pkgdir}/usr/share/a/config.toml"
