@@ -111,6 +111,9 @@ pub const Options = struct {
     /// Terminfo entry name reported for XTGETTCAP "TN" (e.g. "xterm-a").
     /// Must be at most 128 bytes. `null` reports nothing.
     terminfo_name: ?[]const u8 = null,
+    /// Version string reported for XTVERSION (CSI > q), e.g. "a 0.1.0".
+    /// Must be at most 64 bytes. `null` keeps libghostty-vt's default.
+    xtversion: ?[]const u8 = null,
     /// Default cursor shape for DECSCUSR reset (CSI 0 q). `null` keeps the
     /// library default (block).
     default_cursor_style: ?CursorStyle = null,
@@ -211,6 +214,11 @@ const Impl = struct {
     clipboard: std.ArrayList(u8) = .empty,
     clipboard_generation: u64 = 0,
     clipboard_rejects: u64 = 0,
+
+    /// XTVERSION reply, copied from Options so the callback can return a
+    /// GhosttyString borrowed for the duration of the callback.
+    xtversion_buf: [64]u8 = undefined,
+    xtversion_len: usize = 0,
 
     color_scheme: ColorScheme = .dark,
     render_held: bool = false,
@@ -394,6 +402,12 @@ fn onColorScheme(_: c.GhosttyTerminal, userdata: ?*anyopaque, out_scheme: [*c]c.
     return true;
 }
 
+fn onXtversion(_: c.GhosttyTerminal, userdata: ?*anyopaque) callconv(.c) c.GhosttyString {
+    const impl: *Impl = @ptrCast(@alignCast(userdata.?));
+    if (impl.xtversion_len == 0) return .{};
+    return .{ .ptr = impl.xtversion_buf[0..].ptr, .len = impl.xtversion_len };
+}
+
 // ---------------------------------------------------------------------------
 // Terminal
 // ---------------------------------------------------------------------------
@@ -407,9 +421,16 @@ pub const Terminal = struct {
         if (options.terminfo_name) |name| {
             if (name.len > 128) return error.InvalidValue;
         }
+        if (options.xtversion) |version| {
+            if (version.len > 64) return error.InvalidValue;
+        }
 
         const impl = try gpa.create(Impl);
         impl.* = .{ .gpa = gpa, .color_scheme = options.color_scheme };
+        if (options.xtversion) |version| {
+            @memcpy(impl.xtversion_buf[0..version.len], version);
+            impl.xtversion_len = version.len;
+        }
         errdefer {
             impl.freeHandles();
             impl.responses.deinit(gpa);
@@ -433,6 +454,7 @@ pub const Terminal = struct {
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, @ptrCast(&onClipboardWrite));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_RENDER_HOLD, @ptrCast(&onRenderHold));
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, @ptrCast(&onColorScheme));
+        try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_XTVERSION, @ptrCast(&onXtversion));
 
         if (options.foreground) |v| try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND, @ptrCast(&v));
         if (options.background) |v| try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND, @ptrCast(&v));
@@ -766,6 +788,11 @@ pub const Terminal = struct {
             .cells_iter = impl.cells_iter,
             .images_iter = impl.images_iter,
         });
+        // DECSCNM is host-rendered: libghostty-vt reports the mode but does
+        // not apply it to the snapshot; the renderer handles the swap. Live
+        // sessions repaint after every PTY feed, so a mode change is drawn
+        // even when the VT render state itself is not dirty.
+        out.reverse_video = impl.mode(c.GHOSTTY_MODE_REVERSE_COLORS);
         try types.check(c.ghostty_render_state_clean(impl.render_state));
         impl.updated = false;
     }

@@ -36,15 +36,23 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-update
 	"$DISTRO_DIR"/system/a-doctor
 	"$DISTRO_DIR"/packages/*/*.install
+	"$DISTRO_DIR"/packages/a/shell/a.bash
+	"$DISTRO_DIR"/packages/a/shell/a-shell-integration.sh
 )
 pkgbuilds=("$DISTRO_DIR"/packages/*/PKGBUILD)
 terminfo="$DISTRO_DIR/packages/a/xterm-a.terminfo"
+shell_integration_dir="$DISTRO_DIR/packages/a/shell"
 
 # Files owned by the packaging/system agents; they must exist by integration
 # so their syntax is actually checked and PKGBUILDs stage the expected payloads.
 required_integration_files=(
 	packages/a/PKGBUILD
 	packages/a/tmux.conf
+	packages/a/shell/a.bash
+	packages/a/shell/a.zsh
+	packages/a/shell/a.fish
+	packages/a/shell/a-shell-integration.sh
+	packages/a/shell/fish-a.fish
 	packages/a-keyring/PKGBUILD
 	packages/a-keyring/a-keyring.install
 	packages/a-base/PKGBUILD
@@ -122,6 +130,37 @@ else
 	skip "shellcheck not installed"
 fi
 
+# --- shell integration (zsh/fish syntax + OSC 133/7 marker checks) --------------
+if have zsh; then
+	if zsh -n "$shell_integration_dir/a.zsh" 2>"$TMP/err"; then
+		pass "zsh -n shell/a.zsh"
+	else
+		fail "zsh -n shell/a.zsh: $(cat "$TMP/err")"
+	fi
+else
+	skip "zsh not installed"
+fi
+if have fish; then
+	for f in "$shell_integration_dir/a.fish" "$shell_integration_dir/fish-a.fish"; do
+		if fish -n "$f" 2>"$TMP/err"; then
+			pass "fish -n ${f#"$DISTRO_DIR"/}"
+		else
+			fail "fish -n ${f#"$DISTRO_DIR"/}: $(cat "$TMP/err")"
+		fi
+	done
+else
+	skip "fish not installed"
+fi
+for f in "$shell_integration_dir"/a.bash "$shell_integration_dir"/a.zsh "$shell_integration_dir"/a.fish; do
+	if grep -q '133;A' "$f" && grep -q '133;B' "$f" &&
+		grep -q '133;C' "$f" && grep -q '133;D' "$f" &&
+		grep -q ']7;file://' "$f"; then
+		pass "shell integration ${f##*/} emits OSC 133 A/B/C/D and OSC 7"
+	else
+		fail "shell integration ${f##*/} missing OSC 133/7 marks"
+	fi
+done
+
 # --- terminfo -------------------------------------------------------------------
 if [[ -f $terminfo ]] && have tic; then
 	mkdir -p "$TMP/terminfo"
@@ -129,7 +168,9 @@ if [[ -f $terminfo ]] && have tic; then
 		pass "tic -x xterm-a.terminfo"
 		if have infocmp; then
 			out=$(infocmp -x -A "$TMP/terminfo" xterm-a 2>/dev/null || true)
-			for cap in 'Ms=' 'setrgbf=' 'setrgbb=' 'Sync=' 'kxIN=' 'kxOUT=' 'colors#'; do
+			for cap in 'Ms=' 'setrgbf=' 'setrgbb=' 'Sync=' 'kxIN=' 'kxOUT=' 'colors#' \
+				'kbs=\177' 'Se=\E[0 q' 'Ss=\E[%p1%d q' 'kmous=\E[<' \
+				'XM=' 'xm=' 'Smulx=' 'Smol=' 'Rmol=' 'Setulc=' 'fullkbd' 'RGB'; do
 				if [[ $out == *"$cap"* ]]; then
 					pass "xterm-a capability $cap"
 				else
@@ -429,7 +470,7 @@ else
 fi
 
 # --- script self-tests -------------------------------------------------------------
-for test_name in test-a-update.sh test-publish-github.sh test-system-helpers.sh; do
+for test_name in test-a-update.sh test-publish-github.sh test-system-helpers.sh test-shell-integration.sh; do
 	test_path="$SCRIPT_DIR/$test_name"
 	if [[ ! -f $test_path ]]; then
 		if [[ $test_name == test-a-update.sh || $test_name == test-system-helpers.sh ]]; then

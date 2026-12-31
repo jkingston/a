@@ -19,6 +19,7 @@ const cli_mod = @import("cli.zig");
 const Cli = cli_mod.Cli;
 const core_theme = @import("core/theme.zig");
 const pty_mod = @import("core/pty.zig");
+const terminfo = @import("core/terminfo.zig");
 const vt = @import("vt/root.zig");
 const render = @import("render/render.zig");
 const grid = render.grid;
@@ -185,6 +186,7 @@ pub fn terminalOptions(
         .palette = palette,
         .color_scheme = toVtScheme(appearance),
         .terminfo_name = term_name,
+        .xtversion = "a " ++ version,
         .grapheme_clustering = true,
     };
 }
@@ -322,7 +324,21 @@ pub const RenderScratch = struct {
                         .inverse = src.flags.inverse,
                         .blink = src.flags.blink,
                         .hidden = src.flags.invisible,
+                        .overline = src.flags.overline,
                     },
+                    .underline_style = switch (src.underline) {
+                        .none => .single,
+                        .single => .single,
+                        .double => .double,
+                        .curly => .curly,
+                        .dotted => .dotted,
+                        .dashed => .dashed,
+                    },
+                    .underline_color = if (src.underline_color_explicit) .{ .rgb = .{
+                        .r = src.underline_color.r,
+                        .g = src.underline_color.g,
+                        .b = src.underline_color.b,
+                    } } else null,
                 };
                 self.overlay.items[idx] = overlay;
                 self.selected.items[idx] = src.selected;
@@ -353,6 +369,7 @@ pub const RenderScratch = struct {
                 .rows = @intCast(rows),
                 .graphemes = self.overlay.items,
                 .selected = self.selected.items,
+                .reverse_video = snap.reverse_video,
             },
             .cursor = cursor,
         };
@@ -521,6 +538,13 @@ pub fn main(init: std.process.Init) !void {
     }
     if (cli.show_version) {
         try Io.File.stdout().writeStreamingAll(io, "a " ++ version ++ "\n");
+        return;
+    }
+    if (cli.print_terminfo) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        defer out.deinit();
+        try terminfo.writeSource(&out.writer);
+        try Io.File.stdout().writeStreamingAll(io, out.written());
         return;
     }
 

@@ -130,6 +130,7 @@ test "feed UTF-8, SGR, truecolor, 256-colour, wide, emoji and graphemes" {
         try testing.expect(blank.fg_is_default and blank.bg_is_default);
         try testing.expect(!blank.flags.any());
         try testing.expectEqual(vt.Underline.none, blank.underline);
+        try testing.expect(!blank.underline_color_explicit);
         try testing.expect(!blank.selected);
         try testing.expect(!blank.hyperlink);
     }
@@ -147,6 +148,7 @@ test "feed UTF-8, SGR, truecolor, 256-colour, wide, emoji and graphemes" {
         try testing.expectEqual(vt.rgb(255, 128, 0), cell.fg);
         try testing.expect(!cell.fg_is_default);
         try testing.expectEqual(vt.rgb(1, 2, 3), cell.underline_color);
+        try testing.expect(cell.underline_color_explicit);
         try testing.expectEqual(snap.colors.palette[236], cell.bg);
         try testing.expect(!cell.bg_is_default);
         try testing.expectEqual(vt.Wide.narrow, cell.wide);
@@ -163,6 +165,7 @@ test "feed UTF-8, SGR, truecolor, 256-colour, wide, emoji and graphemes" {
         try testing.expectEqual(BG, cell.bg);
         try testing.expect(cell.bg_is_default);
         try testing.expectEqual(cell.fg, cell.underline_color);
+        try testing.expect(!cell.underline_color_explicit);
     }
 
     // Layout: "Hi X R " is 7 columns (0..6), then 你 at 7/8, 好 at 9/10,
@@ -207,9 +210,11 @@ test "feed UTF-8, SGR, truecolor, 256-colour, wide, emoji and graphemes" {
         const a = snap.cellAt(0, 1);
         try testing.expectEqual(vt.Underline.single, a.underline);
         try testing.expectEqual(snap.colors.palette[1], a.underline_color);
+        try testing.expect(a.underline_color_explicit);
         const b = snap.cellAt(1, 1);
         try testing.expectEqual(vt.Underline.single, b.underline);
         try testing.expectEqual(b.fg, b.underline_color);
+        try testing.expect(!b.underline_color_explicit);
     }
 
     // DECSCUSR 5: blinking bar.
@@ -558,6 +563,39 @@ test "clipboard: rejects NUL and oversized writes without changing previous cont
     try testing.expectEqual(@as(u64, 2), term.clipboardRejectCount());
 }
 
+test "XTVERSION identity and XTGETTCAP parity" {
+    var opts = baseOptions(20, 5);
+    opts.xtversion = "a 0.1.0-test";
+    var term = try vt.Terminal.init(testing.allocator, opts);
+    defer term.deinit();
+
+    try term.feed("\x1b[>q");
+    try expectNext(&term, "\x1bP>|a 0.1.0-test\x1b\\");
+
+    // TN reflects the configured terminfo name, not Ghostty's.
+    try term.feed("\x1bP+q544e\x1b\\");
+    try expectNext(&term, "\x1bP1+r544E=787465726D2D61\x1b\\");
+
+    // Values match the capability table used to generate xterm-a.terminfo:
+    // critical base fixes, truecolor, keyboard, decorations, clipboard.
+    try term.feed("\x1bP+q6B6273\x1b\\");
+    try expectNext(&term, "\x1bP1+r6B6273=7F\x1b\\"); // kbs = ^?
+    try term.feed("\x1bP+q5365\x1b\\");
+    try expectNext(&term, "\x1bP1+r5365=1B5B302071\x1b\\"); // Se = ESC[0 q
+    try term.feed("\x1bP+q524742\x1b\\");
+    try expectNext(&term, "\x1bP1+r524742=38\x1b\\"); // RGB = 8
+    try term.feed("\x1bP+q636F6C6F7273\x1b\\");
+    try expectNext(&term, "\x1bP1+r636F6C6F7273=323536\x1b\\"); // colors = 256
+    try term.feed("\x1bP+q66756C6C6B6264\x1b\\");
+    try expectNext(&term, "\x1bP1+r66756C6C6B6264\x1b\\"); // fullkbd boolean
+    try term.feed("\x1bP+q536D756C78\x1b\\");
+    try expectNext(&term, "\x1bP1+r536D756C78=5C455B343A25703125646D\x1b\\"); // Smulx
+    try term.feed("\x1bP+q536D6F6C\x1b\\");
+    try expectNext(&term, "\x1bP1+r536D6F6C=1B5B35336D\x1b\\"); // Smol = ESC[53m
+    try term.feed("\x1bP+q4D73\x1b\\");
+    try expectNext(&term, "\x1bP1+r4D73=5C455D35323B25703125733B25703225735C303037\x1b\\"); // Ms
+}
+
 test "modes: alternate screen, cursor keys, paste, mouse, focus, kitty flags" {
     var term = try vt.Terminal.init(testing.allocator, baseOptions(20, 4));
     defer term.deinit();
@@ -610,9 +648,10 @@ test "modes: alternate screen, cursor keys, paste, mouse, focus, kitty flags" {
     try testing.expectEqual(@as(u8, 5), m.kitty_keyboard_flags);
     try testing.expect(!m.synchronized_output);
 
-    // Cursor visibility also reaches the snapshot.
+    // Cursor visibility and reverse video reach the snapshot.
     _ = try updateAndCapture(&term, &snap);
     try testing.expect(!snap.cursor.visible);
+    try testing.expect(snap.reverse_video);
 
     // Kitty flags stack: push 1, pop back to 5, pop to 0.
     try term.feed("\x1b[>1u");
@@ -636,6 +675,7 @@ test "modes: alternate screen, cursor keys, paste, mouse, focus, kitty flags" {
     try term.feed("\x1b[?1049l");
     try testing.expectEqual(vt.Dirty.full, try updateAndCapture(&term, &snap));
     try testing.expectEqualStrings("primary", rowText(&snap, 0, &buf));
+    try testing.expect(!snap.reverse_video);
     try testing.expectEqual(vt.Screen.primary, term.modes().screen);
     try testing.expectEqual(@as(u16, 7), snap.cursor.x);
     try testing.expect(!term.modes().cursor_visible);
@@ -1500,6 +1540,7 @@ const Digest = struct {
         self.add(&[_]u8{ colors.background.r, colors.background.g, colors.background.b });
         self.add(&[_]u8{ colors.cursor.r, colors.cursor.g, colors.cursor.b });
         self.addBool(colors.cursor_explicit);
+        self.addBool(snap.reverse_video);
         for (colors.palette) |col| self.add(&[_]u8{ col.r, col.g, col.b });
 
         self.addInt(u32, @intCast(snap.images.items.len));
@@ -1526,6 +1567,7 @@ const Digest = struct {
                 self.add(&[_]u8{ cell.fg.r, cell.fg.g, cell.fg.b });
                 self.add(&[_]u8{ cell.bg.r, cell.bg.g, cell.bg.b });
                 self.add(&[_]u8{ cell.underline_color.r, cell.underline_color.g, cell.underline_color.b });
+                self.addBool(cell.underline_color_explicit);
                 self.addInt(u8, @bitCast(cell.flags));
                 self.addInt(u8, @backingInt(cell.underline));
                 self.addBool(cell.selected);
@@ -1544,10 +1586,9 @@ const Digest = struct {
 };
 
 /// SHA-256 over every frame captured by the deterministic scenario below with
-/// libghostty-vt 1.1.0 (vt-1.1.0, 58deb5fb9250) and Zig 0.17.0. The same
-/// digest was observed on macOS arm64 and Linux x86_64 for the spike scenario;
-/// update this only for deliberate scenario/API changes or a library bump.
-const EXPECTED_SCENARIO_DIGEST = "ede77c651ef759ef22e026671a794f246406adfa804fa2209fe010636ae44afc";
+/// libghostty-vt 1.1.0 (vt-1.1.0, 58deb5fb9250) and Zig 0.17.0. Updated when
+/// underline_color_explicit and reverse_video were added to the digest.
+const EXPECTED_SCENARIO_DIGEST = "3c87730b92eae766c948a7a1a1ced389686539bbcc9a7f747af82cd051f672cd";
 
 test "deterministic scenario digest" {
     var term = try vt.Terminal.init(testing.allocator, .{

@@ -105,6 +105,21 @@ package() {
   install -Dm644 "${pkgroot}/tmux.conf" \
     "${pkgdir}/etc/skel/.config/tmux/tmux.conf"
 
+  # Shell integration: OSC 133 semantic prompts, OSC 7 cwd and title. Bash is
+  # enabled for login shells via /etc/profile.d and for new users' ~/.bashrc
+  # by the installer; fish auto-loads /etc/fish/conf.d/a.fish; zsh users
+  # source /usr/share/a/shell/a.zsh from their zshrc.
+  install -Dm644 "${pkgroot}/shell/a.bash" \
+    "${pkgdir}/usr/share/a/shell/a.bash"
+  install -Dm644 "${pkgroot}/shell/a.zsh" \
+    "${pkgdir}/usr/share/a/shell/a.zsh"
+  install -Dm644 "${pkgroot}/shell/a.fish" \
+    "${pkgdir}/usr/share/a/shell/a.fish"
+  install -Dm644 "${pkgroot}/shell/a-shell-integration.sh" \
+    "${pkgdir}/etc/profile.d/a-shell-integration.sh"
+  install -Dm644 "${pkgroot}/shell/fish-a.fish" \
+    "${pkgdir}/etc/fish/conf.d/a.fish"
+
   # Ship the project license when the monorepo provides one.
   local lic
   for lic in LICENSE LICENSE.md LICENSE.txt COPYING; do

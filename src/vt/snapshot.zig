@@ -82,6 +82,11 @@ pub const Cell = struct {
     /// colour this equals `fg`, matching the usual terminal convention that
     /// underlines use the text colour.
     underline_color: Rgb = .{},
+    /// True when `underline_color` came from an explicit SGR 58 colour rather
+    /// than defaulting to `fg`. Renderers use this to decide whether the
+    /// underline follows the resolved foreground (after inverse/dim) or keeps
+    /// its explicit colour.
+    underline_color_explicit: bool = false,
     /// Horizontal extent: narrow, wide lead, or wide spacer.
     wide: Wide = .narrow,
     /// Bold / italic / faint / blink / inverse / invisible / strike / overline.
@@ -345,6 +350,8 @@ pub const Snapshot = struct {
     images: std.ArrayList(ImagePlacement) = .empty,
     cursor: Cursor = .{},
     colors: Colors = .{},
+    /// DECSCNM reverse-video mode at capture time.
+    reverse_video: bool = false,
 
     pub fn init(gpa: Allocator) Snapshot {
         return .{ .gpa = gpa };
@@ -577,11 +584,18 @@ pub const Snapshot = struct {
         // Underline colour: explicit RGB/palette value if set, otherwise the
         // resolved foreground colour.
         cell.underline_color = cell.fg;
+        cell.underline_color_explicit = false;
         switch (style.underline_color.tag) {
-            c.GHOSTTY_STYLE_COLOR_RGB => cell.underline_color = style.underline_color.value.rgb,
+            c.GHOSTTY_STYLE_COLOR_RGB => {
+                cell.underline_color = style.underline_color.value.rgb;
+                cell.underline_color_explicit = true;
+            },
             c.GHOSTTY_STYLE_COLOR_PALETTE => {
                 const idx: usize = style.underline_color.value.palette;
-                if (idx < palette.len) cell.underline_color = palette[idx];
+                if (idx < palette.len) {
+                    cell.underline_color = palette[idx];
+                    cell.underline_color_explicit = true;
+                }
             },
             else => {},
         }

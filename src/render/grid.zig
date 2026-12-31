@@ -80,11 +80,10 @@ pub const Color = union(enum) {
 /// Backwards-friendly alias: a cell's fg/bg is a `Color`.
 pub const ColorSpec = Color;
 
-/// Text attributes (SGR). Same packed layout and field order as
-/// `core/terminal.zig`'s `Attr`; `blink` and `hidden` are parsed for
-/// compatibility, `hidden` is honoured by the renderer (background only) and
-/// `blink` is left to the caller (e.g. core could toggle visibility).
-pub const Attr = packed struct(u8) {
+/// Text attributes (SGR). `hidden` is honoured by the renderer (background
+/// only) and `blink` is left to the caller (e.g. core could toggle
+/// visibility). `overline` draws a line near the top of the cell.
+pub const Attr = packed struct(u16) {
     bold: bool = false,
     italic: bool = false,
     underline: bool = false,
@@ -93,10 +92,24 @@ pub const Attr = packed struct(u8) {
     inverse: bool = false,
     blink: bool = false,
     hidden: bool = false,
+    overline: bool = false,
+    reserved: u7 = 0,
 
     pub fn any(self: Attr) bool {
-        return @as(u8, @bitCast(self)) != 0;
+        return @as(u16, @bitCast(self)) != 0;
     }
+};
+
+/// SGR 4:x underline style. `attrs.underline` remains the canonical "has an
+/// underline" flag; when set, this selects how the line is drawn. Existing
+/// callers that only set `attrs.underline = true` get a single underline.
+pub const Underline = enum {
+    none,
+    single,
+    double,
+    curly,
+    dotted,
+    dashed,
 };
 
 /// One terminal cell. Field-for-field compatible with `core/terminal.zig`'s
@@ -129,6 +142,9 @@ pub const Cell = struct {
     fg: Color = .default,
     bg: Color = .default,
     attrs: Attr = .{},
+    underline_style: Underline = .single,
+    /// Explicit SGR 58 colour. `null` follows the cell's resolved foreground.
+    underline_color: ?Color = null,
 
     pub fn isContinuation(self: Cell) bool {
         return self.width == 0;
@@ -303,6 +319,9 @@ pub const Snapshot = struct {
     /// or otherwise non-contiguous terminal selections render accurately.
     selected: ?[]const bool = null,
     graphemes: ?[]const ?[]const u8 = null,
+    /// DECSCNM reverse-video mode: swap the theme's default foreground and
+    /// background (and default cursor colour) for this frame.
+    reverse_video: bool = false,
 
     pub fn cellAt(self: *const Snapshot, col: u32, row: u32) ?*const Cell {
         if (col >= self.cols or row >= self.rows) return null;
@@ -707,7 +726,7 @@ const CpuSink = struct {
     }
 };
 
-fn drawDecorations(
+fn drawUnderline(
     sink: PaintSink,
     x0: i32,
     x1: i32,
@@ -716,20 +735,95 @@ fn drawDecorations(
     baseline_y: i32,
     m: Metrics,
     rgb: Rgb,
-    underline: bool,
-    strike: bool,
+    style: Underline,
 ) void {
     const cell_h = line_bottom - line_top;
     if (cell_h <= 0 or x1 <= x0) return;
-    if (underline) {
+    const th: i32 = @min(cell_h, @max(1, roundToI32(m.underline_thickness)));
+    const center = clampI32(baseline_y + roundToI32(m.underline_position), line_top, line_bottom);
+    const solid_y = clampI32(center - @divFloor(th, 2), line_top, line_bottom - th);
+
+    switch (style) {
+        .none => {},
+        .single => emitFill(sink, x0, solid_y, x1 - x0, th, rgb),
+        .double => {
+            const gap: i32 = @max(1, th);
+            const total = 2 * th + gap;
+            if (total > cell_h) {
+                emitFill(sink, x0, solid_y, x1 - x0, th, rgb);
+            } else {
+                const top = clampI32(center - @divFloor(total, 2), line_top, line_bottom - total);
+                emitFill(sink, x0, top, x1 - x0, th, rgb);
+                emitFill(sink, x0, top + th + gap, x1 - x0, th, rgb);
+            }
+        },
+        .curly => {
+            // Triangle wave with a global x phase so adjacent cells of the
+            // same underline join without seams. One thin rect per column.
+            const line_th: i32 = @min(cell_h, @max(1, th));
+            const amp: i32 = @min(@max(1, th), @max(0, @divFloor(cell_h - line_th, 2)));
+            const period: i32 = @max(4, th * 4);
+            const half: i32 = @max(1, @divFloor(period, 2));
+            const base = clampI32(solid_y - amp, line_top, line_bottom - (line_th + amp));
+            var x = x0;
+            while (x < x1) : (x += 1) {
+                const phase = @mod(x, period);
+                const dy: i32 = if (phase < half)
+                    @divFloor(phase * amp, half)
+                else
+                    @divFloor((period - phase) * amp, half);
+                emitFill(sink, x, base + dy, 1, line_th, rgb);
+            }
+        },
+        .dotted => {
+            const step: i32 = @max(2, th * 2);
+            const rem = @mod(x0, step);
+            var x = x0 + (if (rem == 0) @as(i32, 0) else step - rem);
+            while (x < x1) : (x += step) {
+                emitFill(sink, x, solid_y, @min(th, x1 - x), th, rgb);
+            }
+        },
+        .dashed => {
+            const dash: i32 = @max(2, th * 2);
+            const gap: i32 = @max(1, th);
+            const period = dash + gap;
+            var start = @divFloor(x0, period) * period;
+            while (start < x1) : (start += period) {
+                const sx = @max(x0, start);
+                const ex = @min(x1, start + dash);
+                if (ex > sx) emitFill(sink, sx, solid_y, ex - sx, th, rgb);
+            }
+        },
+    }
+}
+
+fn drawDecorations(
+    sink: PaintSink,
+    x0: i32,
+    x1: i32,
+    line_top: i32,
+    line_bottom: i32,
+    baseline_y: i32,
+    m: Metrics,
+    fg: Rgb,
+    underline_color: Rgb,
+    underline: Underline,
+    strike: bool,
+    overline: bool,
+) void {
+    const cell_h = line_bottom - line_top;
+    if (cell_h <= 0 or x1 <= x0) return;
+    if (overline) {
         const th: i32 = @min(cell_h, @max(1, roundToI32(m.underline_thickness)));
-        const y = clampI32(baseline_y + roundToI32(m.underline_position) - @divFloor(th, 2), line_top, line_bottom - th);
-        emitFill(sink, x0, y, x1 - x0, th, rgb);
+        emitFill(sink, x0, line_top, x1 - x0, th, fg);
+    }
+    if (underline != .none) {
+        drawUnderline(sink, x0, x1, line_top, line_bottom, baseline_y, m, underline_color, underline);
     }
     if (strike) {
         const th: i32 = @min(cell_h, @max(1, roundToI32(m.strike_thickness)));
         const y = clampI32(baseline_y + roundToI32(m.strike_position) - @divFloor(th, 2), line_top, line_bottom - th);
-        emitFill(sink, x0, y, x1 - x0, th, rgb);
+        emitFill(sink, x0, y, x1 - x0, th, fg);
     }
 }
 
@@ -783,7 +877,19 @@ pub fn paint(
     }
     if (!(m.cell_width > 0 and m.cell_height > 0)) return error.InvalidMetrics;
 
-    const theme = options.theme;
+    // DECSCNM reverse video swaps the theme defaults for the whole frame;
+    // explicit cell colours are left as the program set them. The cursor's
+    // default colour follows the former background so it stays visible.
+    var reversed_theme: Theme = undefined;
+    const theme: *const Theme = if (snapshot.reverse_video) blk: {
+        reversed_theme = options.theme.*;
+        reversed_theme.foreground = options.theme.background;
+        reversed_theme.background = options.theme.foreground;
+        reversed_theme.cursor = options.theme.background;
+        break :blk &reversed_theme;
+    } else options.theme;
+    var effective_options = options;
+    effective_options.theme = theme;
 
     // Pin every atlas page this pass touches so cache misses/evictions never
     // clear texels referenced by glyphs already emitted this frame.
@@ -817,7 +923,7 @@ pub fn paint(
     defer scratch_alloc.free(text_buf);
 
     const block_cursor: ?Cursor = blk: {
-        const cur = options.cursor orelse break :blk null;
+        const cur = effective_options.cursor orelse break :blk null;
         if (!cur.visible or cur.style != .block) break :blk null;
         if (cur.row >= rows or cur.col >= cols) break :blk null;
         break :blk cur;
@@ -839,7 +945,7 @@ pub fn paint(
                 continue;
             }
             const span: u32 = @min(if (cell.width >= 2) @as(u32, 2) else 1, cols - col);
-            const rc = resolveCellColorsEx(cell, theme, row, col, cols, options.selection, block_cursor, selectedInSnapshot(snapshot, row, col));
+            const rc = resolveCellColorsEx(cell, theme, row, col, cols, effective_options.selection, block_cursor, selectedInSnapshot(snapshot, row, col));
             if (!rc.bg.eql(theme.background)) {
                 const x0 = cellLeft(col, m.cell_width);
                 const x1 = cellLeft(col + span, m.cell_width);
@@ -887,14 +993,14 @@ pub fn paint(
                 line_top,
                 line_bottom,
                 baseline_y,
-                options,
+                effective_options,
                 block_cursor,
             );
             col = end_col;
         }
     }
 
-    if (options.cursor) |cur| {
+    if (effective_options.cursor) |cur| {
         drawCursorOverlay(sink, snapshot, m, theme, cur);
     }
 }
@@ -1112,12 +1218,27 @@ fn paintRun(
     for (run_cells) |rc| {
         const cell = snapshot.cells[cellIndex(cols, row, rc.col)];
         if (cell.attrs.hidden) continue;
-        if (!cell.attrs.underline and !cell.attrs.strike) continue;
+        const has_underline = cell.attrs.underline and cell.underline_style != .none;
+        if (!has_underline and !cell.attrs.strike and !cell.attrs.overline) continue;
         const span: u32 = @min(if (rc.width >= 2) @as(u32, 2) else 1, cols - rc.col);
         const x0 = cellLeft(rc.col, m.cell_width);
         const x1 = cellLeft(rc.col + span, m.cell_width);
         const fg = resolveCellColorsEx(cell, theme, row, rc.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, rc.col)).fg;
-        drawDecorations(sink, x0, x1, line_top, line_bottom, baseline_y, m, fg, cell.attrs.underline, cell.attrs.strike);
+        const underline_color = if (cell.underline_color) |uc| theme.resolve(uc, fg) else fg;
+        drawDecorations(
+            sink,
+            x0,
+            x1,
+            line_top,
+            line_bottom,
+            baseline_y,
+            m,
+            fg,
+            underline_color,
+            if (has_underline) cell.underline_style else .none,
+            cell.attrs.strike,
+            cell.attrs.overline,
+        );
     }
 }
 
@@ -1558,6 +1679,79 @@ test "underline and strikethrough are drawn as rectangles on top of glyphs, span
     try testing.expectEqual(ink, frame.getPixel(4, 0).?); // '?' row 0 ".###." -> col 1
     try testing.expectEqual(bgPx(&theme), frame.getPixel(0, 0).?);
     try testing.expectEqual(bgPx(&theme), frame.getPixel(11, 0).?);
+}
+
+test "styled underlines, underline colour, overline and reverse video" {
+    const alloc = testing.allocator;
+    var frame = try Frame.init(alloc, 48, 9);
+    defer frame.deinit(alloc);
+    var atlas = try Atlas.init(alloc, 64, 64);
+    defer atlas.deinit();
+    var font = FallbackFont.init();
+    const theme = Theme.defaultDark();
+    const green = Rgb.fromHex(0x00FF00);
+    const blue = Rgb.fromHex(0x0000FF);
+    const green_x = green.toXrgb();
+    const blue_x = blue.toXrgb();
+
+    var cells: [7]Cell = @splat(.{});
+    // Col 0: dashed explicit-blue underline at y=8 plus green overline at y=0.
+    cells[0] = .{
+        .attrs = .{ .underline = true, .overline = true },
+        .underline_style = .dashed,
+        .underline_color = rgbSpec(blue),
+        .fg = rgbSpec(green),
+    };
+    // Col 1: double green underline at y=6 and y=8.
+    cells[1] = .{ .attrs = .{ .underline = true }, .underline_style = .double, .fg = rgbSpec(green) };
+    // Col 2: dotted green underline at even x within the cell (x=12,14,16).
+    cells[2] = .{ .attrs = .{ .underline = true }, .underline_style = .dotted, .fg = rgbSpec(green) };
+    // Col 3: curly green underline: phases 0,1,3,4,5 at y=7; phase 2 at y=8.
+    cells[3] = .{ .attrs = .{ .underline = true }, .underline_style = .curly, .fg = rgbSpec(green) };
+    var snap: Snapshot = .{ .cells = &cells, .cols = 7, .rows = 1 };
+    try render(&frame, &snap, &font, &atlas, .{ .theme = &theme });
+
+    // Overline spans the full first cell at y=0 in fg green.
+    for (0..6) |x| try testing.expectEqual(green_x, frame.getPixel(@intCast(x), 0).?);
+    // Dashed underline: period 3, dash 2, gap 1 -> x 0,1 on; 2 off; 3,4 on; 5 off.
+    try testing.expectEqual(blue_x, frame.getPixel(0, 8).?);
+    try testing.expectEqual(blue_x, frame.getPixel(1, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(2, 8).?);
+    try testing.expectEqual(blue_x, frame.getPixel(3, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(5, 8).?);
+    // Double underline: lines at y=6 and y=8, gap at y=7.
+    for (0..6) |i| {
+        const x: i32 = 6 + @as(i32, @intCast(i));
+        try testing.expectEqual(green_x, frame.getPixel(x, 6).?);
+        try testing.expectEqual(bgPx(&theme), frame.getPixel(x, 7).?);
+        try testing.expectEqual(green_x, frame.getPixel(x, 8).?);
+    }
+    // Dotted: cells at global x = 12, 14, 16; gaps at 13, 15, 17.
+    try testing.expectEqual(green_x, frame.getPixel(12, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(13, 8).?);
+    try testing.expectEqual(green_x, frame.getPixel(14, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(15, 8).?);
+    try testing.expectEqual(green_x, frame.getPixel(16, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(17, 8).?);
+    // Curly: x=18..23 -> global phase 2 at x=18? x=18 mod 4 = 2 -> y=8;
+    // x=19 mod 4 = 3 -> y=7; x=20 mod 4 = 0 -> y=7; x=21 mod 4 = 1 -> y=7.
+    try testing.expectEqual(green_x, frame.getPixel(18, 8).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(18, 7).?);
+    try testing.expectEqual(green_x, frame.getPixel(19, 7).?);
+    try testing.expectEqual(bgPx(&theme), frame.getPixel(19, 8).?);
+
+    // Reverse video swaps theme defaults: a default cell's background is the
+    // old foreground, and a default-foreground glyph draws in the old background.
+    frame.fill(Rgb.fromHex(0xFF00FF));
+    var rv_cells: [2]Cell = @splat(.{});
+    rv_cells[0] = .{};
+    rv_cells[1] = .{ .codepoint = 'A', .fg = .default, .bg = .default };
+    var rv_snap: Snapshot = .{ .cells = &rv_cells, .cols = 2, .rows = 1, .reverse_video = true };
+    try render(&frame, &rv_snap, &font, &atlas, .{ .theme = &theme });
+    try testing.expectEqual(theme.foreground.toXrgb(), frame.getPixel(0, 4).?);
+    // 'A' row 3 is solid x=6..10; glyph uses new fg = old background.
+    for (0..5) |i| try testing.expectEqual(theme.background.toXrgb(), frame.getPixel(6 + @as(i32, @intCast(i)), 3).?);
+    try testing.expectEqual(theme.foreground.toXrgb(), frame.getPixel(11, 8).?);
 }
 
 test "wide characters and continuation cells: background spans, continuation draws nothing" {

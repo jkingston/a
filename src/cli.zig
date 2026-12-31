@@ -7,6 +7,7 @@ pub const usage_text =
     \\usage: a [options] [-- command [args...]]
     \\  --version              print version
     \\  --help                 show this help
+    \\  --print-terminfo       print the xterm-a terminfo source (for tic -x)
     \\  --backend <drm|headless> override config backend
     \\  --headless            force headless backend
     \\  --dump <path.ppm>     render one frame to a PPM file and exit
@@ -41,6 +42,7 @@ pub const Cli = struct {
     command: []const []const u8 = &.{},
     show_help: bool = false,
     show_version: bool = false,
+    print_terminfo: bool = false,
 };
 
 /// Validate a VT name used for /dev/<name> (tty1 .. tty63).
@@ -67,6 +69,8 @@ pub fn parseCli(args: []const []const u8) !Cli {
             cli.show_help = true;
         } else if (std.mem.eql(u8, arg, "--version")) {
             cli.show_version = true;
+        } else if (std.mem.eql(u8, arg, "--print-terminfo")) {
+            cli.print_terminfo = true;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             cli.backend = .headless;
         } else if (std.mem.eql(u8, arg, "--no-system-fonts")) {

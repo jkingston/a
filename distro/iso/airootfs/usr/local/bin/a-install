@@ -1044,6 +1044,16 @@ configure_chroot() {
 	else
 		printf '%s:%s\n' "$USER_NAME" "$USER_PASSWORD" | arch-chroot "$TARGET" chpasswd
 	fi
+	# Interactive non-login bash shells do not read /etc/profile.d; give the
+	# new user the same OSC 133/7 shell integration in ~/.bashrc.
+	chroot_run bash -c '
+		f=$1/.bashrc
+		[ -f "$f" ] || : > "$f"
+		if ! grep -qF "/usr/share/a/shell/a.bash" "$f"; then
+			printf "\n# a shell integration (OSC 133/7, title)\n[ -r /usr/share/a/shell/a.bash ] && . /usr/share/a/shell/a.bash\n" >> "$f"
+		fi
+		chown "$2" "$f"
+	' _ "/home/$USER_NAME" "$USER_NAME"
 	if [[ -n $ROOT_PASSWORD ]]; then
 		if ((DRY_RUN)); then
 			printf '[dry-run] printf "root:********\\n" | arch-chroot %q chpasswd\n' "$TARGET" >&2
