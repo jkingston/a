@@ -26,7 +26,10 @@ dark = "solarized-dark"
 limit = 2000                     # lines, 0 disables scrollback
 
 [graphics]
-kitty_storage_limit_mb = 4       # 0 disables Kitty graphics images
+# Kitty image storage is decoded RGBA (4 bytes/pixel). 32 MiB fits one 4K
+# frame (~31.6 MiB); 4 MiB rejected even 1366x768. Memory is used only while
+# images are loaded; 0 disables Kitty graphics.
+kitty_storage_limit_mb = 32
 
 [gamma]
 default = 6500.0                 # Kelvin, within [min, max]

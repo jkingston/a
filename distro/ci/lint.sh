@@ -399,6 +399,14 @@ if [[ -f "$DISTRO_DIR/packages/a/tmux.conf" ]] &&
 else
 	fail "default tmux.conf missing xterm-ghostty terminal features or set-clipboard on"
 fi
+if grep -q '^set -g allow-passthrough on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^set -s input-buffer-size 67108864$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'terminal-features.*:kittygraphics' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^kitty_storage_limit_mb = 32$' "$DISTRO_DIR/packages/a/config.toml"; then
+	pass "tmux Kitty image bridge, 3.9 feature and 32 MiB image limit configured"
+else
+	fail "tmux Kitty image bridge or a 32 MiB image limit missing"
+fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)
 shopt -u nullglob

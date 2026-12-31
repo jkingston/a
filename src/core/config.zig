@@ -27,7 +27,7 @@
 //! limit = 2000                        # lines, 0 disables scrollback
 //!
 //! [graphics]
-//! kitty_storage_limit_mb = 4          # 0 disables Kitty images
+//! kitty_storage_limit_mb = 32         # decoded RGBA MiB; fits one 4K image
 //!
 //! [gamma]
 //! default = 6500.0                    # Kelvin, inside [min, max]
@@ -157,10 +157,10 @@ pub const ScrollbackConfig = struct {
 };
 
 pub const GraphicsConfig = struct {
-    /// Kitty graphics protocol in-memory storage limit, in MiB (0 disables
-    /// image storage; 4 MiB covers ordinary terminal image use without
-    /// retaining multi-megabyte images indefinitely).
-    kitty_storage_limit_mb: u64 = 4,
+    /// Kitty graphics protocol in-memory storage limit, in MiB, counted as
+    /// decoded RGBA (4 bytes per pixel). 32 MiB fits one 4K frame (~31.6 MiB);
+    /// memory is used only while images are loaded. 0 disables image storage.
+    kitty_storage_limit_mb: u64 = 32,
 };
 
 pub const GammaConfig = struct {
@@ -869,7 +869,7 @@ pub const default_text =
     \\limit = 2000                    # lines, 0 disables scrollback
     \\
     \\[graphics]
-    \\kitty_storage_limit_mb = 4       # 0 disables Kitty graphics images
+    \\kitty_storage_limit_mb = 32      # decoded RGBA MiB; fits one 4K image (0 disables)
     \\
     \\[gamma]
     \\default = 6500.0                 # Kelvin, within [min, max]
@@ -950,7 +950,7 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqualStrings("solarized-dark", from_text.theme.dark);
     try testing.expectEqual(@as(usize, 2000), from_text.scrollback.limit);
     try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
-    try testing.expectEqual(@as(u64, 4), from_text.graphics.kitty_storage_limit_mb);
+    try testing.expectEqual(@as(u64, 32), from_text.graphics.kitty_storage_limit_mb);
     try testing.expectEqual(@as(f32, 6500.0), from_text.gamma.default);
     try testing.expectEqual(@as(f32, 2500.0), from_text.gamma.min);
     try testing.expectEqual(@as(f32, 10000.0), from_text.gamma.max);
