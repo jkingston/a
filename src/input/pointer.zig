@@ -384,7 +384,9 @@ pub fn saneWheelConfig(cfg: WheelConfig) WheelConfig {
 
 /// Accumulates fractional libinput scroll deltas and emits whole rows.
 pub const ScrollAxis = struct {
-    accumulator: f32 = 0,
+    // f64 plus a small snap tolerance avoids losing a row to decimal
+    // touchpad deltas such as 100 * 0.03 summing just below 3.
+    accumulator: f64 = 0,
     multiplier: f32 = 1.0,
     detents_per_row: f32 = 1.0,
 
@@ -405,12 +407,14 @@ pub const ScrollAxis = struct {
     /// fractional remainder is retained for the next call.
     pub fn addDetents(self: *ScrollAxis, detents: f32) i32 {
         if (!math.isFinite(detents)) return 0;
-        const scaled = detents * self.multiplier / self.detents_per_row;
+        const scaled = @as(f64, detents) * @as(f64, self.multiplier) / @as(f64, self.detents_per_row);
         self.accumulator += scaled;
         if (!math.isFinite(self.accumulator)) {
             self.accumulator = 0;
             return 0;
         }
+        const nearest = @round(self.accumulator);
+        if (@abs(self.accumulator - nearest) <= 1e-4) self.accumulator = nearest;
         const rows_f = math.clamp(@trunc(self.accumulator), -1_000_000.0, 1_000_000.0);
         const rows: i32 = @intFromFloat(rows_f);
         self.accumulator -= rows_f;
@@ -532,6 +536,11 @@ pub const Pointer = struct {
     selection: Selection = .{},
     wheel_v: ScrollAxis = .{},
     wheel_h: ScrollAxis = .{},
+    // Report-mode wheel accumulation is separate from local scrolling:
+    // touchpads emit many fractional deltas and each emitted report is one
+    // full wheel notch for the application (e.g. tmux copy mode).
+    report_wheel_v: ScrollAxis = .{},
+    report_wheel_h: ScrollAxis = .{},
 
     // Internal state.
     pressed_mask: u16 = 0,
@@ -548,6 +557,8 @@ pub const Pointer = struct {
         self.click_count = 0;
         self.wheel_v.reset();
         self.wheel_h.reset();
+        self.report_wheel_v.reset();
+        self.report_wheel_h.reset();
         self.selection.clear();
     }
 
@@ -789,9 +800,9 @@ pub const Pointer = struct {
     // -- Wheel --------------------------------------------------------------
 
     /// Scroll input from libinput, in detents (positive y = wheel down, positive
-    /// x = wheel right). In local mode fractional detents accumulate into whole
-    /// rows using the configured multiplier/fraction; in report mode the
-    /// dominant axis is reported to the app and local accumulators are left
+    /// x = wheel right). Fractional detents accumulate into whole rows/notches
+    /// in both local and report mode; report mode emits one wheel event per
+    /// accumulated detent on the dominant axis and leaves local accumulators
     /// untouched.
     pub fn scroll(self: *Pointer, dx_detents: f32, dy_detents: f32, mods: Modifiers) Action {
         const dx = if (math.isFinite(dx_detents)) dx_detents else 0;
@@ -805,6 +816,14 @@ pub const Pointer = struct {
                 (if (dy > 0) .down else .up)
             else
                 (if (dx > 0) .right else .left);
+            // One whole detent per report. Fractional touchpad events are
+            // accumulated so a single gesture does not flood the application
+            // with full wheel notches.
+            const rows = if (vertical)
+                self.report_wheel_v.addDetents(dy)
+            else
+                self.report_wheel_h.addDetents(dx);
+            if (rows == 0) return .none;
             return .{ .report = self.makeReport(.wheel, null, dir, mods) };
         }
 
@@ -1712,7 +1731,7 @@ test "scroll accumulation: multiplier and fractional detents" {
     try testing.expectEqual(@as(i32, 1), multi.addDetents(0.25));
     try testing.expectEqual(@as(i32, 1), multi.addDetents(0.25));
     try testing.expectEqual(@as(i32, 1), multi.addDetents(0.25));
-    try testing.expectEqual(@as(f32, 0.0), multi.accumulator);
+    try testing.expectEqual(@as(f64, 0.0), multi.accumulator);
 
     // detents_per_row = 2: every two notches produce one row.
     var slow = ScrollAxis.init(.{ .multiplier = 1.0, .detents_per_row = 2.0 });
@@ -1721,8 +1740,8 @@ test "scroll accumulation: multiplier and fractional detents" {
     try testing.expectEqual(@as(i32, 0), slow.addDetents(0.5));
     try testing.expectEqual(@as(i32, 1), slow.addDetents(1.5));
 
-    // Fractional detents accumulate without drift (binary fractions are exact
-    // in f32): 0.5 + 0.25 + 0.125 + 0.125 = 1 row.
+    // Fractional detents accumulate without drift (binary fractions are exact):
+    // 0.5 + 0.25 + 0.125 + 0.125 = 1 row.
     var fine = ScrollAxis.init(.{ .multiplier = 1.0, .detents_per_row = 1.0 });
     var total: i32 = 0;
     total += fine.addDetents(0.5);
@@ -1731,6 +1750,22 @@ test "scroll accumulation: multiplier and fractional detents" {
     try testing.expectEqual(@as(i32, 0), total);
     total += fine.addDetents(0.125);
     try testing.expectEqual(@as(i32, 1), total);
+
+    // Decimal f32 deltas that sum just below an integer still emit the row:
+    // 100 * 0.03 = 3 rows and 50 * 0.01 * 2 = 1 row.
+    var decimal = ScrollAxis.init(.{ .multiplier = 1.0, .detents_per_row = 1.0 });
+    total = 0;
+    var i: usize = 0;
+    while (i < 100) : (i += 1) total += decimal.addDetents(0.03);
+    try testing.expectEqual(@as(i32, 3), total);
+    try testing.expectEqual(@as(f64, 0.0), decimal.accumulator);
+
+    var decimal_fast = ScrollAxis.init(.{ .multiplier = 2.0, .detents_per_row = 1.0 });
+    total = 0;
+    i = 0;
+    while (i < 50) : (i += 1) total += decimal_fast.addDetents(0.01);
+    try testing.expectEqual(@as(i32, 1), total);
+    try testing.expectEqual(@as(f64, 0.0), decimal_fast.accumulator);
 
     // Multiplier 1.5 with 4 notches = 6 rows.
     var fast = ScrollAxis.init(.{ .multiplier = 1.5, .detents_per_row = 1.0 });
@@ -1861,6 +1896,63 @@ test "wheel report routing vs local selection and shift override" {
     try testing.expect(p.scroll(0, 1, .{}) == .report);
     p.mouse_mode = .motion;
     try testing.expect(p.scroll(0, 1, .{}) == .report);
+}
+
+test "wheel report mode accumulates fractional touchpad detents" {
+    var p = Pointer.init(.{ .width = 800, .height = 480, .cell_width = 8, .cell_height = 16 });
+    p.mouse_mode = .drag;
+
+    // 20 touchpad events of 0.05 detent make one physical detent and thus one
+    // SGR wheel report, not 20 notches.
+    var reports: usize = 0;
+    var up_reports: usize = 0;
+    var i: usize = 0;
+    while (i < 20) : (i += 1) {
+        const action = p.scroll(0, 0.05, .{});
+        if (action == .report) {
+            reports += 1;
+            try testing.expectEqual(WheelDir.down, action.report.wheel.?);
+        } else {
+            try testing.expect(action == .none);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), reports);
+    try testing.expectEqual(@as(f64, 0.0), p.report_wheel_v.accumulator);
+    try testing.expectEqual(@as(f64, 0.0), p.wheel_v.accumulator);
+
+    // Reverse direction cancels fractional accumulation rather than emitting.
+    i = 0;
+    while (i < 19) : (i += 1) try testing.expect(p.scroll(0, 0.05, .{}) == .none);
+    try testing.expect(p.scroll(0, -0.05, .{}) == .none);
+    try testing.expectEqual(@as(usize, 0), up_reports);
+    // 19 positive - 1 negative = 18 net; two more positive reach one detent.
+    i = 0;
+    while (i < 2) : (i += 1) {
+        const action = p.scroll(0, 0.05, .{});
+        if (action == .report) {
+            up_reports += 1;
+            try testing.expectEqual(WheelDir.down, action.report.wheel.?);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), up_reports);
+
+    // Horizontal touchpad deltas accumulate on the horizontal axis.
+    var horizontal_reports: usize = 0;
+    i = 0;
+    while (i < 20) : (i += 1) {
+        const action = p.scroll(0.05, 0, .{});
+        if (action == .report) {
+            horizontal_reports += 1;
+            try testing.expectEqual(WheelDir.right, action.report.wheel.?);
+        }
+    }
+    try testing.expectEqual(@as(usize, 1), horizontal_reports);
+
+    // Reset drops fractional report-delta state (VT switch/suspend).
+    try testing.expect(p.scroll(0, 0.05, .{}) == .none);
+    p.resetTransient();
+    try testing.expectEqual(@as(f64, 0.0), p.report_wheel_v.accumulator);
+    try testing.expect(p.scroll(0, 0.05, .{}) == .none);
 }
 
 test "selection is cleared and replaced by a new local press" {

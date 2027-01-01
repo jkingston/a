@@ -16,17 +16,23 @@ set -g status-justify left
 set -g status-style "fg={{fg}},bg={{surface}}"
 set -g status-left-length 32
 set -g status-right-length 96
-set -g status-left "#[fg={{bg}},bg={{accent}},bold] #S #[fg={{accent}},bg={{surface}},nobold] "
+# Status mouse ranges (tmux 3.8: 0..4 used, 5/6 spare, 7..9 tmux pane
+# controls). a-laptop-status emits control|0..2 for Wi-Fi/battery/power; the
+# session name is control|4 and the clock is control|3. Everything else stays
+# in range=left / range=right, handled by the bindings in tmux.conf.
+set -g status-left "#[fg={{bg}},bg={{accent}},bold]#[range=control|4] #S #[range=left]#[fg={{accent}},bg={{surface}},nobold] "
 set -g status-left-style "fg={{bg}},bg={{accent}}"
-set -g status-right "#[fg={{muted}},bg={{surface}}] #(a-laptop-status --tmux --base '{{muted}}' --accent '{{accent}}' --ok '{{semantic.success}}' --warn '{{semantic.warning}}' --err '{{semantic.error}}' --info '{{semantic.info}}') │ %H:%M "
+set -g status-right "#[fg={{muted}},bg={{surface}}] #(a-laptop-status --tmux --base '{{muted}}' --accent '{{accent}}' --ok '{{semantic.success}}' --warn '{{semantic.warning}}' --err '{{semantic.error}}' --info '{{semantic.info}}') │ #[range=control|3]%H:%M#[range=right] "
 set -g status-right-style "fg={{muted}},bg={{surface}}"
 
 # --- windows ----------------------------------------------------------------
 set -g window-status-separator ""
 set -g window-status-style "fg={{muted}},bg={{surface}}"
-set -g window-status-format " #I:#W "
+# Pending bells show a badge on background window labels; selecting/clicking
+# the window clears window_bell_flag. The bell style paints the whole label.
+set -g window-status-format " #I:#W#{?window_bell_flag, 󰂚,} "
 set -g window-status-current-style "fg={{bg}},bg={{accent}},bold"
-set -g window-status-current-format " #I:#W "
+set -g window-status-current-format " #I:#W#{?window_bell_flag, 󰂚,} "
 set -g window-status-last-style "fg={{fg}},bg={{surface}}"
 set -g window-status-activity-style "fg={{semantic.warning}},bg={{surface}}"
 set -g window-status-bell-style "fg={{bg}},bg={{semantic.error}}"

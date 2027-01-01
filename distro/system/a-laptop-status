@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# a-laptop-status: compact one-line status for the tmux right side.
+# a-laptop-status: compact one-line status for the tmux right side, plus
+# detail / picker views for clicks on those status segments.
 #
 # Shows a Wi-Fi icon, a battery icon + percentage, and an icon-only power
 # mode when it is not the default balanced mode. Hidden modules disappear:
@@ -7,10 +8,17 @@
 # mode icon. Intended to be called from tmux status-right as
 # `#(a-laptop-status --tmux ...)`; a-appearance supplies the active theme's
 # colors. Without --tmux the output is plain UTF-8.
+#
+# With --tmux each present module is wrapped in a tmux mouse range so the
+# status click bindings can tell Wi-Fi (control|0), battery (control|1) and
+# power mode (control|2) apart. Absent modules emit no range at all; the
+# separators and the surrounding status-right keep range=right.
 
 set -u
 
 TMUX=0
+DETAILS=
+PICK=
 BASE=default
 ACCENT=blue
 OK=green
@@ -26,13 +34,18 @@ POWERPROFILES=${A_STATUS_POWERPROFILES:-}
 usage() {
 	cat <<'EOF'
 Usage: a-laptop-status [options]
+       a-laptop-status --details battery|power
+       a-laptop-status --pick power
 
 Prints the laptop status segments for tmux status-right: Wi-Fi icon, battery
 icon and percentage, and an icon-only non-balanced power mode. Missing data
 is omitted. No clock is included (tmux appends it as a native format).
 
 Options:
-  --tmux             emit tmux #[fg=...] markup
+  --tmux             emit tmux #[fg=...] markup and mouse ranges
+                     (Wi-Fi control|0, battery control|1, power mode control|2)
+  --details WHAT     print a human-readable battery or power view (for popups)
+  --pick power       interactive power-mode picker (press 1-3, q/Esc quits)
   --base COLOR       tmux color for separators/reset (default: default)
   --accent COLOR     Wi-Fi color (default: blue)
   --ok COLOR         healthy battery / power-saver color (default: green)
@@ -69,6 +82,24 @@ while (($#)); do
 		;;
 	--tmux)
 		TMUX=1
+		shift
+		;;
+	--details)
+		(($# >= 2)) || die "$1 requires battery or power"
+		DETAILS=$2
+		shift 2
+		;;
+	--details=*)
+		DETAILS=${1#*=}
+		shift
+		;;
+	--pick)
+		(($# >= 2)) || die "$1 requires power"
+		PICK=$2
+		shift 2
+		;;
+	--pick=*)
+		PICK=${1#*=}
 		shift
 		;;
 	--base | --accent | --ok | --warn | --err | --info)
@@ -118,15 +149,31 @@ for _color in "$BASE" "$ACCENT" "$OK" "$WARN" "$ERR" "$INFO"; do
 done
 unset _color
 
+case $DETAILS in
+'' | battery | power) ;;
+*) die "invalid --details value '$DETAILS' (use battery or power)" ;;
+esac
+case $PICK in
+'' | power) ;;
+*) die "invalid --pick value '$PICK' (use power)" ;;
+esac
+
+# style COLOR TEXT [CONTROL_RANGE]
+# In --tmux mode the reset stays inside the status-right's implicit range=right
+# so separators (and any absent module's slot) fall back to MouseUp1StatusRight.
 style() {
-	local color=$1 text=$2 reset
+	local color=$1 text=$2 range=${3:-} reset
 	if ((TMUX)); then
 		if [[ $BASE == default ]]; then
 			reset='#[default]'
 		else
 			reset="#[fg=$BASE]"
 		fi
-		printf '#[fg=%s]%s%s' "$color" "$text" "$reset"
+		if [[ -n $range ]]; then
+			printf '#[range=control|%s]#[fg=%s]%s%s#[range=right]' "$range" "$color" "$text" "$reset"
+		else
+			printf '#[fg=%s]%s%s#[range=right]' "$color" "$text" "$reset"
+		fi
 	else
 		printf '%s' "$text"
 	fi
@@ -208,9 +255,11 @@ read_wifi
 # legacy ACPI sysfs. Fall back to tlpctl (tlp-pd), powerprofilesctl, or
 # tlp-stat -m. Default `a` installs carry TLP, not power-profiles-daemon.
 profile=
+profile_source=
 read_profile() {
 	if [[ -n ${A_STATUS_PROFILE:-} ]]; then
 		profile=$A_STATUS_PROFILE
+		profile_source=override
 		return
 	fi
 	local f val first='' count=0 multi=0
@@ -227,28 +276,38 @@ read_profile() {
 	done
 	if ((multi)); then
 		profile=custom
+		profile_source=platform_profile
 	elif ((count > 0)); then
 		profile=$first
+		profile_source=platform_profile
 	fi
 	if [[ -z $profile && -r $PLATFORM_PROFILE ]]; then
 		profile=$(cat "$PLATFORM_PROFILE" 2>/dev/null || true)
+		[[ -n $profile ]] && profile_source=acpi_platform_profile
 	fi
 	local bin
 	if [[ -z $profile ]] && bin=$(command -v tlpctl 2>/dev/null); then
 		profile=$("$bin" get 2>/dev/null || true)
+		[[ -n $profile ]] && profile_source=tlpctl
 	fi
 	if [[ -z $profile ]]; then
 		bin=$POWERPROFILES
 		if [[ -z $bin ]] && command -v powerprofilesctl >/dev/null 2>&1; then
 			bin=$(command -v powerprofilesctl)
 		fi
-		[[ -n $bin ]] && profile=$("$bin" get 2>/dev/null || true)
+		if [[ -n $bin ]]; then
+			profile=$("$bin" get 2>/dev/null || true)
+			[[ -n $profile ]] && profile_source=powerprofilesctl
+		fi
 	fi
 	if [[ -z $profile ]] && command -v tlp-stat >/dev/null 2>&1; then
 		val=$(tlp-stat -m 2>/dev/null | head -n 1 || true)
 		val=${val%%/*}
 		case $val in
-		performance | balanced | power-saver | low-power | cool | quiet) profile=$val ;;
+		performance | balanced | power-saver | low-power | cool | quiet)
+			profile=$val
+			profile_source=tlp-stat
+			;;
 		esac
 	fi
 	case $profile in
@@ -259,6 +318,280 @@ read_profile() {
 }
 
 read_profile
+
+# --- detail and picker views -----------------------------------------------
+has() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+read_attr() {
+	[[ -r $1 ]] || return 0
+	local v
+	v=$(cat "$1" 2>/dev/null || true)
+	v=${v//$'\r'/}
+	v=${v//$'\n'/}
+	printf '%s' "$v"
+}
+
+# scaled RAW DIVISOR PRECISION: integer RAW / DIVISOR with PRECISION decimals.
+scaled() {
+	[[ ${1:-} =~ ^-?[0-9]+$ ]] || return 1
+	awk -v v="$1" -v d="$2" -v p="$3" 'BEGIN { printf "%.*f", p, v / d }'
+}
+
+ac_summary() {
+	local dir type online found=0 any_online=0 parts=()
+	for dir in "$SYSFS"/*; do
+		[[ -d $dir ]] || continue
+		type=$(read_attr "$dir/type")
+		case $type in Mains | USB | USB_C) ;; *) continue ;; esac
+		online=$(read_attr "$dir/online")
+		[[ -n $online ]] || continue
+		found=1
+		parts+=("${dir##*/}=$online")
+		[[ $online == 1 ]] && any_online=1
+	done
+	if ((found == 0)); then
+		printf 'not reported'
+	elif ((any_online)); then
+		printf 'online (%s)' "${parts[*]}"
+	else
+		printf 'offline (%s)' "${parts[*]}"
+	fi
+}
+
+battery_one() {
+	local name=$1 dir=$2 status cap line
+	local e_now e_full e_design c_now c_full c_design
+	local pn cn cv v pwr start end behaviour cycles model
+
+	status=$(read_attr "$dir/status")
+	cap=$(read_attr "$dir/capacity")
+	printf '\n%s (%s)\n' "$name" "${status:-unknown state}"
+	if [[ $cap =~ ^[0-9]+$ ]]; then
+		printf '  Charge       %s%%\n' "$cap"
+	else
+		printf '  Charge       unknown\n'
+	fi
+
+	e_now=$(read_attr "$dir/energy_now")
+	e_full=$(read_attr "$dir/energy_full")
+	e_design=$(read_attr "$dir/energy_full_design")
+	c_now=$(read_attr "$dir/charge_now")
+	c_full=$(read_attr "$dir/charge_full")
+	c_design=$(read_attr "$dir/charge_full_design")
+
+	if [[ $e_full =~ ^[0-9]+$ ]]; then
+		line='  Energy       '
+		if [[ $e_now =~ ^[0-9]+$ ]]; then
+			line+="$(scaled "$e_now" 1000000 1) Wh / "
+		fi
+		line+="$(scaled "$e_full" 1000000 1) Wh"
+		if [[ $e_design =~ ^[0-9]+$ ]] && ((e_design > 0)); then
+			line+=" (design $(scaled "$e_design" 1000000 1) Wh, health $(((e_full * 100 + e_design / 2) / e_design))%)"
+		fi
+		printf '%s\n' "$line"
+	fi
+	if [[ $c_full =~ ^[0-9]+$ ]]; then
+		line='  Capacity     '
+		if [[ $c_now =~ ^[0-9]+$ ]]; then
+			line+="$(scaled "$c_now" 1000000 2) Ah / "
+		fi
+		line+="$(scaled "$c_full" 1000000 2) Ah"
+		if [[ $c_design =~ ^[0-9]+$ ]] && ((c_design > 0)); then
+			line+=" (design $(scaled "$c_design" 1000000 2) Ah, health $(((c_full * 100 + c_design / 2) / c_design))%)"
+		fi
+		printf '%s\n' "$line"
+	elif [[ ! $e_full =~ ^[0-9]+$ && -z ${A_STATUS_BATTERY:-} ]]; then
+		printf '  Energy       no energy_* or charge_* attributes\n'
+	fi
+
+	pn=$(read_attr "$dir/power_now")
+	cn=$(read_attr "$dir/current_now")
+	cv=$(read_attr "$dir/voltage_now")
+	pwr=
+	if [[ $pn =~ ^-?[0-9]+$ ]]; then
+		pwr="$(scaled "${pn#-}" 1000000 1) W"
+	elif [[ $cn =~ ^-?[0-9]+$ && $cv =~ ^-?[0-9]+$ ]]; then
+		pwr="$(awk -v i="${cn#-}" -v v="${cv#-}" 'BEGIN { printf "%.1f", i * v / 1000000000000 }') W"
+	fi
+	[[ -n $pwr ]] && printf '  Power        %s\n' "$pwr"
+
+	v=$(read_attr "$dir/voltage_now")
+	if [[ $v =~ ^-?[0-9]+$ ]]; then
+		printf '  Voltage      %s V\n' "$(scaled "$v" 1000000 2)"
+	fi
+
+	cycles=$(read_attr "$dir/cycle_count")
+	[[ $cycles =~ ^[0-9]+$ ]] && printf '  Cycles       %s\n' "$cycles"
+
+	start=$(read_attr "$dir/charge_control_start_threshold")
+	end=$(read_attr "$dir/charge_control_end_threshold")
+	behaviour=$(read_attr "$dir/charge_behaviour")
+	line=
+	if [[ $end =~ ^[0-9]+$ ]]; then
+		line="charge limit ${end}%"
+		[[ $start =~ ^[0-9]+$ ]] && line="charge limit ${start}–${end}%"
+	fi
+	if [[ -n $behaviour ]]; then
+		line+="${line:+; }behaviour $behaviour"
+	fi
+	[[ -n $line ]] && printf '  Care         %s\n' "$line"
+
+	model=$(read_attr "$dir/model_name")
+	[[ -n $model ]] && printf '  Model        %s\n' "$model"
+}
+
+battery_details() {
+	local dir type name count=0
+
+	printf 'Battery\n'
+	for dir in "$SYSFS"/*; do
+		[[ -d $dir ]] || continue
+		type=$(read_attr "$dir/type")
+		if [[ $type == Battery ]]; then
+			count=$((count + 1))
+			name=${dir##*/}
+			battery_one "$name" "$dir"
+		fi
+	done
+	if ((count == 0)); then
+		printf '\n  No battery found in %s\n' "$SYSFS"
+		if [[ -n ${A_STATUS_BATTERY:-} ]]; then
+			printf '  A_STATUS_BATTERY=%s%% (override)\n' "$A_STATUS_BATTERY"
+		fi
+	fi
+	printf '\nAdapter        %s\n' "$(ac_summary)"
+	printf '\nRead from sysfs (%s); no upower or root needed.\n' "$SYSFS"
+}
+
+tlp_stat_mode() {
+	has tlp-stat || return 0
+	local out val
+	out=$(tlp-stat -m 2>/dev/null | head -n 1 || true)
+	val=${out%%/*}
+	case $val in
+	performance | balanced | power-saver | low-power | cool | quiet) printf '%s' "$val" ;;
+	esac
+}
+
+power_details() {
+	local tlp_mode switchers=()
+
+	tlp_mode=$(tlp_stat_mode)
+	printf 'Power mode\n'
+	printf '  Current      %s\n' "${profile:-unknown}"
+	printf '  Source       %s\n' "${profile_source:-none}"
+	printf '  Adapter      %s\n' "$(ac_summary)"
+	if [[ -n $tlp_mode ]]; then
+		printf '  TLP mode     %s\n' "$tlp_mode"
+	fi
+
+	has tlpctl && switchers+=("tlpctl (tlp-pd)")
+	has powerprofilesctl && switchers+=("powerprofilesctl")
+	has tlp && switchers+=("tlp via sudo")
+	if ((${#switchers[@]} > 0)); then
+		printf '  Switchers    %s\n' "${switchers[*]}"
+	else
+		printf '  Switchers    none\n'
+	fi
+
+	printf '\nProfiles\n'
+	printf '  performance  maximum performance (TLP default on AC)\n'
+	printf '  balanced     everyday use (TLP default on battery)\n'
+	printf '  power-saver  maximum battery runtime\n'
+
+	printf '\nHow to switch\n'
+	if has tlpctl; then
+		printf '  tlpctl set performance|balanced|power-saver   (no root; needs tlp-pd)\n'
+	elif has powerprofilesctl; then
+		printf '  powerprofilesctl set performance|balanced|power-saver\n'
+	elif has tlp; then
+		printf '  sudo tlp performance|balanced|power-saver     (asks for your password)\n'
+		printf '  Only TLP is installed (no tlp-pd/tlpctl); the picker uses this.\n'
+	else
+		printf '  No power profile switcher is installed (TLP missing).\n'
+	fi
+	printf '\nRun "a-laptop-status --pick power" for the interactive picker.\n'
+}
+
+switch_profile() {
+	local target=$1 out
+	if has tlpctl; then
+		if out=$(tlpctl set "$target" 2>&1); then
+			printf 'Switched to %s via tlpctl (tlp-pd).\n' "$target"
+			return 0
+		fi
+		printf 'tlpctl: %s\n' "${out:-failed}"
+	fi
+	if has powerprofilesctl; then
+		if out=$(powerprofilesctl set "$target" 2>&1); then
+			printf 'Switched to %s via powerprofilesctl.\n' "$target"
+			return 0
+		fi
+		printf 'powerprofilesctl: %s\n' "${out:-failed}"
+	fi
+	if has tlp; then
+		if has sudo; then
+			printf 'Running: sudo tlp %s\n' "$target"
+			if sudo tlp "$target"; then
+				printf 'Applied %s via TLP.\n' "$target"
+				return 0
+			fi
+			printf 'sudo tlp %s failed.\n' "$target"
+			return 1
+		fi
+		printf 'TLP is installed but sudo is missing; as root run: tlp %s\n' "$target"
+		return 1
+	fi
+	printf 'Cannot switch to %s: no TLP switcher available.\n' "$target"
+	return 1
+}
+
+power_pick() {
+	local key target
+	while :; do
+		printf 'Power mode\n'
+		printf '  Current      %s%s\n' "${profile:-unknown}" "${profile_source:+ ($profile_source)}"
+		printf '  Adapter      %s\n\n' "$(ac_summary)"
+		printf '  1  performance\n'
+		printf '  2  balanced\n'
+		printf '  3  power-saver\n\n'
+		printf 'Press 1-3 to switch, q to close: '
+		IFS= read -rsn1 key || {
+			printf '\n'
+			return 0
+		}
+		printf '\n\n'
+		case $key in
+		q | Q | $'\033') return 0 ;;
+		1) target=performance ;;
+		2) target=balanced ;;
+		3) target=power-saver ;;
+		*)
+			printf 'Unknown choice. Press 1-3, or q to close.\n\n'
+			continue
+			;;
+		esac
+		switch_profile "$target"
+		printf '\nPress any key to close.'
+		IFS= read -rsn1 _ || true
+		printf '\n'
+		return 0
+	done
+}
+
+if [[ -n $DETAILS ]]; then
+	case $DETAILS in
+	battery) battery_details ;;
+	power) power_details ;;
+	esac
+	exit 0
+fi
+if [[ -n $PICK ]]; then
+	power_pick
+	exit 0
+fi
 
 # --- formatting ------------------------------------------------------------
 battery_color() {
@@ -299,7 +632,7 @@ wifi_segment() {
 	if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
 		glyph='󰤯'
 	fi
-	style "$ACCENT" "$glyph"
+	style "$ACCENT" "$glyph" 0
 }
 
 battery_segment() {
@@ -307,7 +640,7 @@ battery_segment() {
 	local color glyph
 	color=$(battery_color "$battery_cap" "${battery_status:-}")
 	glyph=$(battery_glyph "$battery_cap" "${battery_status:-}")
-	style "$color" "$glyph $battery_cap%"
+	style "$color" "$glyph $battery_cap%" 1
 }
 
 profile_segment() {
@@ -327,7 +660,7 @@ profile_segment() {
 		glyph='󰊚'
 		;;
 	esac
-	style "$color" "$glyph"
+	style "$color" "$glyph" 2
 }
 
 segments=()

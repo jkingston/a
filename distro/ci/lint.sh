@@ -33,7 +33,6 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-volume
 	"$DISTRO_DIR"/system/a-media
 	"$DISTRO_DIR"/system/a-laptop-status
-	"$DISTRO_DIR"/system/a-update
 	"$DISTRO_DIR"/system/a-doctor
 	"$DISTRO_DIR"/packages/*/*.install
 	"$DISTRO_DIR"/packages/a/shell/a.bash
@@ -61,7 +60,6 @@ required_integration_files=(
 	packages/a-base/a-base.install
 	packages/a-themes/PKGBUILD
 	packages/a-meta/PKGBUILD
-	system/a-update
 	system/a-doctor
 	system/a-media
 	system/a-laptop-status
@@ -407,6 +405,52 @@ if grep -q '^set -g allow-passthrough on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
 else
 	fail "tmux Kitty image bridge or a 32 MiB image limit missing"
 fi
+if grep -q '^set -g mouse on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^set -g monitor-bell on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^set -g bell-action any$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^set -g visual-bell on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'window_bell_flag' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'window_bell_flag' "$DISTRO_DIR/themes/templates/tmux/a-theme.conf.tmpl" &&
+	grep -q 'MouseUp1Control0' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'MouseUp1Control4' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'MouseUp1StatusRight' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'range=control|4' "$DISTRO_DIR/themes/templates/tmux/a-theme.conf.tmpl" &&
+	grep -q 'range=control|3' "$DISTRO_DIR/themes/templates/tmux/a-theme.conf.tmpl" &&
+	grep -q -- '--details' "$DISTRO_DIR/system/a-laptop-status" &&
+	grep -q -- '--pick' "$DISTRO_DIR/system/a-laptop-status"; then
+	pass "tmux mouse, bells, status click ranges and helper detail/picker views configured"
+else
+	fail "tmux mouse/bell/status click configuration or helper views missing"
+fi
+if ! grep -qE '^bind(-key)? [GB]([[:space:]]|$)' "$DISTRO_DIR/packages/a/tmux.conf"; then
+	pass "default tmux.conf adds no extra key bindings"
+else
+	fail "default tmux.conf should not add extra key bindings"
+fi
+# OpenSSH plumbing: must be in a-install's plan, the ISO closure and a-meta.
+if grep -qE '^[[:space:]]*local -a required_pkgs=\(.*[[:space:]]openssh([[:space:]]|\))' \
+	"$ISO_DIR/airootfs/usr/local/bin/a-install"; then
+	pass "a-install required_pkgs includes openssh"
+else
+	fail "a-install required_pkgs lacks openssh"
+fi
+if grep -qE '^[[:space:]]*openssh[[:space:]]*$' \
+	< <(sed -n '/^CLOSURE_REQUIRED=(/,/^)/p' "$SCRIPT_DIR/build-iso.sh"); then
+	pass "build-iso.sh CLOSURE_REQUIRED includes openssh"
+else
+	fail "build-iso.sh CLOSURE_REQUIRED lacks openssh"
+fi
+if grep -qE "^[[:space:]]*'openssh'[[:space:]]*$" \
+	< <(sed -n '/^depends=(/,/^)/p' "$DISTRO_DIR/packages/a-meta/PKGBUILD"); then
+	pass "a-meta depends includes openssh"
+else
+	fail "a-meta depends lacks openssh"
+fi
+if [[ ! -e "$DISTRO_DIR/system/a-update" && ! -e "$SCRIPT_DIR/test-a-update.sh" ]]; then
+	pass "custom a-update wrapper and tests removed (vanilla pacman)"
+else
+	fail "custom a-update wrapper or tests still present"
+fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)
 shopt -u nullglob
@@ -414,6 +458,11 @@ if ((${#presets[@]} > 0)) && grep -qsE '^[[:space:]]*enable[[:space:]]+a@tty1\.s
 	pass "systemd preset enables a@tty1.service"
 else
 	fail "no systemd preset enables a@tty1.service"
+fi
+if ((${#presets[@]} > 0)) && grep -qsE '^[[:space:]]*disable[[:space:]]+sshd\.service([[:space:]]|$)' "${presets[@]}"; then
+	pass "systemd preset keeps sshd.service disabled"
+else
+	fail "no systemd preset explicitly disables sshd.service"
 fi
 
 # --- a-appearance compile/tests (when a compatible Zig is available) ----------------
@@ -496,10 +545,10 @@ else
 fi
 
 # --- script self-tests -------------------------------------------------------------
-for test_name in test-a-update.sh test-publish-github.sh test-system-helpers.sh test-shell-integration.sh; do
+for test_name in test-publish-github.sh test-system-helpers.sh test-shell-integration.sh; do
 	test_path="$SCRIPT_DIR/$test_name"
 	if [[ ! -f $test_path ]]; then
-		if [[ $test_name == test-a-update.sh || $test_name == test-system-helpers.sh ]]; then
+		if [[ $test_name == test-system-helpers.sh ]]; then
 			skip "$test_name not present"
 		else
 			fail "missing test script $test_name"

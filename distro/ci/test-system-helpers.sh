@@ -210,12 +210,73 @@ rm -f "$TMP/status-class/platform-profile-0/profile"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:72' A_STATUS_PROFILE=balanced \
 	"$SYS/a-laptop-status")
 assert_eq "$out" "󰖩  󰂁 78%" "a-laptop-status reads battery sysfs"
-# Explicit tmux colors (as passed by the generated theme fragment).
+# Explicit tmux colors (as passed by the generated theme fragment): each
+# present segment carries its click range and resets to range=right.
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	A_STATUS_PLATFORM_PROFILE=/nonexistent "$SYS/a-laptop-status" --tmux \
 	--base '#93a1a1' --accent '#4fa8e0' --ok '#b6c94a' --warn '#e0b23a' \
 	--err '#ff7268' --info '#59b7ea')
-assert_eq "$out" '#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]' "a-laptop-status --tmux wraps colored battery and resets to base"
+assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
+	"a-laptop-status --tmux wraps colored battery in control|1 and resets to range=right"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:72' A_STATUS_PROFILE=power-saver \
+	"$SYS/a-laptop-status" --tmux --base '#93a1a1' --accent '#4fa8e0' \
+	--ok '#b6c94a' --warn '#e0b23a' --err '#ff7268' --info '#59b7ea')
+assert_eq "$out" '#[range=control|0]#[fg=#4fa8e0]󰖩#[fg=#93a1a1]#[range=right] · #[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right] · #[range=control|2]#[fg=#b6c94a]󰌪#[fg=#93a1a1]#[range=right]' \
+	"a-laptop-status --tmux emits control|0..2 for Wi-Fi, battery and power mode"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status" --tmux)
+assert_eq "$out" "" "a-laptop-status --tmux emits no ranges when all modules are hidden"
+
+# Detail views and power picker used by status click popups.
+mkdir -p "$TMP/status-detail-sys/BAT0" "$TMP/status-detail-sys/AC"
+printf 'Battery\n' >"$TMP/status-detail-sys/BAT0/type"
+printf 'Discharging\n' >"$TMP/status-detail-sys/BAT0/status"
+printf '67\n' >"$TMP/status-detail-sys/BAT0/capacity"
+printf '48200000\n' >"$TMP/status-detail-sys/BAT0/energy_now"
+printf '72000000\n' >"$TMP/status-detail-sys/BAT0/energy_full"
+printf '79000000\n' >"$TMP/status-detail-sys/BAT0/energy_full_design"
+printf '7100000\n' >"$TMP/status-detail-sys/BAT0/power_now"
+printf '123\n' >"$TMP/status-detail-sys/BAT0/cycle_count"
+printf '80\n' >"$TMP/status-detail-sys/BAT0/charge_control_end_threshold"
+printf 'TestCell\n' >"$TMP/status-detail-sys/BAT0/model_name"
+printf 'Mains\n' >"$TMP/status-detail-sys/AC/type"
+printf '1\n' >"$TMP/status-detail-sys/AC/online"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-detail-sys" \
+	"$SYS/a-laptop-status" --details battery)
+assert_contains "$out" "BAT0 (Discharging)" "a-laptop-status --details battery shows battery state"
+assert_contains "$out" "Charge       67%" "a-laptop-status --details battery shows charge"
+assert_contains "$out" "Energy       48.2 Wh / 72.0 Wh (design 79.0 Wh, health 91%)" \
+	"a-laptop-status --details battery shows energy and health"
+assert_contains "$out" "Power        7.1 W" "a-laptop-status --details battery shows power"
+assert_contains "$out" "Cycles       123" "a-laptop-status --details battery shows cycle count"
+assert_contains "$out" "Care         charge limit 80%" "a-laptop-status --details battery shows charge limit"
+assert_contains "$out" "Adapter        online (AC=1)" "a-laptop-status --details battery shows adapter state"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	"$SYS/a-laptop-status" --details battery)
+assert_contains "$out" "No battery found" "a-laptop-status --details battery handles desktops"
+out=$(env -i "${status_env[@]}" A_STATUS_PROFILE=balanced \
+	"$SYS/a-laptop-status" --details power)
+assert_contains "$out" "Current      balanced" "a-laptop-status --details power shows current mode"
+assert_contains "$out" "Source       override" "a-laptop-status --details power shows detection source"
+assert_contains "$out" "Profiles" "a-laptop-status --details power lists profiles"
+out=$(printf 'q' | env -i "${status_env[@]}" "$SYS/a-laptop-status" --pick power)
+assert_contains "$out" "Press 1-3 to switch" "a-laptop-status --pick power draws picker and quits on q"
+cat >"$TMP/status-bin/tlpctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${TLPCTL_LOG:?}"
+exit 0
+EOF
+chmod +x "$TMP/status-bin/tlpctl"
+out=$(printf '3' | env -i "${status_env[@]}" TLPCTL_LOG="$TMP/tlpctl.log" \
+	"$SYS/a-laptop-status" --pick power)
+assert_contains "$out" "Switched to power-saver via tlpctl" \
+	"a-laptop-status --pick power switches through tlpctl"
+assert_eq "$(cat "$TMP/tlpctl.log")" "set power-saver" "a-laptop-status --pick power passes target to tlpctl"
+if env -i "${status_env[@]}" "$SYS/a-laptop-status" --details bogus >/dev/null 2>"$TMP/err"; then
+	fail "a-laptop-status rejects invalid --details value"
+else
+	assert_contains "$(cat "$TMP/err")" "invalid --details value" "a-laptop-status rejects invalid --details value"
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 ((failed == 0))

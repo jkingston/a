@@ -57,6 +57,7 @@ CLOSURE_REQUIRED=(
   sudo
   networkmanager
   iwd
+  openssh
   amd-ucode
   intel-ucode
   a-keyring

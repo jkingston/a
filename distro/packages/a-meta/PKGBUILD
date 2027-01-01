@@ -7,7 +7,7 @@
 pkgname=a-meta
 pkgver=${A_PKGVER:-0.1.0}
 pkgrel=${A_PKGREL:-1}
-pkgdesc="Meta package installing the complete a console stack (a packages plus audio, media-key and laptop power tools)"
+pkgdesc="Meta package installing the complete a console stack (a packages plus OpenSSH, audio, media-key and laptop power tools)"
 arch=('any')
 url="https://github.com/jkingston/a"
 # Custom SPDX ref until the project LICENSE exists.
@@ -17,6 +17,7 @@ depends=(
   'a'
   'a-base'
   'a-themes'
+  'openssh'
   'pipewire'
   'wireplumber'
   'pipewire-pulse'

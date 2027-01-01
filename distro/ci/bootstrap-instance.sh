@@ -285,5 +285,5 @@ Next steps:
     not add a legacy User= drop-in. Enable it with:
       systemctl disable getty@tty1.service && systemctl enable --now a@tty1.service
   - Run `a-doctor` to verify the installation.
-  - `a-update` runs a full system upgrade including [a].
+  - Upgrade with `sudo pacman -Syu` (full upgrade; includes [a]).
 EOF

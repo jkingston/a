@@ -112,11 +112,11 @@ else
 	warn "missing executable: /usr/bin/a-appearance (a-themes not installed?)"
 fi
 missing_bins=()
-for bin in a-brightness a-led a-volume a-media a-update; do
+for bin in a-brightness a-led a-volume a-media a-laptop-status; do
 	[[ -x /usr/bin/$bin ]] || missing_bins+=("$bin")
 done
 if ((${#missing_bins[@]} == 0)); then
-	ok "a helpers present (a-brightness, a-led, a-volume, a-media, a-update)"
+	ok "a helpers present (a-brightness, a-led, a-volume, a-media, a-laptop-status)"
 else
 	warn "a helpers missing: ${missing_bins[*]}"
 fi

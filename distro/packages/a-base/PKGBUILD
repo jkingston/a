@@ -14,15 +14,14 @@
 pkgname=a-base
 pkgver=${A_PKGVER:-0.1.0}
 pkgrel=${A_PKGREL:-1}
-pkgdesc="System integration for a: a@.service getty replacement, brightness/LED/volume helpers, update and doctor tools"
+pkgdesc="System integration for a: a@.service getty replacement, brightness/LED/volume helpers and doctor tools"
 arch=('any')
 url="https://github.com/jkingston/a"
 # Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
 depends=('a' 'systemd' 'pacman' 'bash' 'sh')
 optdepends=(
-  'sudo: a-update when not running as root'
-  'pacman-contrib: a-update --check (checkupdates)'
+  'sudo: power-mode switching in a-laptop-status (sudo tlp)'
   'wireplumber: a-volume via wpctl (PipeWire)'
   'libpulse: a-volume via pactl'
   'alsa-utils: a-volume via amixer'
@@ -51,7 +50,7 @@ package() {
   install -Dm644 system/a-logind.sh \
     "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in a-brightness a-led a-volume a-media a-laptop-status a-update a-doctor; do
+  for bin in a-brightness a-led a-volume a-media a-laptop-status a-doctor; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 }

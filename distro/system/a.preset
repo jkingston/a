@@ -6,3 +6,7 @@
 # a@tty1.service is a root getty replacement: `a --login` owns the VT and
 # spawns /bin/login on a PTY. It takes no User= drop-in.
 enable a@tty1.service
+
+# OpenSSH is installed for the ssh client; keep the server disabled unless
+# explicitly enabled by the administrator.
+disable sshd.service

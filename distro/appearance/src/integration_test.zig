@@ -240,6 +240,11 @@ test "shipped templates render cleanly for both themes and contain no leftover p
                 try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "--ok '{s}'", .{th.getToken("semantic.success").?})) != null);
                 try testing.expect(std.mem.indexOf(u8, rendered, "set -g status-interval 10") != null);
                 try testing.expect(std.mem.indexOf(u8, rendered, "#[fg=") != null);
+                // Clickable status modules and visible pending-bell badge.
+                try testing.expect(std.mem.indexOf(u8, rendered, "#[range=control|4] #S #[range=left]") != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, "│ #[range=control|3]%H:%M#[range=right]") != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, "window-status-format \" #I:#W#{?window_bell_flag, 󰂚,} \"") != null);
+                try testing.expect(std.mem.indexOf(u8, rendered, "window-status-current-format \" #I:#W#{?window_bell_flag, 󰂚,} \"") != null);
             } else if (std.mem.eql(u8, tpl.id, "btop")) {
                 try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "theme[main_bg]=\"{s}\"", .{th.getToken("bg").?})) != null);
                 try testing.expect(std.mem.indexOf(u8, rendered, try std.fmt.allocPrint(a, "theme[hi_fg]=\"{s}\"", .{th.getToken("accent").?})) != null);
