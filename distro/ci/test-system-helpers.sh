@@ -180,6 +180,7 @@ cat >"$TMP/status-bin/nmcli" <<'EOF'
 printf '%s\n' "${FAKE_NMCLI_OUT-*:72}"
 EOF
 chmod +x "$TMP/status-bin/nmcli"
+mkdir -p "$TMP/status-net"
 status_env=(
 	"PATH=$TMP/status-bin:/usr/bin:/bin"
 	"A_STATUS_SYSFS=$TMP/status-sys"
@@ -187,6 +188,9 @@ status_env=(
 	"A_STATUS_PLATFORM_PROFILE=/nonexistent"
 	"A_STATUS_PLATFORM_PROFILE_DIR=$TMP/status-class"
 	"A_STATUS_POWERPROFILES=/nonexistent"
+	"A_STATUS_NET_DIR=$TMP/status-net"
+	"A_STATUS_PROC_WIRELESS=$TMP/status-no-wireless"
+	"A_STATUS_TLP_LAST_PWR=$TMP/status-no-last-pwr"
 	"A_STATUS_PROFILE=balanced"
 )
 out=$(env -i "${status_env[@]}" "$SYS/a-laptop-status")
@@ -218,7 +222,7 @@ out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	--err '#ff7268' --info '#59b7ea')
 assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
 	"a-laptop-status --tmux wraps colored battery in control|1 and resets to range=right"
-out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:72' A_STATUS_PROFILE=power-saver \
+out=$(env -i "${status_env[@]}" A_STATUS_WIFI_SSID=Test A_STATUS_WIFI_SIGNAL=72 A_STATUS_PROFILE=power-saver \
 	"$SYS/a-laptop-status" --tmux --base '#93a1a1' --accent '#4fa8e0' \
 	--ok '#b6c94a' --warn '#e0b23a' --err '#ff7268' --info '#59b7ea')
 assert_eq "$out" '#[range=control|0]#[fg=#4fa8e0]󰖩#[fg=#93a1a1]#[range=right] · #[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right] · #[range=control|2]#[fg=#b6c94a]󰌪#[fg=#93a1a1]#[range=right]' \
@@ -226,6 +230,32 @@ assert_eq "$out" '#[range=control|0]#[fg=#4fa8e0]󰖩#[fg=#93a1a1]#[range=right]
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status" --tmux)
 assert_eq "$out" "" "a-laptop-status --tmux emits no ranges when all modules are hidden"
+
+# Fast tmux path: TLP state file fallback (no tlp-stat subprocess).
+printf '2 0\n' >"$TMP/status-last-pwr"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE= A_STATUS_TLP_LAST_PWR="$TMP/status-last-pwr" \
+	"$SYS/a-laptop-status" --tmux)
+assert_eq "$out" '#[range=control|2]#[fg=green]󰌪#[default]#[range=right]' \
+	"a-laptop-status --tmux reads TLP state file without tlp-stat"
+
+# Fast tmux path: wireless sysfs + /proc/net/wireless, no nmcli scan.
+mkdir -p "$TMP/status-net/wlan0/wireless"
+printf 'up\n' >"$TMP/status-net/wlan0/operstate"
+printf 'Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n' >"$TMP/status-proc-wireless"
+printf ' face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n' >>"$TMP/status-proc-wireless"
+printf ' wlan0: 0000   15.  -80.  -256        0      0      0      0      0        0\n' >>"$TMP/status-proc-wireless"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
+	"$SYS/a-laptop-status" --tmux)
+assert_eq "$out" '#[range=control|0]#[fg=blue]󰤯#[default]#[range=right]' \
+	"a-laptop-status --tmux reads wireless state without scanning"
+printf 'dormant\n' >"$TMP/status-net/wlan0/operstate"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
+	"$SYS/a-laptop-status" --tmux)
+assert_eq "$out" "" "a-laptop-status --tmux hides disconnected Wi-Fi"
+rm -rf "$TMP/status-net/wlan0"
 
 # Detail views and power picker used by status click popups.
 mkdir -p "$TMP/status-detail-sys/BAT0" "$TMP/status-detail-sys/AC"

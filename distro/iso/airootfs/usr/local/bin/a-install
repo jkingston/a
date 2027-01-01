@@ -49,6 +49,8 @@ DRY_RUN=0
 ASSUME_YES=0
 ALLOW_INSECURE=0
 NO_BOOTLOADER=0
+ZRAM=0
+ZRAM_EXPLICIT=0
 PROBE_ONLY=0
 
 # Runtime state
@@ -102,6 +104,11 @@ Disk:
 System:
   --hostname NAME       hostname (interactive default: sanitized machine model
                         name from DMI product_name; fallback: archlinux)
+  --zram                enable zram compressed swap (installs zram-generator,
+                        writes /etc/systemd/zram-generator.conf + zram sysctl,
+                        adds zswap.enabled=0 to systemd-boot entries; default off)
+  --no-zram             disable zram (default with --yes/--dry-run; interactive
+                        mode asks unless --zram/--no-zram is given)
   --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
   --password PASS       password for that user ($A_USER_PASSWORD)
   --root-password PASS  set a root password; default keeps root locked ($A_ROOT_PASSWORD)
@@ -277,6 +284,16 @@ while (($#)); do
 		;;
 	--no-bootloader)
 		NO_BOOTLOADER=1
+		shift
+		;;
+	--zram)
+		ZRAM=1
+		ZRAM_EXPLICIT=1
+		shift
+		;;
+	--no-zram)
+		ZRAM=0
+		ZRAM_EXPLICIT=1
 		shift
 		;;
 	*)
@@ -477,6 +494,14 @@ select_packages() {
 		fi
 	done
 
+	if ((ZRAM)); then
+		_PLAN_SEEN[zram-generator]=1
+		PLAN_PKGS+=("zram-generator")
+		if [[ $REPO_AVAILABLE == 1 ]] && ! repo_has_pkg zram-generator; then
+			MISSING_ESSENTIAL+=("zram-generator")
+		fi
+	fi
+
 	# CPU microcode.
 	case $CPU_VENDOR in
 	GenuineIntel)
@@ -587,6 +612,7 @@ print_plan() {
 	echo "Offline repository: ${OFFLINE_REPO}$( ((REPO_AVAILABLE)) && echo '' || echo ' (not present: dry-run/plan only)')"
 	echo "Install target:     ${TARGET} on ${DISK:-<disk not selected>}"
 	echo "Microcode:          ${PLAN_MICROCODE[*]:-none}"
+	echo "Zram swap:          $( ((ZRAM)) && echo "enabled ($(zram_size_label))" || echo disabled )"
 	echo "Firmware packages:  ${PLAN_FIRMWARE[*]:-none}"
 	echo "Driver packages:    ${PLAN_DRIVERS[*]:-none}"
 	echo "Target packages (${#PLAN_PKGS[@]}): ${PLAN_PKGS[*]}"
@@ -810,6 +836,7 @@ Installation summary:
   locale:    $LOCALE
   timezone:  $TIMEZONE
   keymap:    $KEYMAP
+  zram:      $( ((ZRAM)) && echo "enabled ($(zram_size_label))" || echo "disabled" )
   bootloader: $( ((NO_BOOTLOADER)) && echo "skipped" || echo "systemd-boot (UEFI)" )
   packages:  ${#PLAN_PKGS[@]} (see plan above)
 
@@ -946,6 +973,29 @@ EOF
 # ---------------------------------------------------------------------------
 # Target configuration
 # ---------------------------------------------------------------------------
+zram_size_label() {
+	printf '%s' 'min(ram / 2, 4096 MiB), zstd'
+}
+
+write_zram_config() {
+	((ZRAM)) || return 0
+	log "writing zram configuration (zram-generator + sysctl)"
+	twrite /etc/systemd/zram-generator.conf 644 <<'EOF'
+# Written by a-install (--zram). zram-generator creates and activates
+# /dev/zram0 automatically at boot; no service needs to be enabled.
+[zram0]
+zram-size = min(ram / 2, 4096)
+compression-algorithm = zstd
+EOF
+	twrite /etc/sysctl.d/99-zram.conf 644 <<'EOF'
+# Written by a-install (--zram): tune the VM for in-memory swap.
+vm.swappiness = 180
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 125
+vm.page-cluster = 0
+EOF
+}
+
 write_base_config() {
 	log "writing base configuration into $TARGET"
 	twrite /etc/hostname 644 <<<"$HOST_NAME"
@@ -1081,7 +1131,7 @@ configure_chroot() {
 # ---------------------------------------------------------------------------
 write_boot_entries() {
 	local -a initrds=()
-	local f
+	local f boot_extra=
 	if [[ " ${PLAN_PKGS[*]} " == *" intel-ucode "* ]]; then
 		if ((DRY_RUN)) || [[ -f "$TARGET/boot/intel-ucode.img" ]]; then
 			initrds+=("/intel-ucode.img")
@@ -1097,12 +1147,13 @@ default arch.conf
 timeout 3
 EOF
 
+	((ZRAM)) && boot_extra=" zswap.enabled=0"
 	{
 		printf 'title   a Linux\n'
 		printf 'linux   /vmlinuz-linux\n'
 		for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 		printf 'initrd  /initramfs-linux.img\n'
-		printf 'options root=UUID=%s rw quiet\n' "$ROOT_UUID"
+		printf 'options root=UUID=%s rw quiet%s\n' "$ROOT_UUID" "$boot_extra"
 	} | twrite /boot/loader/entries/arch.conf 644
 
 	if ((DRY_RUN)) || [[ -f "$TARGET/boot/initramfs-linux-fallback.img" ]]; then
@@ -1111,7 +1162,7 @@ EOF
 			printf 'linux   /vmlinuz-linux\n'
 			for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 			printf 'initrd  /initramfs-linux-fallback.img\n'
-			printf 'options root=UUID=%s rw quiet\n' "$ROOT_UUID"
+			printf 'options root=UUID=%s rw quiet%s\n' "$ROOT_UUID" "$boot_extra"
 		} | twrite /boot/loader/entries/arch-fallback.conf 644
 	fi
 }
@@ -1165,6 +1216,13 @@ if [[ -z $HOST_NAME ]]; then
 	HOST_NAME=$(default_hostname_from_machine)
 fi
 hostname_valid "$HOST_NAME" || die "invalid hostname '$HOST_NAME'"
+if ((!PROBE_ONLY && !DRY_RUN && !ASSUME_YES && !ZRAM_EXPLICIT)); then
+	zram_answer=
+	read -r -p "Enable zram compressed swap? [y/N]: " zram_answer || zram_answer=
+	case $zram_answer in
+	y | Y | yes | YES) ZRAM=1 ;;
+	esac
+fi
 select_packages
 
 log "hardware probe complete"
@@ -1198,6 +1256,7 @@ pacstrap_target
 # resolved from the freshly created root and ESP filesystems.
 write_fstab
 write_base_config
+write_zram_config
 configure_chroot
 setup_bootloader
 write_online_repo_config
@@ -1216,6 +1275,7 @@ cat >&2 <<EOF
   Disk:      $DISK
   User:      $USER_NAME (groups: wheel, audio, video, input, render)
   Terminal:  a@tty1.service enabled; getty@tty1.service disabled
+  Zram:      $( ((ZRAM)) && echo "enabled ($(zram_size_label))" || echo disabled )
   Boot:      $( ((NO_BOOTLOADER)) && echo "not installed (--no-bootloader)" || echo "systemd-boot on the ESP mounted at /boot" )
   Online repo (written to target /etc/pacman.d/a.conf):
              ${ONLINE_REPO_SERVER}

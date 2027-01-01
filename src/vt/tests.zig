@@ -94,7 +94,7 @@ test "options validation and library version" {
 
     var term = try vt.Terminal.init(testing.allocator, .{ .cols = 5, .rows = 2 });
     defer term.deinit();
-    try testing.expectEqual(@as(usize, 2_000), term.scrollbackLimit());
+    try testing.expectEqual(@as(usize, 100_000), term.scrollbackLimit());
     try testing.expectEqual(@as(usize, 0), term.scrollbackRows());
     try testing.expect(term.rawHandle() != null);
     try testing.expectEqual(@as(usize, 0), term.pendingResponses().len);
@@ -942,6 +942,25 @@ test "scrollback viewport: top/bottom/delta/row, scrollbar info, cursor visibili
     try testing.expect(term.viewportActive());
     _ = try updateAndCapture(&term, &snap);
     try testing.expectEqualStrings("", rowText(&snap, 0, &buf));
+}
+
+test "large scrollback retains history beyond one library page" {
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 20,
+        .rows = 5,
+        .scrollback_limit = 100_000,
+    });
+    defer term.deinit();
+
+    var line_buf: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 4000) : (i += 1) {
+        const line = try std.fmt.bufPrint(&line_buf, "line {d}\r\n", .{i});
+        try term.feed(line);
+    }
+    // The library's 10 kB byte default would prune this to roughly one
+    // ~400 KiB page; the unlimited byte option must let the line limit rule.
+    try testing.expect(term.scrollbackRows() > 1000);
 }
 
 test "selection: set/clear, selected flags, selectedText, selectAll, hyperlink" {

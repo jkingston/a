@@ -451,6 +451,26 @@ if [[ ! -e "$DISTRO_DIR/system/a-update" && ! -e "$SCRIPT_DIR/test-a-update.sh" 
 else
 	fail "custom a-update wrapper or tests still present"
 fi
+if grep -q -- '--zram)' "$ISO_DIR/airootfs/usr/local/bin/a-install" &&
+	grep -q 'zram-generator.conf' "$ISO_DIR/airootfs/usr/local/bin/a-install" &&
+	grep -qE '^[[:space:]]*zram-generator[[:space:]]*$' \
+		<(sed -n '/^CLOSURE_REQUIRED=(/,/^)/p' "$SCRIPT_DIR/build-iso.sh"); then
+	pass "installer --zram option, zram-generator config and ISO closure present"
+else
+	fail "zram installer option or closure missing"
+fi
+if grep -q '^set -g history-limit 100000$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q '^limit = 100000' "$DISTRO_DIR/packages/a/config.toml"; then
+	pass "large lazy scrollback defaults configured for a and tmux"
+else
+	fail "large scrollback defaults missing"
+fi
+if grep -q '^fast_tmux_status()' "$DISTRO_DIR/system/a-laptop-status" &&
+	grep -q -- '--rescan no' "$DISTRO_DIR/system/a-laptop-status"; then
+	pass "a-laptop-status has no-scan fast tmux path"
+else
+	fail "a-laptop-status fast tmux/no-scan path missing"
+fi
 shopt -s nullglob
 presets=("$DISTRO_DIR"/system/*.preset)
 shopt -u nullglob

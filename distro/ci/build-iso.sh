@@ -77,6 +77,7 @@ CLOSURE_REQUIRED=(
   alsa-ucm-conf
   playerctl
   tlp
+  zram-generator
   btop
   tmux
   neovim

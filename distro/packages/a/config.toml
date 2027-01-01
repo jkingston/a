@@ -23,7 +23,7 @@ light = "solarized-light"
 dark = "solarized-dark"
 
 [scrollback]
-limit = 2000                     # lines, 0 disables scrollback
+limit = 100000                   # lines, 0 disables scrollback (lazy)
 
 [graphics]
 # Kitty image storage is decoded RGBA (4 bytes/pixel). 32 MiB fits one 4K

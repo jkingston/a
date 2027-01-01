@@ -24,7 +24,7 @@
 //! dark = "solarized-dark"
 //!
 //! [scrollback]
-//! limit = 2000                        # lines, 0 disables scrollback
+//! limit = 100000                      # lines, 0 disables scrollback (lazy)
 //!
 //! [graphics]
 //! kitty_storage_limit_mb = 32         # decoded RGBA MiB; fits one 4K image
@@ -153,7 +153,9 @@ pub const RenderConfig = struct {
 };
 
 pub const ScrollbackConfig = struct {
-    limit: usize = 2000,
+    /// Lines retained in scrollback. Allocation is lazy, so a large limit does
+    /// not add to the clean-boot footprint; 0 disables scrollback.
+    limit: usize = 100_000,
 };
 
 pub const GraphicsConfig = struct {
@@ -866,7 +868,7 @@ pub const default_text =
     \\dark = "solarized-dark"
     \\
     \\[scrollback]
-    \\limit = 2000                    # lines, 0 disables scrollback
+    \\limit = 100000                  # lines, 0 disables scrollback (lazy)
     \\
     \\[graphics]
     \\kitty_storage_limit_mb = 32      # decoded RGBA MiB; fits one 4K image (0 disables)
@@ -948,7 +950,7 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqual(@as(u16, 400), from_text.font.weight);
     try testing.expectEqualStrings("solarized-light", from_text.theme.light);
     try testing.expectEqualStrings("solarized-dark", from_text.theme.dark);
-    try testing.expectEqual(@as(usize, 2000), from_text.scrollback.limit);
+    try testing.expectEqual(@as(usize, 100_000), from_text.scrollback.limit);
     try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
     try testing.expectEqual(@as(u64, 32), from_text.graphics.kitty_storage_limit_mb);
     try testing.expectEqual(@as(f32, 6500.0), from_text.gamma.default);

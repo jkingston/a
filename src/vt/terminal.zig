@@ -82,7 +82,7 @@ fn imgData(comptime v: c_int) c.GhosttyKittyGraphicsImageData {
 }
 
 /// Construction options for `Terminal.init`. All defaults describe an 80x24
-/// terminal with 8x16 px cells, 10 000 lines of scrollback, no host colour
+/// terminal with 8x16 px cells, 100 000 lines of scrollback, no host colour
 /// overrides (libghostty-vt's built-in colours and xterm palette stay in
 /// effect) and dark colour-scheme reporting.
 pub const Options = struct {
@@ -93,8 +93,13 @@ pub const Options = struct {
     /// SGR-Pixels) and image placement geometry.
     cell_width_px: u32 = 8,
     cell_height_px: u32 = 16,
-    /// Maximum lines retained in scrollback (primary screen only).
-    scrollback_limit: usize = 2_000,
+    /// Maximum lines retained in scrollback (primary screen only). Memory is
+    /// allocated lazily as history is produced.
+    scrollback_limit: usize = 100_000,
+    /// Maximum scrollback allocation in bytes. The line limit is the product
+    /// control; keep the byte limit effectively unlimited by default so a
+    /// large line limit is honoured instead of the library's 10 kB default.
+    scrollback_max_bytes: usize = std.math.maxInt(usize),
     /// Kitty graphics image storage limit in bytes. `null` keeps the library
     /// default (10 MB); 0 disables the Kitty graphics protocol entirely.
     kitty_storage_limit: ?u64 = null,
@@ -466,6 +471,8 @@ pub const Terminal = struct {
         }
         var scrollback = options.scrollback_limit;
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, @ptrCast(&scrollback));
+        var scrollback_bytes = options.scrollback_max_bytes;
+        try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, @ptrCast(&scrollback_bytes));
         if (options.terminfo_name) |name| {
             var s = c.GhosttyString{ .ptr = if (name.len == 0) null else name.ptr, .len = name.len };
             try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_TERMINFO_NAME, @ptrCast(&s));

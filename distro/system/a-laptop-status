@@ -16,6 +16,226 @@
 
 set -u
 
+# Fast path for the tmux status line. tmux runs this every status-interval;
+# keep it in one process using bash builtins and sysfs reads only. No cat,
+# awk, nmcli, iw or tlp-stat: in particular, never trigger a Wi-Fi scan or a
+# TLP report just to draw an icon. Anything other than --tmux with colors
+# (details/picker/help/invalid arguments) falls through to the full command.
+fast_tmux_status() {
+	local base=default accent=blue ok=green warn=yellow err=red info=cyan
+	local color
+	[[ ${1-} == --tmux ]] || return 1
+	shift
+	while (($#)); do
+		case $1 in
+		--base | --accent | --ok | --warn | --err | --info)
+			(($# >= 2)) || return 1
+			color=$2
+			case $1 in
+			--base) base=$color ;;
+			--accent) accent=$color ;;
+			--ok) ok=$color ;;
+			--warn) warn=$color ;;
+			--err) err=$color ;;
+			--info) info=$color ;;
+			esac
+			shift 2
+			;;
+		--base=* | --accent=* | --ok=* | --warn=* | --err=* | --info=*)
+			color=${1#*=}
+			case ${1%%=*} in
+			--base) base=$color ;;
+			--accent) accent=$color ;;
+			--ok) ok=$color ;;
+			--warn) warn=$color ;;
+			--err) err=$color ;;
+			--info) info=$color ;;
+			esac
+			shift
+			;;
+		*) return 1 ;;
+		esac
+	done
+	for color in "$base" "$accent" "$ok" "$warn" "$err" "$info"; do
+		[[ $color =~ ^#[0-9a-fA-F]{6}$ || $color =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] || return 1
+	done
+
+	# --- battery (sysfs, no subprocesses) ---------------------------------
+	local sysfs=${A_STATUS_SYSFS:-/sys/class/power_supply}
+	local battery_cap='' battery_status=''
+	local dir type cap now full status sum=0 count=0 any_charging=0 all_full=1
+	if [[ -n ${A_STATUS_BATTERY:-} ]]; then
+		battery_cap=${A_STATUS_BATTERY}
+		battery_status=${A_STATUS_BATTERY_STATUS:-}
+	else
+		[[ -n ${A_STATUS_BATTERY_STATUS:-} ]] && battery_status=$A_STATUS_BATTERY_STATUS
+		for dir in "$sysfs"/*; do
+			[[ -d $dir ]] || continue
+			type=
+			[[ -r $dir/type ]] && IFS= read -r type <"$dir/type" || type=
+			[[ $type == Battery ]] || continue
+			cap=
+			[[ -r $dir/capacity ]] && IFS= read -r cap <"$dir/capacity" || cap=
+			if [[ -z $cap && -r $dir/energy_now && -r $dir/energy_full ]]; then
+				now='' full=''
+				IFS= read -r now <"$dir/energy_now" || now=
+				IFS= read -r full <"$dir/energy_full" || full=
+				if [[ $now =~ ^[0-9]+$ && $full =~ ^[0-9]+$ ]] && ((full > 0)); then
+					cap=$(((now * 100) / full))
+				fi
+			fi
+			[[ $cap =~ ^[0-9]+$ ]] || continue
+			status=
+			[[ -r $dir/status ]] && IFS= read -r status <"$dir/status" || status=
+			sum=$((sum + cap))
+			count=$((count + 1))
+			[[ $status == Charging ]] && any_charging=1
+			[[ $status != Full ]] && all_full=0
+		done
+		if ((count > 0)); then
+			battery_cap=$(((sum + count / 2) / count))
+			if ((any_charging)); then
+				battery_status=Charging
+			elif ((all_full)); then
+				battery_status=Full
+			else
+				battery_status=${battery_status:-Discharging}
+			fi
+		fi
+	fi
+
+	# --- Wi-Fi (wireless interface sysfs + /proc/net/wireless; no scan) ---
+	local wifi_connected=0 wifi_signal=
+	local netdir=${A_STATUS_NET_DIR:-/sys/class/net}
+	local procw=${A_STATUS_PROC_WIRELESS:-/proc/net/wireless}
+	local iface state wire_if qual wire_name
+	if [[ -n ${A_STATUS_WIFI_SSID:-} ]]; then
+		wifi_connected=1
+		wifi_signal=${A_STATUS_WIFI_SIGNAL:-}
+	else
+		for iface in "$netdir"/*; do
+			[[ -d $iface/wireless ]] || continue
+			state=
+			[[ -r $iface/operstate ]] && IFS= read -r state <"$iface/operstate" || state=
+			if [[ $state == up ]]; then
+				wifi_connected=1
+				wire_name=${iface##*/}
+				if [[ -r $procw ]]; then
+					while read -r wire_if _ qual _; do
+						if [[ ${wire_if%:} == "$wire_name" ]]; then
+							qual=${qual%.}
+							if [[ $qual =~ ^[0-9]+$ ]] && ((qual > 0)); then
+								wifi_signal=$(((qual * 100 + 35) / 70))
+								((wifi_signal > 100)) && wifi_signal=100
+							fi
+							break
+						fi
+					done <"$procw"
+				fi
+				break
+			fi
+		done
+	fi
+
+	# --- power profile (platform profile, then TLP state; no tlp-stat) ----
+	local profile platform_profile_dir=${A_STATUS_PLATFORM_PROFILE_DIR:-/sys/class/platform-profile}
+	local platform_profile=${A_STATUS_PLATFORM_PROFILE:-/sys/firmware/acpi/platform_profile}
+	local tlp_last_pwr=${A_STATUS_TLP_LAST_PWR:-/run/tlp/last_pwr}
+	local f val first multi=0 pcount=0
+	if [[ -n ${A_STATUS_PROFILE:-} ]]; then
+		profile=$A_STATUS_PROFILE
+	else
+		for f in "$platform_profile_dir"/platform-profile-*/profile; do
+			[[ -r $f ]] || continue
+			val=
+			IFS= read -r val <"$f" || val=
+			[[ -n $val ]] || continue
+			if ((pcount == 0)); then
+				first=$val
+			elif [[ $val != "$first" ]]; then
+				multi=1
+			fi
+			pcount=$((pcount + 1))
+		done
+		if ((multi)); then
+			profile=custom
+		elif ((pcount > 0)); then
+			profile=$first
+		fi
+		if [[ -z $profile && -r $platform_profile ]]; then
+			IFS= read -r profile <"$platform_profile" || profile=
+		fi
+		if [[ -z $profile && -r $tlp_last_pwr ]]; then
+			val=
+			read -r val _ <"$tlp_last_pwr" || val=
+			case $val in
+			0) profile=performance ;;
+			1) profile=balanced ;;
+			2) profile=power-saver ;;
+			esac
+		fi
+	fi
+	case $profile in
+	low-power | cool | quiet | SAV) profile=power-saver ;;
+	PRF | max-power) profile=performance ;;
+	BAL) profile=balanced ;;
+	esac
+
+	# --- formatting (no command substitutions) ----------------------------
+	local reset seg out='' sep=' · ' glyph bcolor=''
+	if [[ $base == default ]]; then reset='#[default]'; else reset="#[fg=$base]"; fi
+	if ((wifi_connected)); then
+		glyph='󰖩'
+		if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+			glyph='󰤯'
+		fi
+		out="#[range=control|0]#[fg=$accent]$glyph$reset#[range=right]"
+	fi
+	if [[ -n $battery_cap ]]; then
+		if [[ $battery_status == Charging ]]; then
+			bcolor=$info
+		elif ((battery_cap <= 10)); then
+			bcolor=$err
+		elif ((battery_cap <= 20)); then
+			bcolor=$warn
+		else
+			bcolor=$ok
+		fi
+		if [[ $battery_status == Charging ]]; then
+			glyph='󰂄'
+		elif ((battery_cap <= 10)); then
+			glyph='󰁺'
+		elif ((battery_cap <= 30)); then
+			glyph='󰁻'
+		elif ((battery_cap <= 50)); then
+			glyph='󰁽'
+		elif ((battery_cap <= 70)); then
+			glyph='󰁿'
+		elif ((battery_cap <= 90)); then
+			glyph='󰂁'
+		else
+			glyph='󰁹'
+		fi
+		seg="#[range=control|1]#[fg=$bcolor]$glyph $battery_cap%$reset#[range=right]"
+		if [[ -n $out ]]; then out+="${sep}${seg}"; else out=$seg; fi
+	fi
+	if [[ -n $profile && $profile != balanced ]]; then
+		case $profile in
+		power-saver) bcolor=$ok glyph='󰌪' ;;
+		performance) bcolor=$warn glyph='󰓅' ;;
+		*) bcolor=$base glyph='󰊚' ;;
+		esac
+		seg="#[range=control|2]#[fg=$bcolor]$glyph$reset#[range=right]"
+		if [[ -n $out ]]; then out+="${sep}${seg}"; else out=$seg; fi
+	fi
+	printf '%s' "$out"
+	return 0
+}
+
+if [[ ${1-} == --tmux ]] && fast_tmux_status "$@"; then
+	exit 0
+fi
+
 TMUX=0
 DETAILS=
 PICK=
@@ -242,7 +462,7 @@ read_wifi() {
 		nmcli_bin=$(command -v nmcli)
 	fi
 	local line
-	line=$("$nmcli_bin" -t -f IN-USE,SIGNAL dev wifi 2>/dev/null | awk -F: '$1 == "*" { print $2; exit }')
+	line=$("$nmcli_bin" -t -f IN-USE,SIGNAL dev wifi --rescan no 2>/dev/null | awk -F: '$1 == "*" { print $2; exit }')
 	[[ -n $line ]] || return 0
 	wifi_connected=1
 	wifi_signal=$line
