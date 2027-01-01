@@ -520,6 +520,12 @@ if [[ ! -f "$DISTRO_DIR/packages/a-meta/PKGBUILD" ]] ||
 	! grep -q "^arch=('any')" "$DISTRO_DIR/packages/a-meta/PKGBUILD"; then
 	fail "a-meta PKGBUILD must declare arch=('any')"
 fi
+for zig_pkg in a a-themes; do
+	if ! grep -q -- '-Dcpu=baseline' "$DISTRO_DIR/packages/$zig_pkg/PKGBUILD"; then
+		fail "$zig_pkg PKGBUILD must build Zig code with -Dcpu=baseline (never the host CPU)"
+	fi
+done
+pass "Zig packages build for the baseline CPU"
 
 # --- repo-add / keyring placeholder guard ------------------------------------------
 if [[ -n $(find "$DISTRO_DIR" -type f \( -name '*.key' -o -name '*.sec' -o -name 'private*.asc' -o -name 'secring*' \) -print -quit) ]]; then

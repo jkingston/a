@@ -85,7 +85,10 @@ build() {
   cd "${srcdir}/a-${pkgver}" || return 1
   export ZIG_GLOBAL_CACHE_DIR="${srcdir}/zig-global-cache"
   export ZIG_LOCAL_CACHE_DIR="${srcdir}/zig-local-cache"
-  _zig build -Doptimize=ReleaseSafe -Dghostty-prefix=/usr --prefix "${srcdir}/zig-out"
+  # Package for the generic x86_64/aarch64 baseline. Zig defaults to the
+  # native CPU of the build host, which leaked AMD-only SSE4a instructions
+  # (insertq) into the binary and crashed with SIGILL on Intel CPUs.
+  _zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dghostty-prefix=/usr --prefix "${srcdir}/zig-out"
 }
 
 package() {

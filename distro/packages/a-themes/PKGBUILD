@@ -58,7 +58,8 @@ build() {
 
   # The appearance binary keeps its build-time name `appearance`; the package
   # installs it as /usr/bin/a-appearance only.
-  (cd appearance && _zig build -Doptimize=ReleaseSafe --prefix "${srcdir}/appearance-out")
+  # Build for the generic baseline CPU (never the build host's native ISA).
+  (cd appearance && _zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "${srcdir}/appearance-out")
 
   # Compile flat shell themes for every catalog theme into a throwaway XDG
   # root so `a` can list/load them before the user has ever run a-appearance.
