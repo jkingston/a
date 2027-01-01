@@ -12,6 +12,7 @@ const grid = @import("grid.zig");
 const frame_mod = @import("frame.zig");
 const atlas_mod = @import("atlas.zig");
 const image_list = @import("image_list.zig");
+const color = @import("color.zig");
 
 /// Paint `snapshot` into `frame`, including `images` composited at the layer
 /// boundaries. `refs` maps each quad's `texture` handle (a CPU index) to its
@@ -25,7 +26,7 @@ pub fn paintLayered(
     images: *const image_list.ImageList,
     refs: []const image_list.CpuImage,
 ) !void {
-    var sink: CpuLayerSink = .{ .frame = frame, .images = images, .refs = refs };
+    var sink: CpuLayerSink = .{ .frame = frame, .images = images, .refs = refs, .blending = options.blending };
     try grid.paint(sink.sink(), snapshot, font, atlas, options);
     sink.drawLayer(.above_text);
 }
@@ -34,6 +35,7 @@ const CpuLayerSink = struct {
     frame: *frame_mod.Frame,
     images: *const image_list.ImageList,
     refs: []const image_list.CpuImage,
+    blending: color.AlphaBlending,
 
     fn sink(self: *CpuLayerSink) grid.PaintSink {
         return .{
@@ -49,12 +51,12 @@ const CpuLayerSink = struct {
         self.frame.fillRect(x, y, w, h, rgb);
     }
 
-    fn glyphFn(ctx: *anyopaque, atlas: *const atlas_mod.Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: grid.Rgb) void {
+    fn glyphFn(ctx: *anyopaque, atlas: *const atlas_mod.Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, fg: grid.Rgb, bg: grid.Rgb, blending: color.AlphaBlending) void {
         const self: *CpuLayerSink = @ptrCast(@alignCast(ctx));
         if (entry.page >= atlas.pageCount()) return;
         const page = atlas.pageAt(entry.page);
         switch (page.format) {
-            .alpha => self.frame.blendMaskRegion(
+            .alpha => self.frame.blendMaskRegionMode(
                 x,
                 y,
                 entry.w,
@@ -63,10 +65,12 @@ const CpuLayerSink = struct {
                 atlas.width,
                 entry.x,
                 entry.y,
-                rgb,
+                fg,
+                bg,
                 255,
+                blending,
             ),
-            .rgba => self.frame.blendRgbaRegion(
+            .rgba => self.frame.blendRgbaRegionMode(
                 x,
                 y,
                 entry.w,
@@ -76,6 +80,7 @@ const CpuLayerSink = struct {
                 entry.x,
                 entry.y,
                 255,
+                blending,
             ),
         }
     }
@@ -91,7 +96,7 @@ const CpuLayerSink = struct {
     fn drawLayer(self: *CpuLayerSink, layer: image_list.ImageLayer) void {
         for (self.images.layerItems(layer)) |raw| {
             if (raw.texture >= self.refs.len) continue;
-            image_list.drawCpu(self.frame, raw, self.refs[raw.texture]);
+            image_list.drawCpuMode(self.frame, raw, self.refs[raw.texture], self.blending);
         }
     }
 };
@@ -101,7 +106,6 @@ const CpuLayerSink = struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
-const color = @import("color.zig");
 const FallbackFont = @import("fallback_font.zig").FallbackFont;
 const Theme = grid.Theme;
 const Rgb = color.Rgb;

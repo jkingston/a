@@ -76,19 +76,32 @@ const vertex_shader_src: [*:0]const u8 =
     \\layout(location = 1) in vec4 a_rect;
     \\layout(location = 2) in vec4 a_uv;
     \\layout(location = 3) in vec4 a_color;
-    \\layout(location = 4) in vec4 a_meta;
+    \\layout(location = 4) in vec4 a_bg;
+    \\layout(location = 5) in vec4 a_meta;
     \\uniform vec2 u_viewport;
+    \\uniform highp int u_blending;
     \\out vec2 v_uv;
     \\out vec4 v_color;
+    \\out vec4 v_bg;
     \\flat out float v_kind;
     \\flat out float v_layer;
+    \\vec3 srgb_to_linear(vec3 c) {
+    \\    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    \\}
     \\void main() {
     \\    vec2 p = a_rect.xy + a_corner * a_rect.zw;
     \\    vec2 ndc = vec2(p.x / u_viewport.x * 2.0 - 1.0,
     \\                    1.0 - p.y / u_viewport.y * 2.0);
     \\    gl_Position = vec4(ndc, 0.0, 1.0);
     \\    v_uv = mix(a_uv.xy, a_uv.zw, a_corner);
-    \\    v_color = a_color;
+    \\    vec3 fg = a_color.rgb;
+    \\    vec3 bg = a_bg.rgb;
+    \\    if (u_blending != 0) {
+    \\        fg = srgb_to_linear(fg);
+    \\        bg = srgb_to_linear(bg);
+    \\    }
+    \\    v_color = vec4(fg, a_color.a);
+    \\    v_bg = vec4(bg, 1.0);
     \\    v_kind = a_meta.x;
     \\    v_layer = a_meta.y;
     \\}
@@ -100,20 +113,58 @@ const fragment_shader_src: [*:0]const u8 =
     \\precision highp sampler2DArray;
     \\in vec2 v_uv;
     \\in vec4 v_color;
+    \\in vec4 v_bg;
     \\flat in float v_kind;
     \\flat in float v_layer;
     \\uniform sampler2DArray u_atlas_alpha;
     \\uniform sampler2DArray u_atlas_color;
+    \\uniform highp int u_blending;
     \\out vec4 out_color;
+    \\vec3 srgb_to_linear(vec3 c) {
+    \\    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    \\}
+    \\float srgb_to_linear_s(float c) {
+    \\    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+    \\}
+    \\float linear_to_srgb_s(float c) {
+    \\    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    \\}
+    \\float luminance(vec3 c) {
+    \\    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+    \\}
     \\void main() {
+    \\    bool linear_mode = u_blending != 0;
+    \\    bool corrected = u_blending == 2;
     \\    if (v_kind < 0.5) {
-    \\        out_color = v_color;
+    \\        if (linear_mode) out_color = vec4(v_color.rgb * v_color.a, v_color.a);
+    \\        else out_color = v_color;
     \\    } else if (v_kind < 1.5) {
     \\        float cov = texture(u_atlas_alpha, vec3(v_uv, v_layer)).r;
-    \\        out_color = vec4(v_color.rgb, v_color.a * cov);
+    \\        if (!linear_mode) {
+    \\            out_color = vec4(v_color.rgb, v_color.a * cov);
+    \\        } else {
+    \\            float a = v_color.a * cov;
+    \\            vec3 fg = v_color.rgb;
+    \\            if (corrected) {
+    \\                float fg_l = luminance(fg);
+    \\                float bg_l = luminance(v_bg.rgb);
+    \\                if (abs(fg_l - bg_l) > 0.0001) {
+    \\                    float blend_l = srgb_to_linear_s(linear_to_srgb_s(fg_l) * a +
+    \\                                                    linear_to_srgb_s(bg_l) * (1.0 - a));
+    \\                    a = clamp((blend_l - bg_l) / (fg_l - bg_l), 0.0, 1.0);
+    \\                }
+    \\            }
+    \\            out_color = vec4(fg * a, a);
+    \\        }
     \\    } else {
     \\        vec4 t = texture(u_atlas_color, vec3(v_uv, v_layer));
-    \\        out_color = vec4(t.rgb, t.a * v_color.a);
+    \\        if (!linear_mode) {
+    \\            out_color = vec4(t.rgb, t.a * v_color.a);
+    \\        } else {
+    \\            vec3 rgb = srgb_to_linear(t.rgb);
+    \\            float a = t.a * v_color.a;
+    \\            out_color = vec4(rgb * a, a);
+    \\        }
     \\    }
     \\}
 ;
@@ -141,10 +192,48 @@ const image_fragment_shader_src: [*:0]const u8 =
     \\in vec2 v_uv;
     \\uniform sampler2D u_image;
     \\uniform float u_opacity;
+    \\uniform highp int u_blending;
     \\out vec4 out_color;
+    \\vec3 srgb_to_linear(vec3 c) {
+    \\    return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lessThanEqual(c, vec3(0.04045)));
+    \\}
     \\void main() {
     \\    vec4 t = texture(u_image, v_uv);
-    \\    out_color = vec4(t.rgb, t.a * u_opacity);
+    \\    if (u_blending != 0) {
+    \\        vec3 rgb = srgb_to_linear(t.rgb);
+    \\        float a = t.a * u_opacity;
+    \\        out_color = vec4(rgb * a, a);
+    \\    } else {
+    \\        out_color = vec4(t.rgb, t.a * u_opacity);
+    \\    }
+    \\}
+;
+
+const blit_vertex_shader_src: [*:0]const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec2 a_corner;
+    \\out vec2 v_uv;
+    \\void main() {
+    \\    gl_Position = vec4(a_corner.x * 2.0 - 1.0, 1.0 - a_corner.y * 2.0, 0.0, 1.0);
+    \\    v_uv = vec2(a_corner.x, 1.0 - a_corner.y);
+    \\}
+;
+
+const blit_fragment_shader_src: [*:0]const u8 =
+    \\#version 300 es
+    \\precision highp float;
+    \\in vec2 v_uv;
+    \\uniform sampler2D u_texture;
+    \\out vec4 out_color;
+    \\vec3 linear_to_srgb(vec3 c) {
+    \\    vec3 lo = c * 12.92;
+    \\    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    \\    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+    \\}
+    \\void main() {
+    \\    vec4 t = texture(u_texture, v_uv);
+    \\    out_color = vec4(linear_to_srgb(t.rgb), 1.0);
     \\}
 ;
 
@@ -262,6 +351,7 @@ pub const GlesRenderer = struct {
     u_viewport: c.GLint = -1,
     u_atlas_alpha: c.GLint = -1,
     u_atlas_color: c.GLint = -1,
+    u_blending: c.GLint = -1,
 
     image_program: c.GLuint = 0,
     image_vao: c.GLuint = 0,
@@ -270,6 +360,14 @@ pub const GlesRenderer = struct {
     u_image_uv: c.GLint = -1,
     u_image_sampler: c.GLint = -1,
     u_image_opacity: c.GLint = -1,
+    u_image_blending: c.GLint = -1,
+
+    blit_program: c.GLuint = 0,
+    u_blit_texture: c.GLint = -1,
+    srgb_fbo: c.GLuint = 0,
+    srgb_tex: c.GLuint = 0,
+    srgb_w: u32 = 0,
+    srgb_h: u32 = 0,
 
     /// `GL_TEXTURE_2D_ARRAY` of `GL_R8` layers (alpha glyph pages).
     /// `alpha_layers` is the allocated layer capacity, which is >= the live
@@ -302,7 +400,8 @@ pub const GlesRenderer = struct {
         self.u_viewport = c.glGetUniformLocation(self.program, "u_viewport");
         self.u_atlas_alpha = c.glGetUniformLocation(self.program, "u_atlas_alpha");
         self.u_atlas_color = c.glGetUniformLocation(self.program, "u_atlas_color");
-        if (self.u_viewport < 0 or self.u_atlas_alpha < 0 or self.u_atlas_color < 0) return error.MissingUniform;
+        self.u_blending = c.glGetUniformLocation(self.program, "u_blending");
+        if (self.u_viewport < 0 or self.u_atlas_alpha < 0 or self.u_atlas_color < 0 or self.u_blending < 0) return error.MissingUniform;
 
         self.image_program = try linkProgram(image_vertex_shader_src, image_fragment_shader_src);
         self.u_image_viewport = c.glGetUniformLocation(self.image_program, "u_viewport");
@@ -310,8 +409,13 @@ pub const GlesRenderer = struct {
         self.u_image_uv = c.glGetUniformLocation(self.image_program, "u_uv");
         self.u_image_sampler = c.glGetUniformLocation(self.image_program, "u_image");
         self.u_image_opacity = c.glGetUniformLocation(self.image_program, "u_opacity");
+        self.u_image_blending = c.glGetUniformLocation(self.image_program, "u_blending");
         if (self.u_image_viewport < 0 or self.u_image_rect < 0 or self.u_image_uv < 0 or
-            self.u_image_sampler < 0 or self.u_image_opacity < 0) return error.MissingUniform;
+            self.u_image_sampler < 0 or self.u_image_opacity < 0 or self.u_image_blending < 0) return error.MissingUniform;
+
+        self.blit_program = try linkProgram(blit_vertex_shader_src, blit_fragment_shader_src);
+        self.u_blit_texture = c.glGetUniformLocation(self.blit_program, "u_texture");
+        if (self.u_blit_texture < 0) return error.MissingUniform;
 
         c.glGenVertexArrays(1, &self.vao);
         if (self.vao == 0) return error.GenVertexArrayFailed;
@@ -343,8 +447,11 @@ pub const GlesRenderer = struct {
         c.glVertexAttribPointer(3, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(32));
         c.glVertexAttribDivisor(3, 1);
         c.glEnableVertexAttribArray(4);
-        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(36));
+        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(36));
         c.glVertexAttribDivisor(4, 1);
+        c.glEnableVertexAttribArray(5);
+        c.glVertexAttribPointer(5, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(40));
+        c.glVertexAttribDivisor(5, 1);
         c.glBindVertexArray(0);
 
         // Second VAO: same static corner buffer, no instance attributes, for
@@ -364,6 +471,9 @@ pub const GlesRenderer = struct {
         c.glUniform1i(self.u_atlas_color, 1);
         c.glUseProgram(self.image_program);
         c.glUniform1i(self.u_image_sampler, 0);
+        c.glUseProgram(self.blit_program);
+        c.glUniform1i(self.u_blit_texture, 0);
+        c.glBindVertexArray(self.image_vao);
         c.glUseProgram(0);
         try checkGl("init");
         return self;
@@ -375,6 +485,9 @@ pub const GlesRenderer = struct {
     pub fn deinit(self: *GlesRenderer) void {
         if (self.program != 0) c.glDeleteProgram(self.program);
         if (self.image_program != 0) c.glDeleteProgram(self.image_program);
+        if (self.blit_program != 0) c.glDeleteProgram(self.blit_program);
+        if (self.srgb_fbo != 0) c.glDeleteFramebuffers(1, &self.srgb_fbo);
+        if (self.srgb_tex != 0) c.glDeleteTextures(1, &self.srgb_tex);
         if (self.vao != 0) c.glDeleteVertexArrays(1, &self.vao);
         if (self.image_vao != 0) c.glDeleteVertexArrays(1, &self.image_vao);
         if (self.corner_vbo != 0) c.glDeleteBuffers(1, &self.corner_vbo);
@@ -390,6 +503,11 @@ pub const GlesRenderer = struct {
         self.page_sync.deinit(self.allocator);
         self.program = 0;
         self.image_program = 0;
+        self.blit_program = 0;
+        self.srgb_fbo = 0;
+        self.srgb_tex = 0;
+        self.srgb_w = 0;
+        self.srgb_h = 0;
         self.vao = 0;
         self.image_vao = 0;
         self.corner_vbo = 0;
@@ -549,6 +667,7 @@ pub const GlesRenderer = struct {
         viewport_w: u32,
         viewport_h: u32,
         images: ?*const ImageList = null,
+        blending: color.AlphaBlending = .native,
     };
 
     /// Text-only convenience wrapper: draw `list` with no image layers.
@@ -600,14 +719,35 @@ pub const GlesRenderer = struct {
         c.glDisable(@intCast(c.GL_SCISSOR_TEST));
         c.glEnable(@intCast(c.GL_BLEND));
         c.glBlendEquation(@intCast(c.GL_FUNC_ADD));
-        c.glBlendFunc(@intCast(c.GL_SRC_ALPHA), @intCast(c.GL_ONE_MINUS_SRC_ALPHA));
         c.glColorMask(@intCast(c.GL_TRUE), @intCast(c.GL_TRUE), @intCast(c.GL_TRUE), @intCast(c.GL_TRUE));
-        c.glClearColor(
-            @as(f32, @floatFromInt(frame.clear_rgb.r)) / 255.0,
-            @as(f32, @floatFromInt(frame.clear_rgb.g)) / 255.0,
-            @as(f32, @floatFromInt(frame.clear_rgb.b)) / 255.0,
-            1.0,
-        );
+
+        const use_linear = frame.blending != .native;
+        var saved_fbo: c.GLint = 0;
+        if (use_linear) {
+            // Render into an sRGB framebuffer so hardware blends in linear
+            // light and encodes to sRGB on write. The caller's framebuffer is
+            // restored (and the result blitted) after the frame.
+            c.glGetIntegerv(@intCast(c.GL_FRAMEBUFFER_BINDING), &saved_fbo);
+            try self.ensureSrgbTarget(viewport_w, viewport_h);
+            c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), self.srgb_fbo);
+            c.glBlendFunc(@intCast(c.GL_ONE), @intCast(c.GL_ONE_MINUS_SRC_ALPHA));
+            // ES 3.0 converts writes/clears to an sRGB attachment from linear
+            // light automatically; supply linear clear components.
+            c.glClearColor(
+                color.srgbToLinearByte(frame.clear_rgb.r),
+                color.srgbToLinearByte(frame.clear_rgb.g),
+                color.srgbToLinearByte(frame.clear_rgb.b),
+                1.0,
+            );
+        } else {
+            c.glBlendFunc(@intCast(c.GL_SRC_ALPHA), @intCast(c.GL_ONE_MINUS_SRC_ALPHA));
+            c.glClearColor(
+                @as(f32, @floatFromInt(frame.clear_rgb.r)) / 255.0,
+                @as(f32, @floatFromInt(frame.clear_rgb.g)) / 255.0,
+                @as(f32, @floatFromInt(frame.clear_rgb.b)) / 255.0,
+                1.0,
+            );
+        }
         c.glClear(@intCast(c.GL_COLOR_BUFFER_BIT));
 
         try self.syncAtlas(atlas);
@@ -635,18 +775,35 @@ pub const GlesRenderer = struct {
 
         const has_images = if (frame.images) |imgs| imgs.count() > 0 else false;
         if (!has_images) {
-            try self.drawQuadRange(0, quads.len, viewport_w, viewport_h);
+            try self.drawQuadRange(0, quads.len, viewport_w, viewport_h, frame.blending);
         } else {
             const n = quads.len;
             const clear_end: usize = @min(list.clear_end orelse 0, n);
             const bg_end: usize = @min(@max(list.backgrounds_end orelse 0, clear_end), n);
             const imgs = frame.images.?;
-            try self.drawQuadRange(0, clear_end, viewport_w, viewport_h);
-            try self.drawImages(imgs, .below_background, viewport_w, viewport_h);
-            try self.drawQuadRange(clear_end, bg_end, viewport_w, viewport_h);
-            try self.drawImages(imgs, .below_text, viewport_w, viewport_h);
-            try self.drawQuadRange(bg_end, n, viewport_w, viewport_h);
-            try self.drawImages(imgs, .above_text, viewport_w, viewport_h);
+            try self.drawQuadRange(0, clear_end, viewport_w, viewport_h, frame.blending);
+            try self.drawImages(imgs, .below_background, viewport_w, viewport_h, frame.blending);
+            try self.drawQuadRange(clear_end, bg_end, viewport_w, viewport_h, frame.blending);
+            try self.drawImages(imgs, .below_text, viewport_w, viewport_h, frame.blending);
+            try self.drawQuadRange(bg_end, n, viewport_w, viewport_h, frame.blending);
+            try self.drawImages(imgs, .above_text, viewport_w, viewport_h, frame.blending);
+        }
+
+        if (use_linear) {
+            c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), @intCast(saved_fbo));
+            c.glViewport(0, 0, @intCast(viewport_w), @intCast(viewport_h));
+            c.glDisable(@intCast(c.GL_BLEND));
+            c.glDisable(@intCast(c.GL_DEPTH_TEST));
+            c.glDisable(@intCast(c.GL_CULL_FACE));
+            c.glDisable(@intCast(c.GL_SCISSOR_TEST));
+            c.glUseProgram(self.blit_program);
+            c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+            c.glBindTexture(@intCast(c.GL_TEXTURE_2D), self.srgb_tex);
+            c.glUniform1i(self.u_blit_texture, 0);
+            c.glBindVertexArray(self.image_vao);
+            c.glDrawArrays(@intCast(c.GL_TRIANGLE_STRIP), 0, 4);
+            self.stats.draw_calls += 1;
+            c.glEnable(@intCast(c.GL_BLEND));
         }
 
         // Leave shared-context bindings tidy for the presenter/other GL code.
@@ -672,6 +829,7 @@ pub const GlesRenderer = struct {
         end: usize,
         viewport_w: u32,
         viewport_h: u32,
+        blending: color.AlphaBlending,
     ) !void {
         if (end <= start) return;
         const count = end - start;
@@ -680,6 +838,7 @@ pub const GlesRenderer = struct {
         c.glUniform2f(self.u_viewport, @floatFromInt(viewport_w), @floatFromInt(viewport_h));
         c.glUniform1i(self.u_atlas_alpha, 0);
         c.glUniform1i(self.u_atlas_color, 1);
+        c.glUniform1i(self.u_blending, @backingInt(blending));
 
         c.glActiveTexture(@intCast(c.GL_TEXTURE0));
         c.glBindTexture(@intCast(c.GL_TEXTURE_2D_ARRAY), self.alpha_tex);
@@ -691,7 +850,8 @@ pub const GlesRenderer = struct {
         c.glVertexAttribPointer(1, 4, @intCast(c.GL_FLOAT), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base));
         c.glVertexAttribPointer(2, 4, @intCast(c.GL_FLOAT), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base + 16));
         c.glVertexAttribPointer(3, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(base + 32));
-        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base + 36));
+        c.glVertexAttribPointer(4, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_TRUE), @sizeOf(Quad), ptrAt(base + 36));
+        c.glVertexAttribPointer(5, 4, @intCast(c.GL_UNSIGNED_BYTE), @intCast(c.GL_FALSE), @sizeOf(Quad), ptrAt(base + 40));
         c.glDrawArraysInstanced(@intCast(c.GL_TRIANGLE_STRIP), 0, 4, @intCast(count));
         self.stats.draw_calls += 1;
     }
@@ -702,13 +862,14 @@ pub const GlesRenderer = struct {
         layer: ImageLayer,
         viewport_w: u32,
         viewport_h: u32,
+        blending: color.AlphaBlending,
     ) !void {
         const items = images.layerItems(layer);
         if (items.len == 0) return;
         for (items) |raw| {
             const info = self.image_textures.get(raw.texture) orelse continue;
             const resolved = image_list.resolve(raw, info.width, info.height) orelse continue;
-            try self.drawImage(resolved, info.width, info.height, viewport_w, viewport_h);
+            try self.drawImage(resolved, info.width, info.height, viewport_w, viewport_h, blending);
         }
     }
 
@@ -719,6 +880,7 @@ pub const GlesRenderer = struct {
         tex_h: u32,
         viewport_w: u32,
         viewport_h: u32,
+        blending: color.AlphaBlending,
     ) !void {
         const fw: f32 = @floatFromInt(tex_w);
         const fh: f32 = @floatFromInt(tex_h);
@@ -743,6 +905,7 @@ pub const GlesRenderer = struct {
         c.glUniform4f(self.u_image_uv, uv_left, uv_top, uv_right, uv_bottom);
         c.glUniform1f(self.u_image_opacity, @as(f32, @floatFromInt(quad.opacity)) / 255.0);
         c.glUniform1i(self.u_image_sampler, 0);
+        c.glUniform1i(self.u_image_blending, @backingInt(blending));
         c.glActiveTexture(@intCast(c.GL_TEXTURE0));
         c.glBindTexture(@intCast(c.GL_TEXTURE_2D), @intCast(quad.texture));
         c.glBindVertexArray(self.image_vao);
@@ -751,6 +914,71 @@ pub const GlesRenderer = struct {
         self.stats.draw_calls += 1;
         self.stats.image_draws += 1;
         self.stats.image_count += 1;
+    }
+
+    // -- sRGB render target --------------------------------------------------
+
+    fn deleteSrgbTarget(self: *GlesRenderer) void {
+        if (self.srgb_fbo != 0) c.glDeleteFramebuffers(1, &self.srgb_fbo);
+        if (self.srgb_tex != 0) c.glDeleteTextures(1, &self.srgb_tex);
+        self.srgb_fbo = 0;
+        self.srgb_tex = 0;
+        self.srgb_w = 0;
+        self.srgb_h = 0;
+    }
+
+    /// Lazily create/reuse an offscreen `GL_SRGB8_ALPHA8` colour attachment
+    /// used by linear/linear-corrected blending. `renderFrame` blits it to the
+    /// caller's framebuffer in sRGB encoding when done.
+    fn ensureSrgbTarget(self: *GlesRenderer, w: u32, h: u32) !void {
+        if (self.srgb_fbo != 0 and self.srgb_w == w and self.srgb_h == h) return;
+        self.deleteSrgbTarget();
+        var tex: c.GLuint = 0;
+        c.glGenTextures(1, &tex);
+        if (tex == 0) return error.GenTextureFailed;
+        errdefer c.glDeleteTextures(1, &tex);
+        c.glActiveTexture(@intCast(c.GL_TEXTURE0));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), tex);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ALIGNMENT), 1);
+        c.glPixelStorei(@intCast(c.GL_UNPACK_ROW_LENGTH), 0);
+        c.glTexImage2D(
+            @intCast(c.GL_TEXTURE_2D),
+            0,
+            @intCast(c.GL_SRGB8_ALPHA8),
+            @intCast(w),
+            @intCast(h),
+            0,
+            @intCast(c.GL_RGBA),
+            @intCast(c.GL_UNSIGNED_BYTE),
+            null,
+        );
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MIN_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_MAG_FILTER), @intCast(c.GL_NEAREST));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_S), @intCast(c.GL_CLAMP_TO_EDGE));
+        c.glTexParameteri(@intCast(c.GL_TEXTURE_2D), @intCast(c.GL_TEXTURE_WRAP_T), @intCast(c.GL_CLAMP_TO_EDGE));
+        c.glBindTexture(@intCast(c.GL_TEXTURE_2D), 0);
+
+        var fbo: c.GLuint = 0;
+        c.glGenFramebuffers(1, &fbo);
+        if (fbo == 0) return error.GenFramebufferFailed;
+        errdefer c.glDeleteFramebuffers(1, &fbo);
+        c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), fbo);
+        c.glFramebufferTexture2D(
+            @intCast(c.GL_FRAMEBUFFER),
+            @intCast(c.GL_COLOR_ATTACHMENT0),
+            @intCast(c.GL_TEXTURE_2D),
+            tex,
+            0,
+        );
+        if (c.glCheckFramebufferStatus(@intCast(c.GL_FRAMEBUFFER)) != @as(c.GLenum, @intCast(c.GL_FRAMEBUFFER_COMPLETE))) {
+            c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), 0);
+            return error.SrgbTargetIncomplete;
+        }
+        c.glBindFramebuffer(@intCast(c.GL_FRAMEBUFFER), 0);
+        self.srgb_tex = tex;
+        self.srgb_fbo = fbo;
+        self.srgb_w = w;
+        self.srgb_h = h;
     }
 
     // -- atlas synchronisation ----------------------------------------------

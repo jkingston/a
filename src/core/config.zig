@@ -8,15 +8,16 @@
 //! Schema (also emitted verbatim by `seedDefault`):
 //!
 //! ```toml
-//! schema = 1                          # config schema version (currently 1)
+//! schema = 2                          # config schema version (currently 2)
 //! backend = "drm"                     # "drm" | "headless"
 //!
 //! [render]
 //! gpu = "auto"                        # "auto" | "on" | "off"
+//! alpha_blending = "linear_corrected" # "native" | "linear" | "linear_corrected"
 //!
 //! [font]
 //! family = "CaskaydiaCove NFM"
-//! size = 14.0                         # 4.0 .. 200.0 (pixels)
+//! size = 12.0                         # points, 4.0 .. 200.0
 //! weight = 400                        # 100 .. 900
 //!
 //! [theme]
@@ -132,10 +133,32 @@ pub const ScrollMethod = enum {
     }
 };
 
+pub const AlphaBlending = enum {
+    native,
+    linear,
+    linear_corrected,
+
+    pub fn name(self: AlphaBlending) []const u8 {
+        return switch (self) {
+            .native => "native",
+            .linear => "linear",
+            .linear_corrected => "linear_corrected",
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?AlphaBlending {
+        if (std.mem.eql(u8, s, "native")) return .native;
+        if (std.mem.eql(u8, s, "linear")) return .linear;
+        if (std.mem.eql(u8, s, "linear_corrected")) return .linear_corrected;
+        return null;
+    }
+};
+
 pub const FontConfig = struct {
     family: []const u8 = "CaskaydiaCove NFM",
-    /// Pixel size.
-    size: f32 = 14.0,
+    /// Font size in points (1 pt = 1/72 inch; rendered using the output's
+    /// physical PPI, falling back to 96 DPI when unknown).
+    size: f32 = 12.0,
     /// CSS-style weight (100..900).
     weight: u16 = 400,
 };
@@ -150,6 +173,10 @@ pub const RenderConfig = struct {
     /// is available and falls back to the CPU renderer on software DRM/GL;
     /// `on` forces an attempt; `off` always uses the CPU renderer.
     gpu: GpuMode = .auto,
+    /// Colour space for glyph alpha blending. `native` is sRGB-space blending;
+    /// `linear` blends in linear light; `linear_corrected` additionally keeps
+    /// the apparent stroke weight of native blending.
+    alpha_blending: AlphaBlending = .linear_corrected,
 };
 
 pub const ScrollbackConfig = struct {
@@ -216,6 +243,7 @@ pub const ParseError = toml.Error || error{
     UnknownOption,
     InvalidBackend,
     InvalidGpuMode,
+    InvalidAlphaBlending,
     InvalidGraphicsLimit,
     InvalidAccelProfile,
     InvalidClickMethod,
@@ -255,8 +283,8 @@ pub const ValidationError = error{
 pub const Config = struct {
     /// Owns all strings and the keybinding map. `deinit` frees everything.
     arena: std.heap.ArenaAllocator,
-    /// Config schema version; missing in old files means 1.
-    schema: u32 = 1,
+    /// Config schema version; only the current schema (2) is accepted.
+    schema: u32 = 2,
     backend: Backend = .drm,
     render: RenderConfig = .{},
     font: FontConfig = .{},
@@ -436,15 +464,16 @@ fn expectInt(v: toml.Value) ParseError!i64 {
 }
 
 fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
+    var schema_seen = false;
     var it = root.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const val = entry.value_ptr.*;
         if (std.mem.eql(u8, key, "schema")) {
             const i = try expectInt(val);
-            if (i < 1) return error.UnsupportedSchema;
-            if (i > 1) return error.UnsupportedSchema;
+            if (i != 2) return error.UnsupportedSchema;
             cfg.schema = @intCast(i);
+            schema_seen = true;
         } else if (std.mem.eql(u8, key, "backend")) {
             const s = try expectString(val);
             cfg.backend = if (std.mem.eql(u8, s, "drm"))
@@ -473,12 +502,13 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
             try applyShell(cfg, try expectTable(val));
         } else if (std.mem.eql(u8, key, "console")) {
             try applyConsole(cfg, try expectTable(val));
-        } else if (std.mem.eql(u8, key, "keys") or std.mem.eql(u8, key, "keybindings")) {
+        } else if (std.mem.eql(u8, key, "keys")) {
             try applyKeys(cfg, try expectTable(val));
         } else {
             return error.UnknownOption;
         }
     }
+    if (!schema_seen) return error.UnsupportedSchema;
 }
 
 fn applyRender(cfg: *Config, table: *const toml.Table) ParseError!void {
@@ -490,12 +520,15 @@ fn applyRender(cfg: *Config, table: *const toml.Table) ParseError!void {
             const s = try expectString(val);
             cfg.render.gpu = if (std.mem.eql(u8, s, "auto"))
                 .auto
-            else if (std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "gpu"))
+            else if (std.mem.eql(u8, s, "on"))
                 .on
-            else if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "cpu"))
+            else if (std.mem.eql(u8, s, "off"))
                 .off
             else
                 return error.InvalidGpuMode;
+        } else if (std.mem.eql(u8, key, "alpha_blending")) {
+            const s = try expectString(val);
+            cfg.render.alpha_blending = AlphaBlending.fromName(s) orelse return error.InvalidAlphaBlending;
         } else {
             return error.UnknownOption;
         }
@@ -852,15 +885,16 @@ pub const default_text =
     \\# a configuration — see `man a` / docs for the full reference.
     \\# Unknown keys or out-of-range values are reported as errors on startup/reload.
     \\
-    \\schema = 1                      # config schema version (currently 1)
+    \\schema = 2                      # config schema version (currently 2)
     \\backend = "drm"                 # "drm" | "headless"
     \\
     \\[render]
     \\gpu = "auto"                    # "auto" | "on" | "off"
+    \\alpha_blending = "linear_corrected" # "native" | "linear" | "linear_corrected"
     \\
     \\[font]
     \\family = "CaskaydiaCove NFM"
-    \\size = 14.0                      # pixels, 4.0 .. 200.0
+    \\size = 12.0                      # points, 4.0 .. 200.0
     \\weight = 400                     # 100 .. 900
     \\
     \\[theme]
@@ -942,16 +976,17 @@ test "default_text parses to the built-in defaults" {
     var defaults = Config.defaults(testing.allocator);
     defer defaults.deinit();
 
-    try testing.expectEqual(@as(u32, 1), from_text.schema);
+    try testing.expectEqual(@as(u32, 2), from_text.schema);
     try testing.expectEqual(defaults.backend, from_text.backend);
     try testing.expectEqual(Backend.drm, from_text.backend);
     try testing.expectEqualStrings(defaults.font.family, from_text.font.family);
-    try testing.expectEqual(@as(f32, 14.0), from_text.font.size);
+    try testing.expectEqual(@as(f32, 12.0), from_text.font.size);
     try testing.expectEqual(@as(u16, 400), from_text.font.weight);
     try testing.expectEqualStrings("solarized-light", from_text.theme.light);
     try testing.expectEqualStrings("solarized-dark", from_text.theme.dark);
     try testing.expectEqual(@as(usize, 100_000), from_text.scrollback.limit);
     try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
+    try testing.expectEqual(AlphaBlending.linear_corrected, from_text.render.alpha_blending);
     try testing.expectEqual(@as(u64, 32), from_text.graphics.kitty_storage_limit_mb);
     try testing.expectEqual(@as(f32, 6500.0), from_text.gamma.default);
     try testing.expectEqual(@as(f32, 2500.0), from_text.gamma.min);
@@ -979,7 +1014,11 @@ test "default_text parses to the built-in defaults" {
 
 test "parse overrides defaults and keeps unspecified values" {
     const src =
+        \\schema = 2
         \\backend = "headless"
+        \\[render]
+        \\gpu = "off"
+        \\alpha_blending = "linear"
         \\[font]
         \\family = "JetBrainsMono Nerd Font"
         \\size = 15
@@ -1015,6 +1054,8 @@ test "parse overrides defaults and keeps unspecified values" {
     defer cfg.deinit();
 
     try testing.expectEqual(Backend.headless, cfg.backend);
+    try testing.expectEqual(GpuMode.off, cfg.render.gpu);
+    try testing.expectEqual(AlphaBlending.linear, cfg.render.alpha_blending);
     try testing.expectEqualStrings("JetBrainsMono Nerd Font", cfg.font.family);
     try testing.expectEqual(@as(f32, 15.0), cfg.font.size);
     try testing.expectEqual(@as(u16, 600), cfg.font.weight);
@@ -1043,35 +1084,39 @@ test "parse overrides defaults and keeps unspecified values" {
 
 test "validation rejects bad values" {
     const cases = .{
-        .{ "backend = \"framebuffer\"\n", error.InvalidBackend },
-        .{ "backend = 1\n", error.InvalidOptionType },
-        .{ "unknown = true\n", error.UnknownOption },
-        .{ "[font]\nsize = 1.0\n", error.InvalidFontSize },
-        .{ "[font]\nsize = 500\n", error.InvalidFontSize },
-        .{ "[font]\nsize = \"big\"\n", error.InvalidOptionType },
-        .{ "[font]\nweight = 50\n", error.InvalidFontWeight },
-        .{ "[font]\nfamily = \"\"\n", error.InvalidFontFamily },
-        .{ "[font]\nother = 1\n", error.UnknownOption },
-        .{ "[theme]\ndark = \"../evil\"\n", error.InvalidThemeName },
-        .{ "[scrollback]\nlimit = -1\n", error.InvalidScrollback },
-        .{ "[scrollback]\nlimit = 2000000\n", error.InvalidScrollback },
-        .{ "[gamma]\nmin = 500\n", error.InvalidGamma },
-        .{ "[gamma]\nmax = 30000\n", error.InvalidGamma },
-        .{ "[gamma]\nmin = 8000\nmax = 7000\n", error.InvalidGamma },
-        .{ "[gamma]\ndefault = 9000\nmax = 8000\n", error.InvalidGamma },
-        .{ "[pointer]\naccel_profile = \"curve\"\n", error.InvalidAccelProfile },
-        .{ "[pointer]\naccel_speed = 1.5\n", error.InvalidAccelSpeed },
-        .{ "[pointer]\nscroll_multiplier = 0.01\n", error.InvalidScrollMultiplier },
-        .{ "[pointer]\ntap = \"yes\"\n", error.InvalidOptionType },
-        .{ "[shell]\ncommand = \"\"\nlogin = 1\n", error.InvalidOptionType },
-        .{ "schema = 2\n", error.UnsupportedSchema },
-        .{ "[console]\nlock_timeout = -1\n", error.InvalidConsoleTimeout },
-        .{ "[console]\ndpms_timeout = 99999999\n", error.InvalidConsoleTimeout },
-        .{ "[console]\nlock_on_vt_switch = \"yes\"\n", error.InvalidOptionType },
-        .{ "[console]\nunknown = 1\n", error.UnknownOption },
-        .{ "[keys]\n\"bad chord\" = \"copy\"\n", error.InvalidKeybinding },
-        .{ "[keys]\n\"ctrl+c\" = \"\"\n", error.InvalidKeybinding },
-        .{ "backend = \"drm\"\nbackend = \"drm\"\n", error.InvalidToml },
+        .{ "schema = 2\nbackend = \"framebuffer\"\n", error.InvalidBackend },
+        .{ "", error.UnsupportedSchema },
+        .{ "schema = 2\n[render]\ngpu = \"gpu\"\n", error.InvalidGpuMode },
+        .{ "schema = 2\n[render]\nalpha_blending = \"linear-corrected\"\n", error.InvalidAlphaBlending },
+        .{ "schema = 2\nkeybindings = {}\n", error.UnknownOption },
+        .{ "schema = 2\nbackend = 1\n", error.InvalidOptionType },
+        .{ "schema = 2\nunknown = true\n", error.UnknownOption },
+        .{ "schema = 2\n[font]\nsize = 1.0\n", error.InvalidFontSize },
+        .{ "schema = 2\n[font]\nsize = 500\n", error.InvalidFontSize },
+        .{ "schema = 2\n[font]\nsize = \"big\"\n", error.InvalidOptionType },
+        .{ "schema = 2\n[font]\nweight = 50\n", error.InvalidFontWeight },
+        .{ "schema = 2\n[font]\nfamily = \"\"\n", error.InvalidFontFamily },
+        .{ "schema = 2\n[font]\nother = 1\n", error.UnknownOption },
+        .{ "schema = 2\n[theme]\ndark = \"../evil\"\n", error.InvalidThemeName },
+        .{ "schema = 2\n[scrollback]\nlimit = -1\n", error.InvalidScrollback },
+        .{ "schema = 2\n[scrollback]\nlimit = 2000000\n", error.InvalidScrollback },
+        .{ "schema = 2\n[gamma]\nmin = 500\n", error.InvalidGamma },
+        .{ "schema = 2\n[gamma]\nmax = 30000\n", error.InvalidGamma },
+        .{ "schema = 2\n[gamma]\nmin = 8000\nmax = 7000\n", error.InvalidGamma },
+        .{ "schema = 2\n[gamma]\ndefault = 9000\nmax = 8000\n", error.InvalidGamma },
+        .{ "schema = 2\n[pointer]\naccel_profile = \"curve\"\n", error.InvalidAccelProfile },
+        .{ "schema = 2\n[pointer]\naccel_speed = 1.5\n", error.InvalidAccelSpeed },
+        .{ "schema = 2\n[pointer]\nscroll_multiplier = 0.01\n", error.InvalidScrollMultiplier },
+        .{ "schema = 2\n[pointer]\ntap = \"yes\"\n", error.InvalidOptionType },
+        .{ "schema = 2\n[shell]\ncommand = \"\"\nlogin = 1\n", error.InvalidOptionType },
+        .{ "schema = 1\n", error.UnsupportedSchema },
+        .{ "schema = 2\n[console]\nlock_timeout = -1\n", error.InvalidConsoleTimeout },
+        .{ "schema = 2\n[console]\ndpms_timeout = 99999999\n", error.InvalidConsoleTimeout },
+        .{ "schema = 2\n[console]\nlock_on_vt_switch = \"yes\"\n", error.InvalidOptionType },
+        .{ "schema = 2\n[console]\nunknown = 1\n", error.UnknownOption },
+        .{ "schema = 2\n[keys]\n\"bad chord\" = \"copy\"\n", error.InvalidKeybinding },
+        .{ "schema = 2\n[keys]\n\"ctrl+c\" = \"\"\n", error.InvalidKeybinding },
+        .{ "schema = 2\nbackend = \"drm\"\nbackend = \"drm\"\n", error.InvalidToml },
     };
     inline for (cases) |case| {
         const res = Config.parse(testing.allocator, case[0]);
@@ -1164,13 +1209,13 @@ test "load, seedDefault and reload roundtrip" {
     // Seeding again must not overwrite user edits.
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = seeded_path,
-        .data = "backend = \"headless\"\n[font]\nsize = 18\n",
+        .data = "schema = 2\nbackend = \"headless\"\n[font]\nsize = 18\n",
     });
     const again = try seedDefault(io, testing.allocator, env.environ());
     defer testing.allocator.free(again);
     const text2 = try std.Io.Dir.cwd().readFileAlloc(io, again, testing.allocator, .limited(max_config_bytes));
     defer testing.allocator.free(text2);
-    try testing.expectEqualStrings("backend = \"headless\"\n[font]\nsize = 18\n", text2);
+    try testing.expectEqualStrings("schema = 2\nbackend = \"headless\"\n[font]\nsize = 18\n", text2);
 
     var loaded2 = try load(io, testing.allocator, env.environ());
     defer loaded2.deinit(testing.allocator);
@@ -1180,7 +1225,7 @@ test "load, seedDefault and reload roundtrip" {
     try testing.expectEqual(@as(f32, 18.0), loaded2.config.font.size);
 
     // Invalid config file surfaces the parse error.
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = seeded_path, .data = "backend = \"nope\"\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = seeded_path, .data = "schema = 2\nbackend = \"nope\"\n" });
     try testing.expectError(error.InvalidBackend, load(io, testing.allocator, env.environ()));
 }
 
@@ -1201,6 +1246,7 @@ test "shell resolution and argv" {
     try testing.expectEqualStrings("/bin/sh", cfg.shellCommand(env_no_shell.environ()));
 
     var cfg2 = try Config.parse(testing.allocator,
+        \\schema = 2
         \\[shell]
         \\command = "/usr/bin/fish"
         \\login = true
@@ -1223,6 +1269,6 @@ test "putKeybinding copies strings into the config arena" {
 }
 
 test "unknown gamma keys report UnknownOption regardless of value type" {
-    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "[gamma]\nbogus = \"x\"\n"));
-    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "[gamma]\nbogus = 1\n"));
+    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "schema = 2\n[gamma]\nbogus = \"x\"\n"));
+    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "schema = 2\n[gamma]\nbogus = 1\n"));
 }

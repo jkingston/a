@@ -99,7 +99,7 @@ pub const Theme = struct {
     arena: std.heap.ArenaAllocator,
     meta: Meta,
     /// Template placeholder name -> replacement string. Includes meta.*,
-    /// every colour token, ANSI slots (ansi.<name>, ansi.colorNN) and the
+    /// every colour token, ANSI slots (ansi.<name>, ansi.extended.colorNN) and the
     /// compiler-derived cterm.* fallback indices.
     tokens: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Colour token name -> parsed RGB. Used by the contrast checker.
@@ -121,7 +121,7 @@ pub const Theme = struct {
     }
 
     /// ANSI slot lookup by index: 0-7 base names, 8-15 bright_* names,
-    /// 16-255 sparse `ansi.colorNN` overrides (null when not overridden).
+    /// 16-255 sparse `ansi.extended.colorNN` overrides (null when not overridden).
     pub fn ansiColor(self: *const Theme, index: u8) ?Rgb {
         var buf: [24]u8 = undefined;
         if (index < 8) {
@@ -132,7 +132,7 @@ pub const Theme = struct {
             const name = std.fmt.bufPrint(&buf, "ansi.{s}", .{ANSI_BRIGHT[index - 8]}) catch unreachable;
             return self.colors.get(name);
         }
-        const name = std.fmt.bufPrint(&buf, "ansi.color{d}", .{index}) catch unreachable;
+        const name = std.fmt.bufPrint(&buf, "ansi.extended.color{d}", .{index}) catch unreachable;
         return self.colors.get(name);
     }
 
@@ -282,11 +282,9 @@ pub const Theme = struct {
                 return error.InvalidTheme;
             };
             const key_owned = try a.dupe(u8, key); // `key` lives in the temporary TOML doc
-            const alias = try std.fmt.allocPrint(a, "ansi.color{d}", .{index});
             const hex = try dupeHex(a, rgb);
             try theme.tokens.put(a, key_owned, hex);
-            try theme.tokens.put(a, alias, hex);
-            try theme.colors.put(a, alias, rgb);
+            try theme.colors.put(a, key_owned, rgb);
             theme.extended_count += 1;
         }
 
@@ -468,6 +466,19 @@ pub const contrast_rules = [_]Rule{
     .{ .left = "syntax.constant", .right = "bg", .minimum = 4.5 },
     .{ .left = "syntax.operator", .right = "bg", .minimum = 4.5 },
     .{ .left = "syntax.comment", .right = "bg", .minimum = 3.0 },
+    // Chromatic ANSI foregrounds (structural black/white are excluded).
+    .{ .left = "ansi.red", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.green", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.yellow", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.blue", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.magenta", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.cyan", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_red", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_green", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_yellow", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_blue", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_magenta", .right = "bg", .minimum = 4.5 },
+    .{ .left = "ansi.bright_cyan", .right = "bg", .minimum = 4.5 },
     // Diff
     .{ .left = "diff.added", .right = "bg", .minimum = 4.5 },
     .{ .left = "diff.removed", .right = "bg", .minimum = 4.5 },
@@ -586,9 +597,9 @@ test "parse extended ANSI overrides and light cterm tokens" {
     defer theme.deinit();
     try std.testing.expectEqual(Appearance.light, theme.meta.appearance);
     try std.testing.expectEqual(@as(usize, 2), theme.extended_count);
-    try std.testing.expectEqualStrings("#abcdef", theme.getToken("ansi.color16").?);
     try std.testing.expectEqualStrings("#abcdef", theme.getToken("ansi.extended.color16").?);
-    try std.testing.expectEqualStrings("#ff0000", theme.getToken("ansi.color196").?);
+    try std.testing.expectEqualStrings("#ff0000", theme.getToken("ansi.extended.color196").?);
+    try std.testing.expect(theme.getToken("ansi.color16") == null);
     try std.testing.expect(theme.ansiColor(196).?.eql(Rgb{ .r = 0xff, .g = 0, .b = 0 }));
     try std.testing.expectEqualStrings("0", theme.getToken("cterm.fg").?);
     try std.testing.expectEqualStrings("7", theme.getToken("cterm.bg").?);

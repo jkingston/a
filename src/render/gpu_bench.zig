@@ -33,7 +33,7 @@ const Options = struct {
     rows: ?u32 = null,
     kind: FontKind = .fallback,
     family: []const u8 = "DejaVu Sans Mono",
-    size_px: f32 = 14.0,
+    size_pt: f32 = 14.0,
     frames: usize = 120,
     warmup: usize = 15,
     atlas: u16 = 1024,
@@ -85,7 +85,7 @@ fn parseArgs(args: []const []const u8, opts: *Options) bool {
         } else if (std.mem.eql(u8, a, "--size")) {
             i += 1;
             if (i >= args.len) return false;
-            opts.size_px = std.fmt.parseFloat(f32, args[i]) catch return false;
+            opts.size_pt = std.fmt.parseFloat(f32, args[i]) catch return false;
         } else {
             return false;
         }
@@ -304,7 +304,7 @@ fn benchFont(
     std.debug.print(
         \\
         \\== [{s}] {d}x{d} cells ({d}x{d} px)  {d} frames  GL: {s} | {s} ==
-        \\  quads/frame: {d} (solid {d}, glyph {d})  draw calls: {d}  geometry: {d} B/frame (40 B/quad)
+        \\  quads/frame: {d} (solid {d}, glyph {d})  draw calls: {d}  geometry: {d} B/frame (44 B/quad)
         \\  atlas {d}x{d}: avg {d} B/frame uploaded, full-upload frames {d}/{d}, cached glyphs {d}
         \\
     , .{
@@ -359,7 +359,8 @@ fn runPreset(allocator: std.mem.Allocator, opts: Options, cols: u32, rows: u32) 
         .native => {
             var font = try font_mod.Font.init(allocator, .{
                 .family = opts.family,
-                .size_px = opts.size_px,
+                .size_pt = opts.size_pt,
+                .dpi = 72.0,
                 .use_system_fonts = true,
             });
             defer font.deinit();

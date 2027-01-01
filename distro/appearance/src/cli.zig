@@ -63,9 +63,7 @@ pub const usage =
     \\Environment:
     \\  XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_DATA_DIRS, XDG_STATE_HOME, XDG_RUNTIME_DIR
     \\  A_THEMES_DIR        dev override for the theme catalog + templates directory
-    \\                      (deprecated fallback: DISTRO_THEMES_DIR)
     \\  A_ACTL              path to the actl binary (default: search PATH)
-    \\                      (deprecated fallback: DISTRO_ACTL)
     \\
 ;
 

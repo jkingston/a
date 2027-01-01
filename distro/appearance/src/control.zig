@@ -91,11 +91,10 @@ fn describeTerm(allocator: std.mem.Allocator, term: std.process.Child.Term) []co
     };
 }
 
-/// Locates the `actl` binary: `$A_ACTL` if set (with deprecated
-/// `$DISTRO_ACTL` fallback), else the first `actl` regular file along
-/// `$PATH`. Returns a path allocated with `allocator`.
+/// Locates the `actl` binary: `$A_ACTL` if set, else the first `actl`
+/// regular file along `$PATH`. Returns a path allocated with `allocator`.
 pub fn locateActl(allocator: std.mem.Allocator, io: Io, env: env_mod.Env) ?[]const u8 {
-    if (actlOverride(env, "A_ACTL", "DISTRO_ACTL")) |override| {
+    if (actlOverride(env, "A_ACTL")) |override| {
         return allocator.dupe(u8, override) catch null;
     }
     const path_env = env.get("PATH") orelse return null;
@@ -110,11 +109,9 @@ pub fn locateActl(allocator: std.mem.Allocator, io: Io, env: env_mod.Env) ?[]con
     return null;
 }
 
-fn actlOverride(env: env_mod.Env, primary: []const u8, deprecated: []const u8) ?[]const u8 {
-    for ([_][]const u8{ primary, deprecated }) |key| {
-        if (env.get(key)) |value| {
-            if (value.len > 0) return value;
-        }
+fn actlOverride(env: env_mod.Env, key: []const u8) ?[]const u8 {
+    if (env.get(key)) |value| {
+        if (value.len > 0) return value;
     }
     return null;
 }
@@ -189,17 +186,12 @@ test "send uses A_ACTL, captures output, and skips when actl is absent" {
     const no_actl = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{});
     try std.testing.expect(locateActl(a, io, no_actl) == null);
 
-    // Deprecated DISTRO_ACTL fallback is still honored when A_ACTL is absent,
-    // and A_ACTL wins when both are set.
-    const legacy_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
-        .{ .key = "DISTRO_ACTL", .value = "/bin/echo" },
+    // Only A_ACTL is recognized.
+    const old_key = "DISTRO_" ++ "ACTL";
+    const old_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
+        .{ .key = old_key, .value = "/bin/echo" },
     });
-    try std.testing.expectEqualStrings("/bin/echo", locateActl(a, io, legacy_env).?);
-    const both_env = env_mod.Env.fromPairs(&[_]env_mod.Env.Entry{
-        .{ .key = "A_ACTL", .value = "/bin/echo" },
-        .{ .key = "DISTRO_ACTL", .value = "/usr/bin/false" },
-    });
-    try std.testing.expectEqualStrings("/bin/echo", locateActl(a, io, both_env).?);
+    try std.testing.expect(locateActl(a, io, old_env) == null);
 }
 
 test "locateActl searches PATH entries in order" {

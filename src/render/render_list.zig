@@ -4,7 +4,7 @@
 //! that records every fill and glyph as one compact `Quad` for the GLES3
 //! instanced renderer in `gles_renderer.zig`.
 //!
-//! **Quad layout (40 bytes, 4-byte aligned).** One instance = one rectangle:
+//! **Quad layout (44 bytes, 4-byte aligned).** One instance = one rectangle:
 //!
 //! ```text
 //! offset  size  field   meaning
@@ -12,16 +12,16 @@
 //!  16      16   u0..v1  normalized atlas UV rect (v=0 is the first atlas row)
 //!  32       4   rgba    straight-alpha colour (normalized u8); rgb = fill or
 //!                       text colour, a = opacity multiplier
-//!  36       1   kind    QuadKind: 0 solid, 1 alpha glyph, 2 RGBA colour glyph
-//!  37       1   layer   atlas texture-array layer (per format)
-//!  38       2   pad     reserved, zero
+//!  36       4   bg      resolved cell background RGB + 255 (gamma blending)
+//!  40       1   kind    QuadKind: 0 solid, 1 alpha glyph, 2 RGBA colour glyph
+//!  41       1   layer   atlas texture-array layer (per format)
+//!  42       2   pad     reserved, zero
 //! ```
 //!
 //! The renderer binds two `GL_TEXTURE_2D_ARRAY` atlases (an `R8` array for
 //! `alpha` glyph pages and an `RGBA8` array for `rgba` colour-glyph pages);
 //! `kind` selects the shader path and `layer` the array slice, so the whole
-//! terminal cell list still draws in a single instanced call. Solid fills keep
-//! the historical sentinel `u0 < 0` in addition to `kind == .solid`.
+//! terminal cell list still draws in a single instanced call.
 //!
 //! **Atlas lifecycle.** `grid.paint` brackets a pass with `Atlas.beginFrame` /
 //! `endFrame`: every page it looks up or inserts into is pinned for the pass,
@@ -55,7 +55,7 @@ pub const QuadKind = enum(u8) {
 
 /// One quad in device pixels (top-left origin, y down). See the file header
 /// for the byte layout. `layer` is the texture-array slice within the selected
-/// format; `u0 < 0` marks solid fills.
+/// format; `kind` selects the shader path.
 pub const Quad = extern struct {
     x: f32,
     y: f32,
@@ -66,15 +66,16 @@ pub const Quad = extern struct {
     u1: f32,
     v1: f32,
     rgba: [4]u8,
+    bg: [4]u8,
     kind: QuadKind,
     layer: u8,
     pad: [2]u8,
 };
 
 comptime {
-    if (@sizeOf(Quad) != 40) @compileError("Quad must stay 40 bytes (instanced attribute layout)");
-    if (@offsetOf(Quad, "kind") != 36 or @offsetOf(Quad, "layer") != 37)
-        @compileError("Quad meta attribute must stay at byte offset 36");
+    if (@sizeOf(Quad) != 44) @compileError("Quad must stay 44 bytes (instanced attribute layout)");
+    if (@offsetOf(Quad, "bg") != 36 or @offsetOf(Quad, "kind") != 40 or @offsetOf(Quad, "layer") != 41)
+        @compileError("Quad attributes must stay at byte offsets 36/40/41");
 }
 
 pub const RenderList = struct {
@@ -117,7 +118,7 @@ pub const RenderList = struct {
         return self.quads.items.len;
     }
 
-    /// Bytes uploaded per frame for the instanced quad buffer (40 B/quad).
+    /// Bytes uploaded per frame for the instanced quad buffer (44 B/quad).
     pub fn uploadBytes(self: *const RenderList) usize {
         return self.quads.items.len * @sizeOf(Quad);
     }
@@ -129,11 +130,12 @@ pub const RenderList = struct {
             .y = @floatFromInt(y),
             .w = @floatFromInt(w),
             .h = @floatFromInt(h),
-            .u0 = -1,
-            .v0 = -1,
-            .u1 = -1,
-            .v1 = -1,
+            .u0 = 0,
+            .v0 = 0,
+            .u1 = 0,
+            .v1 = 0,
             .rgba = .{ rgb.r, rgb.g, rgb.b, 255 },
+            .bg = .{ 0, 0, 0, 255 },
             .kind = .solid,
             .layer = 0,
             .pad = .{ 0, 0 },
@@ -146,7 +148,9 @@ pub const RenderList = struct {
 
     /// Append one atlas glyph quad. `atlas` supplies the page dimensions, the
     /// page format (`.alpha` / `.rgba`) and the page's texture-array layer.
-    /// `rgb` is the cell foreground (used by `.alpha`; ignored by `.rgba`).
+    /// `rgb` is the cell foreground (used by `.alpha`; ignored by `.rgba`);
+    /// `bg` is the resolved cell background (used by linear-corrected glyph
+    /// blending).
     pub fn appendGlyph(
         self: *RenderList,
         atlas: *const Atlas,
@@ -154,6 +158,7 @@ pub const RenderList = struct {
         x: i32,
         y: i32,
         rgb: Rgb,
+        bg: Rgb,
     ) void {
         if (entry.w == 0 or entry.h == 0) return;
         if (entry.page >= atlas.pageCount()) return;
@@ -179,6 +184,7 @@ pub const RenderList = struct {
             .u1 = uv_u1,
             .v1 = uv_v1,
             .rgba = .{ rgb.r, rgb.g, rgb.b, 255 },
+            .bg = .{ bg.r, bg.g, bg.b, 255 },
             .kind = kind,
             .layer = @intCast(page.layer),
             .pad = .{ 0, 0 },
@@ -194,9 +200,6 @@ pub const RenderList = struct {
 /// `grid.PaintSink` that records quads into a `RenderList`.
 pub const Target = struct {
     list: *RenderList,
-    /// Retained for compatibility; pinned-page eviction means atlas texels
-    /// referenced earlier in a pass are never invalidated mid-frame.
-    cleared_mid_frame: bool = false,
 
     pub fn init(list: *RenderList) Target {
         return .{ .list = list };
@@ -208,7 +211,6 @@ pub const Target = struct {
             .fill_rect = fillRectFn,
             .glyph = glyphFn,
             .boundary = boundaryFn,
-            .flush = flushFn,
         };
     }
 
@@ -217,9 +219,10 @@ pub const Target = struct {
         self.list.appendSolid(x, y, w, h, rgb);
     }
 
-    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: AtlasEntry, x: i32, y: i32, rgb: Rgb) void {
+    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: AtlasEntry, x: i32, y: i32, fg: Rgb, bg: Rgb, blending: color.AlphaBlending) void {
+        _ = blending;
         const self: *Target = @ptrCast(@alignCast(ctx));
-        self.list.appendGlyph(atlas, entry, x, y, rgb);
+        self.list.appendGlyph(atlas, entry, x, y, fg, bg);
     }
 
     fn boundaryFn(ctx: *anyopaque, mark: grid.PaintMark) void {
@@ -228,12 +231,6 @@ pub const Target = struct {
             .grid_background => self.list.clear_end = self.list.quads.items.len,
             .cell_backgrounds => self.list.backgrounds_end = self.list.quads.items.len,
         }
-    }
-
-    fn flushFn(ctx: *anyopaque, atlas: *const Atlas) void {
-        const self: *Target = @ptrCast(@alignCast(ctx));
-        _ = atlas;
-        self.cleared_mid_frame = true;
     }
 };
 
@@ -266,8 +263,8 @@ pub fn build(
 
 const testing = std.testing;
 
-test "RenderList encodes solid/alpha/RGBA quads in 40-byte instances" {
-    try testing.expectEqual(@as(usize, 40), @sizeOf(Quad));
+test "RenderList encodes solid/alpha/RGBA quads in 44-byte instances" {
+    try testing.expectEqual(@as(usize, 44), @sizeOf(Quad));
     var list = RenderList.init(testing.allocator);
     defer list.deinit();
 
@@ -278,11 +275,10 @@ test "RenderList encodes solid/alpha/RGBA quads in 40-byte instances" {
     try testing.expectEqual(@as(f32, 4), q.y);
     try testing.expectEqual(@as(f32, 6), q.w);
     try testing.expectEqual(@as(f32, 9), q.h);
-    try testing.expect(q.u0 < 0 and q.v0 < 0 and q.u1 < 0 and q.v1 < 0);
     try testing.expectEqual(QuadKind.solid, q.kind);
     try testing.expectEqual(@as(u8, 0), q.layer);
     try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 255 }, &q.rgba);
-    try testing.expectEqual(@as(usize, 40), list.uploadBytes());
+    try testing.expectEqual(@as(usize, 44), list.uploadBytes());
 
     // Degenerate fills are skipped.
     list.appendSolid(0, 0, 0, 5, Rgb.fromHex(0));
@@ -299,9 +295,9 @@ test "RenderList encodes solid/alpha/RGBA quads in 40-byte instances" {
     defer atlas.deinit();
     const cov = [_]u8{ 255, 128, 0, 255 };
     const alpha_entry = try atlas.addSynthetic(GlyphKey.forCodepoint('A', .{}), 2, 2, &cov);
-    list.appendGlyph(&atlas, .{ .x = 0, .y = 0, .w = 0, .h = 0 }, 0, 0, Rgb.fromHex(0xFFFFFF));
+    list.appendGlyph(&atlas, .{ .x = 0, .y = 0, .w = 0, .h = 0 }, 0, 0, Rgb.fromHex(0xFFFFFF), Rgb.fromHex(0));
     try testing.expectEqual(@as(usize, 0), list.count());
-    list.appendGlyph(&atlas, alpha_entry, 10, 20, Rgb.fromHex(0xABCDEF));
+    list.appendGlyph(&atlas, alpha_entry, 10, 20, Rgb.fromHex(0xABCDEF), Rgb.fromHex(0x112233));
     try testing.expectEqual(@as(usize, 1), list.count());
     const g = list.quads.items[0];
     try testing.expectApproxEqAbs(@as(f32, 0.0 / 1024.0), g.u0, 1e-7);
@@ -311,17 +307,18 @@ test "RenderList encodes solid/alpha/RGBA quads in 40-byte instances" {
     try testing.expectEqual(QuadKind.alpha, g.kind);
     try testing.expectEqual(@as(u8, 0), g.layer);
     try testing.expectEqualSlices(u8, &.{ 0xAB, 0xCD, 0xEF, 255 }, &g.rgba);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 255 }, &g.bg);
 
     const rgba_px = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
     const rgba_entry = try atlas.addSyntheticRgba(GlyphKey.forCodepoint(0x1F600, .{}), 2, 2, &rgba_px);
-    list.appendGlyph(&atlas, rgba_entry, 30, 40, Rgb.fromHex(0));
+    list.appendGlyph(&atlas, rgba_entry, 30, 40, Rgb.fromHex(0), Rgb.fromHex(0x112233));
     const c = list.quads.items[1];
     try testing.expectEqual(QuadKind.rgba, c.kind);
     try testing.expectEqual(@as(u8, 0), c.layer); // layer within RGBA array
     try testing.expectEqual(@as(usize, 0), list.solid_count);
     try testing.expectEqual(@as(usize, 2), list.glyph_count);
     try testing.expectEqual(@as(usize, 1), list.color_glyph_count);
-    try testing.expectEqual(@as(usize, 80), list.uploadBytes());
+    try testing.expectEqual(@as(usize, 88), list.uploadBytes());
 }
 
 const RelTestColorFont = struct {

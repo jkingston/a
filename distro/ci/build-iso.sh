@@ -15,7 +15,7 @@
 # The ISO is a local build artifact: nothing here uploads or publishes it, and
 # the GitHub release publisher refuses to include *.iso files.
 #
-# Signing: A_SIGN_KEY (or GPGKEY) is required for proper builds; it signs
+# Signing: A_SIGN_KEY is required for proper builds; it signs
 # both the published repository and the offline repository embedded in the
 # ISO. For local experiments without keys use --insecure (unsigned, and the
 # live pacman config uses SigLevel = Optional TrustAll).
@@ -29,21 +29,21 @@ source "$SCRIPT_DIR/lib/common.sh"
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 DISTRO_DIR="$REPO_ROOT/distro"
 
-VERSION=${A_PKGVER:-${DISTRO_PKGVER:-0.1.0}}
-ISO_VERSION=${A_ISO_VERSION:-${DISTRO_ISO_VERSION:-$VERSION}}
-OUT_DIR=${A_OUT:-${DISTRO_OUT:-$SCRIPT_DIR/out}}
-WORK_BASE=${A_ISO_WORK:-${DISTRO_ISO_WORK:-}}
-ARCH=${A_ARCH:-${DISTRO_ARCH:-x86_64}}
-ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-${DISTRO_ONLINE_REPO_URL:-https://github.com/jkingston/a/releases/latest/download}}
-SIGN_KEY=${A_SIGN_KEY:-${DISTRO_SIGN_KEY:-${GPGKEY:-}}}
-PUBKEY_FILE=${A_PUBKEY_FILE:-${DISTRO_PUBKEY_FILE:-}}
-KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-${DISTRO_KEY_FINGERPRINT:-}}
-MIRRORLIST=${A_MIRRORLIST:-${DISTRO_MIRRORLIST:-/etc/pacman.d/mirrorlist}}
+VERSION=${A_PKGVER:-0.1.0}
+ISO_VERSION=${A_ISO_VERSION:-$VERSION}
+OUT_DIR=${A_OUT:-$SCRIPT_DIR/out}
+WORK_BASE=${A_ISO_WORK:-}
+ARCH=${A_ARCH:-x86_64}
+ONLINE_REPO_URL=${A_ONLINE_REPO_URL:-https://github.com/jkingston/a/releases/latest/download}
+SIGN_KEY=${A_SIGN_KEY:-}
+PUBKEY_FILE=${A_PUBKEY_FILE:-}
+KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-}
+MIRRORLIST=${A_MIRRORLIST:-/etc/pacman.d/mirrorlist}
 DRY_RUN=${DRY_RUN:-0}
 INSECURE=0
 SKIP_REPO=0
 KEEP_WORK=0
-OFFLINE_REPO_DIR=${A_OFFLINE_REPO_DIR:-${DISTRO_OFFLINE_REPO_DIR:-}}
+OFFLINE_REPO_DIR=${A_OFFLINE_REPO_DIR:-}
 AUR_TMP=
 
 # Target install closure. Must be a superset of what a-install selects
@@ -211,7 +211,7 @@ if ((!INSECURE)) && [[ -z $SIGN_KEY ]]; then
 		[[ -f "$OFFLINE_REPO_DIR/a.db.tar.gz.sig" || -f "$OFFLINE_REPO_DIR/a.db.sig" ]] ||
 			die "--offline-repo is not signature-signed and no A_SIGN_KEY is set (use --insecure for development builds)"
 	else
-		die "no signing key: set A_SIGN_KEY (or GPGKEY), or pass --insecure for an unsigned development ISO"
+		die "no signing key: set A_SIGN_KEY, or pass --insecure for an unsigned development ISO"
 	fi
 fi
 if ((INSECURE)); then

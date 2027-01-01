@@ -44,9 +44,7 @@ pub const Paths = struct {
     cache_home: []const u8,
     runtime_dir: ?[]const u8,
     data_dirs: []const []const u8,
-    /// `$A_THEMES_DIR` (absolute, dev/test override) when set. The
-    /// deprecated `$DISTRO_THEMES_DIR` fallback is honored when the new
-    /// variable is absent or invalid.
+    /// `$A_THEMES_DIR` (absolute, dev/test override) when set.
     themes_override: ?[]const u8,
 
     pub fn deinit(self: *Paths) void {
@@ -98,11 +96,9 @@ pub const Paths = struct {
         }
         paths.data_dirs = try dirs.toOwnedSlice(a);
 
-        // Dev-only override: `A_THEMES_DIR` is primary; the deprecated
-        // `DISTRO_THEMES_DIR` is accepted as a fallback for one cycle. Like
-        // the XDG variables the value must be absolute so path resolution
-        // stays independent of the cwd.
-        if (absoluteOverride(env, "A_THEMES_DIR", "DISTRO_THEMES_DIR")) |override| {
+        // Dev-only override: like the XDG variables the value must be
+        // absolute so path resolution stays independent of the cwd.
+        if (absoluteOverride(env, "A_THEMES_DIR")) |override| {
             paths.themes_override = try a.dupe(u8, override);
         }
         return paths;
@@ -181,13 +177,10 @@ pub const Paths = struct {
     }
 };
 
-/// Returns the first absolute, non-empty override from the primary variable
-/// or the deprecated alias (accepted for one cycle).
-fn absoluteOverride(env: Env, primary: []const u8, deprecated: []const u8) ?[]const u8 {
-    for ([_][]const u8{ primary, deprecated }) |key| {
-        if (env.get(key)) |value| {
-            if (value.len > 0 and std.fs.path.isAbsolute(value)) return value;
-        }
+/// Returns the first absolute, non-empty value for `key`.
+fn absoluteOverride(env: Env, key: []const u8) ?[]const u8 {
+    if (env.get(key)) |value| {
+        if (value.len > 0 and std.fs.path.isAbsolute(value)) return value;
     }
     return null;
 }
@@ -338,24 +331,24 @@ test "A_THEMES_DIR override replaces catalog roots and templates root" {
     try std.testing.expectEqualStrings("/opt/dev/themes/templates", troot);
 }
 
-test "A_THEMES_DIR wins over deprecated DISTRO_THEMES_DIR fallback" {
+test "A_THEMES_DIR is the only theme catalog override" {
+    const old_key = "DISTRO_" ++ "THEMES_DIR";
     const pairs = [_]Env.Entry{
         .{ .key = "HOME", .value = "/home/alice" },
-        .{ .key = "A_THEMES_DIR", .value = "/opt/new/themes" },
-        .{ .key = "DISTRO_THEMES_DIR", .value = "/opt/old/themes" },
+        .{ .key = "A_THEMES_DIR", .value = "/opt/themes" },
+        .{ .key = old_key, .value = "/opt/old/themes" },
     };
     var paths = try Paths.fromEnv(std.testing.allocator, envOf(&pairs));
     defer paths.deinit();
-    try std.testing.expectEqualStrings("/opt/new/themes", paths.themes_override.?);
+    try std.testing.expectEqualStrings("/opt/themes", paths.themes_override.?);
 
-    // Deprecated fallback still works when the new variable is absent.
-    const fallback_pairs = [_]Env.Entry{
+    const old_only = [_]Env.Entry{
         .{ .key = "HOME", .value = "/home/alice" },
-        .{ .key = "DISTRO_THEMES_DIR", .value = "/opt/legacy/themes" },
+        .{ .key = old_key, .value = "/opt/old/themes" },
     };
-    var fallback_paths = try Paths.fromEnv(std.testing.allocator, envOf(&fallback_pairs));
-    defer fallback_paths.deinit();
-    try std.testing.expectEqualStrings("/opt/legacy/themes", fallback_paths.themes_override.?);
+    var old_paths = try Paths.fromEnv(std.testing.allocator, envOf(&old_only));
+    defer old_paths.deinit();
+    try std.testing.expect(old_paths.themes_override == null);
 }
 
 test "templatesRoot picks the first root containing templates/manifest.toml" {

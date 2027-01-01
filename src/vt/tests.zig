@@ -1953,3 +1953,88 @@ test "Kitty graphics: PNG needs sys decoder; decoded image fetches as RGBA" {
     try testing.expectEqual(@as(usize, 4), px.expected_len);
     try testing.expectEqualSlices(u8, &.{ 200, 100, 50, 255 }, px.pixels);
 }
+
+test "Kitty graphics: Unicode placeholder virtual placement scrolls and resizes" {
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 20,
+        .rows = 6,
+        .kitty_storage_limit = 16 * 1024 * 1024,
+        .foreground = FG,
+        .background = BG,
+    });
+    defer term.deinit();
+    var snap = vt.Snapshot.init(testing.allocator);
+    defer snap.deinit();
+
+    // 2x2 RGBA image; transmit only (no placement yet) then create a virtual
+    // placement occupying 2 columns x 2 rows.
+    const px = [_]u8{
+        255, 0, 0,   255, 0,   255, 0, 255,
+        0,   0, 255, 255, 255, 255, 0, 255,
+    };
+    var b64: [64]u8 = undefined;
+    const n = std.base64.standard.Encoder.calcSize(px.len);
+    _ = std.base64.standard.Encoder.encode(b64[0..n], &px);
+    var seq_buf: [256]u8 = undefined;
+    try term.feed(try std.fmt.bufPrint(&seq_buf, "\x1b_Ga=t,f=32,s=2,v=2,i=42,q=2;{s}\x1b\\", .{b64[0..n]}));
+    try term.feed("\x1b_Ga=p,U=1,i=42,c=2,r=2,q=2\x1b\\");
+
+    // Print a 2x2 grid of U+10EEEE placeholders with row/column diacritics.
+    // U+0305 = 0, U+030D = 1. Foreground colour 42 carries the image id.
+    try term.feed("\x1b[2;3H\x1b[38;5;42m");
+    try term.feed("\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\r\n");
+    try term.feed("\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}");
+
+    _ = try updateAndCapture(&term, &snap);
+    var count: usize = 0;
+    var rows_seen: u32 = 0;
+    var cols_seen: u32 = 0;
+    for (snap.images.items) |img| {
+        if (img.image_id != 42) continue;
+        count += 1;
+        rows_seen += img.rows;
+        cols_seen = @max(cols_seen, img.cols);
+        // Unicode placeholders draw behind text (cells remain selectable).
+        try testing.expectEqual(vt.ImageLayer.below_text, img.layer);
+        try testing.expect(img.cols >= 2);
+        try testing.expect(img.rows >= 1);
+        try testing.expect(img.pixel_width > 0 and img.pixel_height > 0);
+    }
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqual(@as(u32, 2), rows_seen);
+    try testing.expectEqual(@as(u32, 2), cols_seen);
+
+    // The placeholder cells are normal text: scrolling moves the resolved
+    // image placements with them.
+    var before_row_sum: i64 = 0;
+    for (snap.images.items) |img| {
+        if (img.image_id == 42) before_row_sum += img.viewport_row;
+    }
+    try term.feed("\r\n\r\n\r\n\r\n");
+    _ = try updateAndCapture(&term, &snap);
+    var after_found = false;
+    var after_row_sum: i64 = 0;
+    for (snap.images.items) |img| {
+        if (img.image_id == 42) {
+            after_found = true;
+            after_row_sum += img.viewport_row;
+        }
+    }
+    try testing.expect(after_found);
+    try testing.expect(after_row_sum < before_row_sum);
+
+    // Resizing reflows placeholder cells and keeps the virtual placement
+    // resolvable without leaking stored image state.
+    try term.resize(12, 6, 8, 16);
+    _ = try updateAndCapture(&term, &snap);
+    try testing.expectEqual(vt.Dirty.full, snap.dirty);
+    try testing.expect(snap.images.items.len >= 1);
+    var resized_found = false;
+    for (snap.images.items) |img| {
+        if (img.image_id == 42) {
+            resized_found = true;
+            try testing.expect(img.cols >= 1 and img.rows >= 1);
+        }
+    }
+    try testing.expect(resized_found);
+}

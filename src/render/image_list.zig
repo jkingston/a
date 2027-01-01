@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const frame_mod = @import("frame.zig");
+const color = @import("color.zig");
 
 pub const ImageLayer = enum(u8) {
     below_background = 0,
@@ -245,9 +246,9 @@ pub const CpuImage = struct {
 /// resolution, nearest-neighbor scaling and source-alpha opacity. Out-of-range
 /// crops or degenerate quads are skipped. Used by the CPU fallback/headless
 /// compositor (`cpu_layers.zig`).
-pub fn drawCpu(frame: *frame_mod.Frame, quad: ImageQuad, image: CpuImage) void {
+pub fn drawCpuMode(frame: *frame_mod.Frame, quad: ImageQuad, image: CpuImage, blending: color.AlphaBlending) void {
     const r = resolve(quad, image.width, image.height) orelse return;
-    frame.blendRgbaScaledNearest(
+    frame.blendRgbaScaledNearestMode(
         r.dst_x,
         r.dst_y,
         r.dst_w,
@@ -260,6 +261,7 @@ pub fn drawCpu(frame: *frame_mod.Frame, quad: ImageQuad, image: CpuImage) void {
         r.src_w,
         r.src_h,
         r.opacity,
+        blending,
     );
 }
 

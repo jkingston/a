@@ -77,9 +77,6 @@ pub const Color = union(enum) {
     }
 };
 
-/// Backwards-friendly alias: a cell's fg/bg is a `Color`.
-pub const ColorSpec = Color;
-
 /// Text attributes (SGR). `hidden` is honoured by the renderer (background
 /// only) and `blink` is left to the caller (e.g. core could toggle
 /// visibility). `overline` draws a line near the top of the cell.
@@ -147,11 +144,6 @@ pub const Cell = struct {
     underline_color: ?Color = null,
 
     pub fn isContinuation(self: Cell) bool {
-        return self.width == 0;
-    }
-
-    /// Alias matching the core's name for continuation cells.
-    pub fn isWideSpacer(self: Cell) bool {
         return self.width == 0;
     }
 
@@ -374,7 +366,7 @@ pub const Theme = struct {
         };
     }
 
-    /// Resolve a `ColorSpec`, substituting `fallback` for `.default`.
+    /// Resolve a `Color`, substituting `fallback` for `.default`.
     pub fn resolve(self: *const Theme, spec: Color, fallback: Rgb) Rgb {
         return switch (spec) {
             .default => fallback,
@@ -447,6 +439,7 @@ pub const RenderOptions = struct {
     theme: *const Theme = &Theme.default_dark,
     cursor: ?Cursor = null,
     selection: ?Selection = null,
+    blending: color.AlphaBlending = .native,
 };
 
 /// Resolved opaque foreground/background colours for one cell.
@@ -630,15 +623,11 @@ fn firstCodepoint(bytes: []const u8) ?u21 {
 ///   area, `.cell_backgrounds` after all per-cell background fills and before
 ///   any glyph, decoration or cursor rectangle. Glyph/decor/cursor calls all
 ///   follow the second mark.
-/// * `flush(ctx, atlas)` is optional and retained for API compatibility. It is
-///   never needed with pinned-page atlas eviction: pages referenced by the
-///   current pass are never evicted, so earlier output cannot become stale.
 pub const PaintSink = struct {
     ctx: *anyopaque,
     fill_rect: *const fn (ctx: *anyopaque, x: i32, y: i32, w: i32, h: i32, rgb: Rgb) void,
-    glyph: *const fn (ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void,
+    glyph: *const fn (ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, fg: Rgb, bg: Rgb, blending: color.AlphaBlending) void,
     boundary: ?*const fn (ctx: *anyopaque, mark: PaintMark) void = null,
-    flush: ?*const fn (ctx: *anyopaque, atlas: *const Atlas) void = null,
 };
 
 /// Paint-pass boundary marks delivered to `PaintSink.boundary`.
@@ -669,9 +658,11 @@ fn emitGlyphAtOrigin(
     origin_x: i32,
     baseline_y: i32,
     fg: Rgb,
+    bg: Rgb,
+    blending: color.AlphaBlending,
 ) void {
     if (entry.w == 0 or entry.h == 0) return;
-    sink.glyph(sink.ctx, atlas, entry, origin_x + @as(i32, entry.left), baseline_y - @as(i32, entry.top), fg);
+    sink.glyph(sink.ctx, atlas, entry, origin_x + @as(i32, entry.left), baseline_y - @as(i32, entry.top), fg, bg, blending);
 }
 
 /// Insert a glyph after an atlas miss. Pages used by the open paint pass are
@@ -694,12 +685,12 @@ const CpuSink = struct {
         self.frame.fillRect(x, y, w, h, rgb);
     }
 
-    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void {
+    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, fg: Rgb, bg: Rgb, blending: color.AlphaBlending) void {
         const self: *CpuSink = @ptrCast(@alignCast(ctx));
         if (entry.page >= atlas.pageCount()) return;
         const page = atlas.pageAt(entry.page);
         switch (page.format) {
-            .alpha => self.frame.blendMaskRegion(
+            .alpha => self.frame.blendMaskRegionMode(
                 x,
                 y,
                 entry.w,
@@ -708,10 +699,12 @@ const CpuSink = struct {
                 atlas.width,
                 entry.x,
                 entry.y,
-                rgb,
+                fg,
+                bg,
                 255,
+                blending,
             ),
-            .rgba => self.frame.blendRgbaRegion(
+            .rgba => self.frame.blendRgbaRegionMode(
                 x,
                 y,
                 entry.w,
@@ -721,6 +714,7 @@ const CpuSink = struct {
                 entry.x,
                 entry.y,
                 255,
+                blending,
             ),
         }
     }
@@ -1133,7 +1127,9 @@ fn paintRun(
 
             const cell = snapshot.cells[cellIndex(cols, row, first.col)];
             if (!cell.attrs.hidden) {
-                const fg = resolveCellColorsEx(cell, theme, row, first.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, first.col)).fg;
+                const rcell = resolveCellColorsEx(cell, theme, row, first.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, first.col));
+                const fg = rcell.fg;
+                const bg = rcell.bg;
 
                 var pen: f32 = 0;
                 // Colour glyphs (emoji) in a shaped cluster are centred in the
@@ -1155,11 +1151,11 @@ fn paintRun(
                         if (atlas.entryFormat(entry) == .rgba) {
                             if (!drew_color) {
                                 const cx = base_x + roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
-                                emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg);
+                                emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg, bg, options.blending);
                                 drew_color = true;
                             }
                         } else {
-                            emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                            emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg, bg, options.blending);
                         }
                     } else {
                         var lookup = try rasterizeImpl(allocator, font, style, g.glyph_id, first.cp);
@@ -1169,11 +1165,11 @@ fn paintRun(
                                 if (atlas.entryFormat(entry) == .rgba) {
                                     if (!drew_color) {
                                         const cx = base_x + roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
-                                        emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg);
+                                        emitGlyphAtOrigin(sink, atlas, entry, cx, pen_y, fg, bg, options.blending);
                                         drew_color = true;
                                     }
                                 } else {
-                                    emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg);
+                                    emitGlyphAtOrigin(sink, atlas, entry, pen_x, pen_y, fg, bg, options.blending);
                                 }
                             }
                         }
@@ -1190,7 +1186,9 @@ fn paintRun(
             if (cp == ' ' or cp < 0x20) continue;
             const cell = snapshot.cells[cellIndex(cols, row, rc.col)];
             if (cell.attrs.hidden) continue;
-            const fg = resolveCellColorsEx(cell, theme, row, rc.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, rc.col)).fg;
+            const rcell = resolveCellColorsEx(cell, theme, row, rc.col, cols, selection, block_cursor, selectedInSnapshot(snapshot, row, rc.col));
+            const fg = rcell.fg;
+            const bg = rcell.bg;
             const span: u32 = @min(if (rc.width >= 2) @as(u32, 2) else 1, cols - rc.col);
             const base_x = cellLeft(rc.col, m.cell_width);
             const span_w = cellLeft(rc.col + span, m.cell_width) - base_x;
@@ -1198,7 +1196,7 @@ fn paintRun(
             const key = GlyphKey.forCodepoint(cp, style);
             if (atlas.lookupTouch(key)) |entry| {
                 const center = roundToI32((@as(f32, @floatFromInt(span_w)) - entry.advance) * 0.5);
-                emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg);
+                emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg, bg, options.blending);
             } else {
                 var lookup = try rasterizeImpl(allocator, font, style, 0, cp);
                 defer lookup.mask.deinit(allocator);
@@ -1207,7 +1205,7 @@ fn paintRun(
                 // fallback faces whose advance differs from the cell width).
                 const center = roundToI32((@as(f32, @floatFromInt(span_w)) - lookup.mask.advance) * 0.5);
                 if (try resolveMiss(atlas, lookup.key, lookup.mask)) |entry| {
-                    emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg);
+                    emitGlyphAtOrigin(sink, atlas, entry, base_x + center, baseline_y, fg, bg, options.blending);
                 }
             }
         }
@@ -2463,7 +2461,6 @@ const RecordingSink = struct {
     frame: ?*Frame = null,
     fills: usize = 0,
     glyphs: usize = 0,
-    flushes: usize = 0,
     grid_bg_marks: usize = 0,
     cell_bg_marks: usize = 0,
 
@@ -2473,7 +2470,6 @@ const RecordingSink = struct {
             .fill_rect = fillRectFn,
             .glyph = glyphFn,
             .boundary = boundaryFn,
-            .flush = flushFn,
         };
     }
 
@@ -2483,15 +2479,15 @@ const RecordingSink = struct {
         if (self.frame) |f| f.fillRect(x, y, w, h, rgb);
     }
 
-    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, rgb: Rgb) void {
+    fn glyphFn(ctx: *anyopaque, atlas: *const Atlas, entry: atlas_mod.Atlas.Entry, x: i32, y: i32, fg: Rgb, bg: Rgb, blending: color.AlphaBlending) void {
         const self: *RecordingSink = @ptrCast(@alignCast(ctx));
         self.glyphs += 1;
         const f = self.frame orelse return;
         if (entry.page >= atlas.pageCount()) return;
         const page = atlas.pageAt(entry.page);
         switch (page.format) {
-            .alpha => f.blendMaskRegion(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, rgb, 255),
-            .rgba => f.blendRgbaRegion(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, 255),
+            .alpha => f.blendMaskRegionMode(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, fg, bg, 255, blending),
+            .rgba => f.blendRgbaRegionMode(x, y, entry.w, entry.h, page.pixels, atlas.width, entry.x, entry.y, 255, blending),
         }
     }
 
@@ -2501,12 +2497,6 @@ const RecordingSink = struct {
             .grid_background => self.grid_bg_marks += 1,
             .cell_backgrounds => self.cell_bg_marks += 1,
         }
-    }
-
-    fn flushFn(ctx: *anyopaque, atlas: *const Atlas) void {
-        const self: *RecordingSink = @ptrCast(@alignCast(ctx));
-        _ = atlas;
-        self.flushes += 1;
     }
 };
 
@@ -2533,7 +2523,6 @@ test "PaintSink receives fills/glyphs/boundaries and atlas pages stay pinned acr
     try testing.expectEqual(@as(usize, 12), rec.glyphs);
     try testing.expectEqual(@as(usize, 1), rec.grid_bg_marks);
     try testing.expectEqual(@as(usize, 1), rec.cell_bg_marks);
-    try testing.expectEqual(@as(usize, 0), rec.flushes);
     try testing.expectEqual(@as(usize, 3), sink_atlas.pageCount());
     try testing.expect(!sink_atlas.frame_open);
 
@@ -2544,17 +2533,6 @@ test "PaintSink receives fills/glyphs/boundaries and atlas pages stay pinned acr
     defer ref_atlas.deinit();
     try render(&ref_frame, &snap, &font, &ref_atlas, .{ .theme = &theme });
     for (sink_frame.pixels, ref_frame.pixels) |a, b| try testing.expectEqual(b, a);
-
-    // A sink without a flush callback (the CPU default) paints the same frame.
-    var cpu_frame = try Frame.init(alloc, 72, 9);
-    defer cpu_frame.deinit(alloc);
-    var cpu_atlas = try Atlas.init(alloc, 16, 16);
-    defer cpu_atlas.deinit();
-    var quiet: RecordingSink = .{ .frame = &cpu_frame };
-    var s = quiet.sink();
-    s.flush = null;
-    try paint(s, &snap, &font, &cpu_atlas, .{ .theme = &theme });
-    for (cpu_frame.pixels, ref_frame.pixels) |a, b| try testing.expectEqual(b, a);
 }
 
 const ColorGlyphMockFont = struct {

@@ -49,20 +49,22 @@ comment  = "#7f9da3"
 constant = "#ff9466"   # lifted orange
 operator = "#5ec9be"   # lifted cyan
 
+# Chromatic ANSI accents are lifted along the Solarized hue families so every
+# foreground clears 4.5:1 on base03 (structural black/white stay upstream).
 [ansi]
 black          = "#073642"   # base02
-red            = "#dc322f"
-green          = "#859900"
-yellow         = "#b58900"
-blue           = "#268bd2"
-magenta        = "#d33682"
-cyan           = "#2aa198"
+red            = "#ff7268"   # lifted red
+green          = "#b6c94a"   # lifted green
+yellow         = "#e0b23a"   # lifted yellow
+blue           = "#59b7ea"   # lifted blue
+magenta        = "#f27ab2"   # lifted magenta
+cyan           = "#5ec9be"   # lifted cyan
 white          = "#eee8d5"   # base2
 bright_black   = "#002b36"   # base03
-bright_red     = "#cb4b16"   # orange
-bright_green   = "#586e75"   # base01
-bright_yellow  = "#657b83"   # base00
-bright_blue    = "#839496"   # base0
-bright_magenta = "#6c71c4"   # violet
-bright_cyan    = "#93a1a1"   # base1
+bright_red     = "#ff9466"   # lifted orange
+bright_green   = "#c6d95e"   # lighter green
+bright_yellow  = "#edc75a"   # lighter yellow
+bright_blue    = "#7fc9f2"   # lighter blue
+bright_magenta = "#f79cc7"   # lighter magenta
+bright_cyan    = "#8bded5"   # lighter cyan
 bright_white   = "#fdf6e3"   # base3

@@ -10,14 +10,14 @@
 #   org.freedesktop.login1 /org/freedesktop/login1/session/self
 #     org.freedesktop.login1.Session.SetBrightness(s subsystem, s name, u raw)
 #
-# Test hooks (all optional; legacy DISTRO_* names are accepted as fallbacks):
+# Test hooks (all optional):
 #   A_SYSFS_ROOT      sysfs root (default: /sys)
 #   A_BUSCTL          busctl binary (default: busctl)
 #   A_SESSION_PATH    override the logind session object path
 #   A_DRY_RUN=1       print the busctl call instead of invoking it
 
 a_sysfs_root() {
-	printf '%s\n' "${A_SYSFS_ROOT:-${DISTRO_SYSFS_ROOT:-/sys}}"
+	printf '%s\n' "${A_SYSFS_ROOT:-/sys}"
 }
 
 # List device directory names of a class (backlight, leds), sorted.
@@ -45,7 +45,7 @@ a_is_uint() {
 }
 
 a_logind_session_path() {
-	_session_path=${A_SESSION_PATH:-${DISTRO_SESSION_PATH:-}}
+	_session_path=${A_SESSION_PATH:-}
 	if [ -n "${_session_path}" ]; then
 		printf '%s\n' "${_session_path}"
 	elif [ -n "${XDG_SESSION_ID:-}" ]; then
@@ -80,8 +80,8 @@ logind_set_brightness() {
 	fi
 
 	_session=$(a_logind_session_path)
-	_busctl=${A_BUSCTL:-${DISTRO_BUSCTL:-busctl}}
-	_dry_run=${A_DRY_RUN:-${DISTRO_DRY_RUN:-0}}
+	_busctl=${A_BUSCTL:-busctl}
+	_dry_run=${A_DRY_RUN:-0}
 
 	if [ "$_dry_run" = "1" ]; then
 		printf '[dry-run] %s --system call org.freedesktop.login1 %s org.freedesktop.login1.Session SetBrightness ssu %s %s %s\n' \

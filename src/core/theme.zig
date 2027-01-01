@@ -436,7 +436,7 @@ pub fn list(io: Io, gpa: Allocator, environ: std.process.Environ) ![][]u8 {
     return out;
 }
 
-/// Remove duplicates from a caller-owned name list (kept for API compatibility).
+/// Free a caller-owned name list returned by name collection.
 pub fn freeNames(gpa: Allocator, names: [][]u8) void {
     for (names) |n| gpa.free(n);
     gpa.free(names);

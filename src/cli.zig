@@ -14,7 +14,7 @@ pub const usage_text =
     \\  --cols <N>            columns for headless dump (default 80)
     \\  --rows <N>            rows for headless dump (default 24)
     \\  --font <family>       override configured font family
-    \\  --size <px>           override configured font size
+    \\  --size <pt>           override configured font size in points
     \\  --theme <name>        override theme for this run
     \\  --no-system-fonts     use built-in bitmap font (testing)
     \\  --login               getty replacement: spawn/respawn `/bin/login -p`

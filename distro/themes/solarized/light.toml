@@ -48,20 +48,22 @@ comment  = "#657b83"
 constant = "#a43a0f"   # darkened orange
 operator = "#0b6f69"   # darkened cyan
 
+# Chromatic ANSI accents are darkened along the Solarized hue families so every
+# foreground clears 4.5:1 on base3 (structural black/white stay upstream).
 [ansi]
 black          = "#073642"   # base02
-red            = "#dc322f"
-green          = "#859900"
-yellow         = "#b58900"
-blue           = "#268bd2"
-magenta        = "#d33682"
-cyan           = "#2aa198"
+red            = "#b3261e"   # darkened red
+green          = "#4d6b00"   # darkened green
+yellow         = "#7a5b00"   # darkened yellow
+blue           = "#1a6fa8"   # darkened blue
+magenta        = "#9e1f5a"   # darkened magenta
+cyan           = "#0b6f69"   # darkened cyan
 white          = "#eee8d5"   # base2
 bright_black   = "#002b36"   # base03
-bright_red     = "#cb4b16"   # orange
-bright_green   = "#586e75"   # base01
-bright_yellow  = "#657b83"   # base00
-bright_blue    = "#839496"   # base0
-bright_magenta = "#6c71c4"   # violet
-bright_cyan    = "#93a1a1"   # base1
+bright_red     = "#a43a0f"   # darkened orange
+bright_green   = "#3f5c00"   # darker green
+bright_yellow  = "#6b4f00"   # darker yellow
+bright_blue    = "#155f92"   # darker blue
+bright_magenta = "#8a1a4f"   # darker magenta
+bright_cyan    = "#0a5f5a"   # darker cyan
 bright_white   = "#fdf6e3"   # base3

@@ -18,11 +18,12 @@ pub fn main(init: std.process.Init) !void {
 
     const out_path: []const u8 = if (args.len > 1) args[1] else "render-card.ppm";
     const family: []const u8 = if (args.len > 2) args[2] else "CaskaydiaCove NFM";
-    const size_px: f32 = if (args.len > 3) (std.fmt.parseFloat(f32, args[3]) catch 15.0) else 15.0;
+    const size_pt: f32 = if (args.len > 3) (std.fmt.parseFloat(f32, args[3]) catch 15.0) else 15.0;
 
     var font = try font_mod.Font.init(arena, .{
         .family = family,
-        .size_px = size_px,
+        .size_pt = size_pt,
+        .dpi = 72.0,
     });
     defer font.deinit();
 

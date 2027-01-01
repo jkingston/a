@@ -49,7 +49,7 @@ pub const FallbackFont = struct {
     ///   that still advances one cell.
     /// * Every other non-ASCII codepoint (including wide CJK, emoji, Nerd Font
     ///   private-use glyphs) renders as `'?'`; the grid handles the cell width.
-    /// * `style` is accepted for interface compatibility but ignored.
+    /// * `style` is required by the font interface but ignored by this bitmap font.
     pub fn rasterizeGlyph(
         self: *FallbackFont,
         allocator: std.mem.Allocator,

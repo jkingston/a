@@ -9,7 +9,7 @@
 #   3. optional namcap report
 #   4. assemble $OUT/repo/$arch, repo-add [--sign], publish public key
 #
-# Signing: A_SIGN_KEY (or GPGKEY) selects the GnuPG key for
+# Signing: A_SIGN_KEY selects the GnuPG key for
 # `repo-add --sign --key`. Without it the repository is built UNSIGNED with a
 # warning (pass --require-sign to make that an error, as CI should).
 #
@@ -27,15 +27,15 @@ source "$SCRIPT_DIR/lib/common.sh"
 REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 DISTRO_DIR="$REPO_ROOT/distro"
 
-PKGVER=${A_PKGVER:-${DISTRO_PKGVER:-0.1.0}}
-PKGREL=${A_PKGREL:-${DISTRO_PKGREL:-1}}
-OUT_DIR=${A_OUT:-${DISTRO_OUT:-$SCRIPT_DIR/out}}
-ARCH=${A_ARCH:-${DISTRO_ARCH:-x86_64}}
-MODE=${A_BUILD_MODE:-${DISTRO_BUILD_MODE:-auto}}
-SIGN_KEY=${A_SIGN_KEY:-${DISTRO_SIGN_KEY:-${GPGKEY:-}}}
-PUBKEY_FILE=${A_PUBKEY_FILE:-${DISTRO_PUBKEY_FILE:-}}
-KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-${DISTRO_KEY_FINGERPRINT:-}}
-REVOKED_FILE=${A_REVOKED_FILE:-${DISTRO_REVOKED_FILE:-}}
+PKGVER=${A_PKGVER:-0.1.0}
+PKGREL=${A_PKGREL:-1}
+OUT_DIR=${A_OUT:-$SCRIPT_DIR/out}
+ARCH=${A_ARCH:-x86_64}
+MODE=${A_BUILD_MODE:-auto}
+SIGN_KEY=${A_SIGN_KEY:-}
+PUBKEY_FILE=${A_PUBKEY_FILE:-}
+KEY_FINGERPRINT=${A_KEY_FINGERPRINT:-}
+REVOKED_FILE=${A_REVOKED_FILE:-}
 DRY_RUN=${DRY_RUN:-0}
 INSECURE=0
 REQUIRE_SIGN=0
@@ -60,7 +60,7 @@ Options:
   --mode MODE          auto | chroot | local   (default: $A_BUILD_MODE or auto)
                          auto: chroot via pkgctl when available, else local
   --only LIST          comma-separated subset of packages to build
-  --sign-key KEYID     GnuPG key for repo-add --sign (default: $A_SIGN_KEY / $GPGKEY)
+  --sign-key KEYID     GnuPG key for repo-add --sign (default: $A_SIGN_KEY)
   --pubkey FILE        public key to stage in a-keyring (default: $A_PUBKEY_FILE
                        or distro/ci/keys/a-pubkey.asc)
   --fingerprint FPR    expected primary key fingerprint (default: $A_KEY_FINGERPRINT)
@@ -183,7 +183,7 @@ if ((REQUIRE_SIGN)) && [[ -z $SIGN_KEY ]]; then
 fi
 
 if [[ $MODE == auto ]]; then
-	if [[ ${A_USE_CHROOT:-${DISTRO_USE_CHROOT:-1}} != 0 ]] && have pkgctl; then
+	if [[ ${A_USE_CHROOT:-1} != 0 ]] && have pkgctl; then
 		MODE=chroot
 	else
 		MODE=local

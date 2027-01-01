@@ -208,6 +208,52 @@ pub const Frame = struct {
         self.blendMaskRegion(x, y, w, h, mask, mask_stride, 0, 0, rgb, alpha);
     }
 
+    /// Gamma-aware variant of `blendMaskRegion`: `rgb` is the glyph foreground,
+    /// `bg` is the resolved cell background, and `blending` selects sRGB,
+    /// linear or linear-corrected coverage compositing. `linear` and
+    /// `linear_corrected` composite over `bg` (matching the GPU pipeline).
+    pub fn blendMaskRegionMode(
+        self: *Frame,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        mask: []const u8,
+        mask_stride: u32,
+        src_x: u32,
+        src_y: u32,
+        rgb: Rgb,
+        bg: Rgb,
+        alpha: u8,
+        blending: color.AlphaBlending,
+    ) void {
+        if (blending == .native) {
+            self.blendMaskRegion(x, y, w, h, mask, mask_stride, src_x, src_y, rgb, alpha);
+            return;
+        }
+        if (alpha == 0 or w == 0 or h == 0) return;
+        if (mask.len < @as(usize, mask_stride) * @as(usize, h)) return;
+        if (@as(u64, src_x) + w > mask_stride) return;
+        if (@as(usize, src_y) + h > mask.len / mask_stride) return;
+        const c = clipRect(x, y, @intCast(w), @intCast(h), self.width, self.height) orelse return;
+        const cw: usize = c.w;
+        const ch: usize = c.h;
+        const off_x: usize = @intCast(@as(i64, c.x) - @as(i64, x));
+        const off_y: usize = @intCast(@as(i64, c.y) - @as(i64, y));
+        for (0..ch) |r| {
+            const src_row = @as(usize, src_y + off_y + @as(u32, @intCast(r))) * mask_stride + src_x + off_x;
+            const dst_row = @as(usize, c.y + @as(u32, @intCast(r))) * self.stride + c.x;
+            const src = mask[src_row .. src_row + cw];
+            const dst = self.pixels[dst_row .. dst_row + cw];
+            for (src, dst) |cov, *p| {
+                if (cov == 0) continue;
+                const a: u8 = if (alpha == 255) cov else color.mul255(cov, alpha);
+                const t = color.glyphLinearAlpha(rgb, bg, a, blending);
+                p.* = color.blendRgbLinearAlpha(Rgb.fromXrgb(p.*), rgb, t).toXrgb();
+            }
+        }
+    }
+
     /// Like `blendMask`, but reads the `w x h` source region starting at
     /// (`src_x`, `src_y`) inside `mask` (for drawing a glyph out of an atlas
     /// page without copying). Destination clipping is identical.
@@ -267,6 +313,22 @@ pub const Frame = struct {
         src_y: u32,
         opacity: u8,
     ) void {
+        self.blendRgbaRegionMode(x, y, w, h, pixels, pixels_stride, src_x, src_y, opacity, .native);
+    }
+
+    pub fn blendRgbaRegionMode(
+        self: *Frame,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        pixels: []const u8,
+        pixels_stride: u32,
+        src_x: u32,
+        src_y: u32,
+        opacity: u8,
+        blending: color.AlphaBlending,
+    ) void {
         if (opacity == 0 or w == 0 or h == 0) return;
         if (pixels_stride < w or @as(u64, src_x) + w > pixels_stride) return;
         const stride_bytes = @as(usize, pixels_stride) * 4;
@@ -289,8 +351,10 @@ pub const Frame = struct {
                 const src_rgb: Rgb = .{ .r = s[0], .g = s[1], .b = s[2] };
                 if (a == 255) {
                     dst.* = src_rgb.toXrgb();
-                } else {
+                } else if (blending == .native) {
                     dst.* = color.blendRgbOverXrgb(dst.*, src_rgb, a);
+                } else {
+                    dst.* = color.blendRgbLinear(Rgb.fromXrgb(dst.*), src_rgb, a).toXrgb();
                 }
             }
         }
@@ -315,6 +379,25 @@ pub const Frame = struct {
         src_w: u32,
         src_h: u32,
         opacity: u8,
+    ) void {
+        self.blendRgbaScaledNearestMode(dst_x, dst_y, dst_w, dst_h, pixels, tex_w, tex_h, src_x, src_y, src_w, src_h, opacity, .native);
+    }
+
+    pub fn blendRgbaScaledNearestMode(
+        self: *Frame,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: u32,
+        dst_h: u32,
+        pixels: []const u8,
+        tex_w: u32,
+        tex_h: u32,
+        src_x: u32,
+        src_y: u32,
+        src_w: u32,
+        src_h: u32,
+        opacity: u8,
+        blending: color.AlphaBlending,
     ) void {
         if (opacity == 0 or dst_w == 0 or dst_h == 0 or src_w == 0 or src_h == 0) return;
         if (tex_w == 0 or tex_h == 0) return;
@@ -344,7 +427,13 @@ pub const Frame = struct {
                 if (a == 0) continue;
                 const rgb: Rgb = .{ .r = s[0], .g = s[1], .b = s[2] };
                 const dst = &self.pixels[dst_row + i];
-                dst.* = if (a == 255) rgb.toXrgb() else color.blendRgbOverXrgb(dst.*, rgb, a);
+                if (a == 255) {
+                    dst.* = rgb.toXrgb();
+                } else if (blending == .native) {
+                    dst.* = color.blendRgbOverXrgb(dst.*, rgb, a);
+                } else {
+                    dst.* = color.blendRgbLinearAlpha(Rgb.fromXrgb(dst.*), rgb, @as(f32, @floatFromInt(a)) / 255.0).toXrgb();
+                }
             }
         }
     }

@@ -73,9 +73,11 @@ operator = "#6fd6d0"   # [syntax.operator]
 # ANSI palette
 # [ansi] holds 0-7 (black..white) and (recommended) 8-15 (bright_*).
 # If a bright_* key is omitted the compiler derives it from the base color.
+# Chromatic ANSI foregrounds are contrast-gated at 4.5:1 on bg in shipped
+# themes; structural black/white/neutral slots are excluded.
 # ---------------------------------------------------------------------------
 [ansi]
-black          = "#3a4652"   # 0  [ansi.black]           (foreground use is not gated)
+black          = "#3a4652"   # 0  [ansi.black]           (structural, not gated)
 red            = "#ff7b86"   # 1  [ansi.red]
 green          = "#7ddc8f"   # 2  [ansi.green]
 yellow         = "#f2c66d"   # 3  [ansi.yellow]
@@ -96,5 +98,5 @@ bright_white   = "#f0f5fa"   # 15 [ansi.bright_white]
 # Unlisted indices keep the terminal's built-in xterm cube. Sparse by design:
 # list only the indices a program actually needs overridden.
 [ansi.extended]
-color16 = "#101418"   # [ansi.color16] (also available as [ansi.extended.color16])
-color196 = "#ff4444"  # [ansi.color196]
+color16 = "#101418"   # [ansi.extended.color16]
+color196 = "#ff4444"  # [ansi.extended.color196]

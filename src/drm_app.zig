@@ -684,6 +684,7 @@ const DrmApp = struct {
     vt_palette: [256]vt.Rgb,
     gamma_kelvin: f64,
     font_size_override: ?f32 = null,
+    output_ppi: f32 = render.font_types.default_dpi,
 
     // --- terminal / PTY ---
     term: vt.Terminal,
@@ -833,7 +834,7 @@ const DrmApp = struct {
         var palette = app_mod.vtPalette(&core_th);
         const rtheme = app_mod.renderTheme(&core_th);
 
-        var font = try app_mod.loadConfiguredFont(gpa, cli, &cfg, null);
+        var font = try app_mod.loadConfiguredFont(gpa, cli, &cfg, null, render.font_types.default_dpi);
         errdefer font.deinit();
         const fm = font.metrics;
         const cw_px: u32 = @max(1, @as(u32, @intFromFloat(@round(@max(fm.cell_width, 1.0)))));
@@ -1282,6 +1283,15 @@ const DrmApp = struct {
 
         self.output_w = self.out.width;
         self.output_h = self.out.height;
+        self.output_ppi = render.font_types.ppiFromPhysical(
+            self.out.width,
+            self.out.height,
+            self.out.target.mm_width,
+            self.out.target.mm_height,
+        ) orelse render.font_types.default_dpi;
+        // Font metrics depend on panel DPI: reload the current point size for
+        // this output before deriving terminal geometry below.
+        try self.reloadFont();
         self.stats.enables += 1;
 
         // 2. GPU path: GBM/EGL presenter + GLES3 renderer. Any failure degrades
@@ -1344,17 +1354,19 @@ const DrmApp = struct {
         }
         self.gpu_active = self.gpu != null;
         if (self.gpu_active) {
-            log("DRM output {d}x{d} ({s}, {s}); GLES3 via {s}", .{
+            log("DRM output {d}x{d} @ {d:.0} PPI ({s}, {s}); GLES3 via {s}", .{
                 self.out.width,
                 self.out.height,
+                self.output_ppi,
                 @tagName(self.out.backend),
                 self.device.path(),
                 self.presenter.glRenderer(),
             });
         } else {
-            log("DRM output {d}x{d} ({s}, {s}); CPU fallback", .{
+            log("DRM output {d}x{d} @ {d:.0} PPI ({s}, {s}); CPU fallback", .{
                 self.out.width,
                 self.out.height,
+                self.output_ppi,
                 @tagName(self.out.backend),
                 self.device.path(),
             });
@@ -1450,7 +1462,7 @@ const DrmApp = struct {
     }
 
     fn reloadFont(self: *DrmApp) !void {
-        var new_font = try app_mod.loadConfiguredFont(self.gpa, self.cli, &self.cfg, self.font_size_override);
+        var new_font = try app_mod.loadConfiguredFont(self.gpa, self.cli, &self.cfg, self.font_size_override, self.output_ppi);
         errdefer new_font.deinit();
         self.font.deinit();
         self.font = new_font;
@@ -2203,16 +2215,6 @@ const DrmApp = struct {
         }
     }
 
-    /// Draw one image layer into the CPU frame using the list built by
-    /// `buildCpuImageList`. Kept as a thin wrapper for the shared CPU
-    /// compositor (which calls back at the paint-pass boundaries).
-    fn drawCpuImages(self: *DrmApp, frame: *render.frame.Frame, layer: image_list_mod.ImageLayer) void {
-        for (self.image_list.layerItems(layer)) |raw| {
-            if (raw.texture >= self.cpu_image_refs.items.len) continue;
-            image_list_mod.drawCpu(frame, raw, self.cpu_image_refs.items[raw.texture]);
-        }
-    }
-
     fn renderFailed(self: *DrmApp, comptime what: []const u8, err: anyerror) void {
         self.logThrottled(what ++ " ({s}); retrying", .{@errorName(err)});
         self.render_retry_ms = nowMs() + 200;
@@ -2253,6 +2255,7 @@ const DrmApp = struct {
             .theme = &self.rtheme,
             .cursor = if (self.locked) null else built.cursor,
             .selection = if (self.locked) null else built.selection,
+            .blending = app_mod.renderBlending(self.cfg.render.alpha_blending),
         };
         self.stats.frames += 1;
 
@@ -2286,6 +2289,7 @@ const DrmApp = struct {
                     .viewport_w = self.presenter.width,
                     .viewport_h = self.presenter.height,
                     .images = &self.image_list,
+                    .blending = app_mod.renderBlending(self.cfg.render.alpha_blending),
                 }) catch |err| {
                     log("GPU render failed ({s}); switching to CPU renderer", .{@errorName(err)});
                     self.fallbackToCpu();

@@ -85,7 +85,8 @@ pub const Font = struct {
             .bitmap = fallback_font.FallbackFont.init(),
         };
         if (!config.use_system_fonts) return font;
-        if (!(config.size_px >= 1.0 and config.size_px <= 512.0)) return font;
+        if (!(config.size_pt >= 1.0 and config.size_pt <= 255.0) or
+            !(config.dpi >= 36.0 and config.dpi <= 1000.0)) return font;
 
         if (c.FcInit() == 0) return font;
         // Fontconfig is only needed while resolving/opening faces. Release
@@ -166,7 +167,10 @@ pub const Font = struct {
     }
 
     fn loadFlags(self: *const Font) c.FT_Int32 {
-        const base: c.FT_Int32 = if (self.config.hinting) c.FT_LOAD_DEFAULT else c.FT_LOAD_NO_HINTING;
+        const base: c.FT_Int32 = if (self.config.hinting)
+            c.FT_LOAD_DEFAULT | c.FT_LOAD_TARGET_LIGHT
+        else
+            c.FT_LOAD_NO_HINTING;
         const color_flag: c.FT_Int32 = @intCast(c.FT_LOAD_COLOR);
         return if (self.config.color_glyphs) base | color_flag else base;
     }
@@ -341,7 +345,7 @@ pub fn fontWeightToFc(base_weight: u16, bold: bool) c_int {
 }
 
 /// Match `family` + `style` through fontconfig, open the file with FreeType at
-/// `config.size_px`, and attach a HarfBuzz font. When `charset_cp` is non-null
+/// the configured point size + DPI, and attach a HarfBuzz font. When `charset_cp` is non-null
 /// the pattern asks for a face covering that codepoint (fallback lookup).
 fn openPatternFace(
     library: c.FT_Library,
@@ -355,10 +359,11 @@ fn openPatternFace(
     const pat = c.FcPatternCreate() orelse return null;
     defer c.FcPatternDestroy(pat);
 
+    const pixel_size = font_types.pixelsFromPoints(config.size_pt, config.dpi);
     const fam_z = toFcString(family, allocator) orelse return null;
     defer allocator.free(fam_z);
     _ = c.FcPatternAddString(pat, c.FC_FAMILY, fam_z.ptr);
-    _ = c.FcPatternAddDouble(pat, c.FC_PIXEL_SIZE, @floatCast(config.size_px));
+    _ = c.FcPatternAddDouble(pat, c.FC_PIXEL_SIZE, @floatCast(pixel_size));
     const weight: c_int = fontWeightToFc(config.weight, style.bold);
     const slant: c_int = if (style.italic) @intCast(c.FC_SLANT_ITALIC) else @intCast(c.FC_SLANT_ROMAN);
     _ = c.FcPatternAddInteger(pat, c.FC_WEIGHT, weight);
@@ -389,8 +394,9 @@ fn openPatternFace(
 
     var ft_face: c.FT_Face = null;
     if (c.FT_New_Face(library, @ptrCast(file), @intCast(face_index), &ft_face) != 0 or ft_face == null) return null;
-    const char_size: c.FT_F26Dot6 = @intFromFloat(@round(config.size_px * 64.0));
-    if (c.FT_Set_Char_Size(ft_face, 0, char_size, 72, 72) != 0) {
+    const char_size: c.FT_F26Dot6 = @intFromFloat(@round(config.size_pt * 64.0));
+    const dpi_u16: c_uint = @intFromFloat(@round(std.math.clamp(config.dpi, 36.0, 1000.0)));
+    if (c.FT_Set_Char_Size(ft_face, 0, char_size, dpi_u16, dpi_u16) != 0) {
         // Bitmap-only faces (e.g. colour emoji strike fonts such as Noto
         // Color Emoji / Apple Color Emoji) reject arbitrary sizes: pick the
         // fixed strike closest to the requested pixel size instead. The
@@ -404,7 +410,7 @@ fn openPatternFace(
         for (0..@intCast(ft_face.*.num_fixed_sizes)) |i| {
             const strike = ft_face.*.available_sizes[i];
             const px = @as(f64, @floatFromInt(strike.y_ppem)) / 64.0;
-            const diff = @abs(px - config.size_px);
+            const diff = @abs(px - pixel_size);
             if (diff < best_diff) {
                 best_diff = diff;
                 best = @intCast(i);
@@ -419,7 +425,10 @@ fn openPatternFace(
         _ = c.FT_Done_Face(ft_face);
         return null;
     };
-    c.hb_ft_font_set_load_flags(hb_font, if (config.hinting) c.FT_LOAD_DEFAULT else c.FT_LOAD_NO_HINTING);
+    c.hb_ft_font_set_load_flags(hb_font, if (config.hinting)
+        c.FT_LOAD_DEFAULT | c.FT_LOAD_TARGET_LIGHT
+    else
+        c.FT_LOAD_NO_HINTING);
     return .{
         .slot = .{ .ft_face = ft_face, .hb_font = hb_font },
         .family_matched = matched_family,
@@ -511,7 +520,6 @@ fn measureAdvance(ft_face: c.FT_Face, codepoint: u21, load_flags: c.FT_Int32) ?f
 }
 
 fn computeMetrics(ft_face: c.FT_Face, config: *const Config) Metrics {
-    const load_flags: c.FT_Int32 = if (config.hinting) c.FT_LOAD_DEFAULT else c.FT_LOAD_NO_HINTING;
     const size = ft_face.*.size;
     const sm = size.*.metrics;
 
@@ -524,22 +532,27 @@ fn computeMetrics(ft_face: c.FT_Face, config: *const Config) Metrics {
     const cell_height = @max(@as(f32, 1.0), @ceil(@max(natural_height, ascent + descent) * scale));
 
     // Monospace cell width from a representative glyph; fall back to space and
-    // then to the face's maximum advance.
-    const cell_width = measureAdvance(ft_face, 'M', load_flags) orelse
-        measureAdvance(ft_face, '0', load_flags) orelse
-        measureAdvance(ft_face, ' ', load_flags) orelse
+    // then to the face's maximum advance. Measure unhinted so the cell grid
+    // matches HarfBuzz's fractional advances (hinted advances can round to a
+    // whole pixel and drift relative to shaped runs).
+    const width_flags: c.FT_Int32 = c.FT_LOAD_NO_HINTING;
+    const cell_width = measureAdvance(ft_face, 'M', width_flags) orelse
+        measureAdvance(ft_face, '0', width_flags) orelse
+        measureAdvance(ft_face, ' ', width_flags) orelse
         @max(@as(f32, 1.0), @as(f32, @floatFromInt(sm.max_advance)) / 64.0);
 
-    // Font-wide underline metrics are in font units; scale to pixels at size_px.
+    // Font-wide underline metrics are in font units; scale to pixels at the
+    // effective pixel size.
+    const pixel_size = font_types.pixelsFromPoints(config.size_pt, config.dpi);
     const upem: f32 = if (ft_face.*.units_per_EM != 0) @floatFromInt(ft_face.*.units_per_EM) else 1000.0;
-    const unit_scale = config.size_px / upem;
+    const unit_scale = pixel_size / upem;
     // FreeType's underline_position is negative below the baseline; Metrics
     // uses positive = below the baseline.
     const underline_position = @max(@as(f32, 1.0), -@as(f32, @floatFromInt(ft_face.*.underline_position)) * unit_scale);
     const underline_thickness = @max(@as(f32, 1.0), @as(f32, @floatFromInt(ft_face.*.underline_thickness)) * unit_scale);
     // No strikeout metrics in FT_FaceRec: place it ~28% of the em above the
     // baseline (roughly mid x-height).
-    const strike_position = -@max(@as(f32, 1.0), config.size_px * 0.28);
+    const strike_position = -@max(@as(f32, 1.0), pixel_size * 0.28);
     const strike_thickness = underline_thickness;
 
     return .{
@@ -926,27 +939,27 @@ test "native font: default family (CaskaydiaCove NFM) loads with sane metrics an
 
 test "native font: line_height_scale, unhinted mode and custom size" {
     const alloc = testing.allocator;
-    var base = try Font.init(alloc, .{ .size_px = 14 });
+    var base = try Font.init(alloc, .{ .size_pt = 14, .dpi = 72.0 });
     defer base.deinit();
     const natural = base.metrics.cell_height;
 
-    var scaled = try Font.init(alloc, .{ .size_px = 14, .line_height_scale = 1.5 });
+    var scaled = try Font.init(alloc, .{ .size_pt = 14, .dpi = 72.0, .line_height_scale = 1.5 });
     defer scaled.deinit();
     try testing.expect(!scaled.using_bitmap_fallback);
     try testing.expectApproxEqAbs(@ceil(natural * 1.5), scaled.metrics.cell_height, 0.001);
     try testing.expectApproxEqAbs(base.metrics.cell_width, scaled.metrics.cell_width, 0.001);
     try testing.expectApproxEqAbs(base.metrics.ascent, scaled.metrics.ascent, 0.001);
 
-    var unhinted = try Font.init(alloc, .{ .size_px = 14, .hinting = false, .ligatures = false });
+    var unhinted = try Font.init(alloc, .{ .size_pt = 14, .dpi = 72.0, .hinting = false, .ligatures = false });
     defer unhinted.deinit();
     try testing.expect(!unhinted.using_bitmap_fallback);
     var mask = try unhinted.rasterizeGlyph(alloc, 'g', .{});
     defer mask.deinit(alloc);
     try testing.expect(mask.width > 0);
 
-    var small = try Font.init(alloc, .{ .size_px = 10 });
+    var small = try Font.init(alloc, .{ .size_pt = 10, .dpi = 72.0 });
     defer small.deinit();
-    var big = try Font.init(alloc, .{ .size_px = 24 });
+    var big = try Font.init(alloc, .{ .size_pt = 24, .dpi = 72.0 });
     defer big.deinit();
     try testing.expect(!small.using_bitmap_fallback and !big.using_bitmap_fallback);
     try testing.expect(big.metrics.cell_width > small.metrics.cell_width);
@@ -1084,7 +1097,7 @@ test "native font: codepoints missing from the primary face use fallback faces o
 
 test "native font + atlas + grid: shaped rendering and the test card draw many colours" {
     const alloc = testing.allocator;
-    var font = try Font.init(alloc, .{ .size_px = 15 });
+    var font = try Font.init(alloc, .{ .size_pt = 15, .dpi = 72.0 });
     defer font.deinit();
     if (font.using_bitmap_fallback) return error.SkipZigTest;
 
@@ -1182,7 +1195,7 @@ test "native font: color glyphs rasterize into straight-alpha RGBA masks scaled 
     };
     var checked = false;
     for (families) |family| {
-        var font = try Font.init(alloc, .{ .family = family, .size_px = 16.0 });
+        var font = try Font.init(alloc, .{ .family = family, .size_pt = 16.0, .dpi = 72.0 });
         defer font.deinit();
         if (font.using_bitmap_fallback) continue;
         var mask = font.rasterizeGlyph(alloc, 0x1F600, .{}) catch continue;
@@ -1219,7 +1232,7 @@ test "native font: color glyphs rasterize into straight-alpha RGBA masks scaled 
         try testing.expect(semi > 0);
 
         // With color loading disabled the same glyph is not an RGBA mask.
-        var mono = try Font.init(alloc, .{ .family = family, .size_px = 16.0, .color_glyphs = false });
+        var mono = try Font.init(alloc, .{ .family = family, .size_pt = 16.0, .dpi = 72.0, .color_glyphs = false });
         defer mono.deinit();
         var plain = mono.rasterizeGlyph(alloc, 0x1F600, .{}) catch GlyphMask{};
         defer plain.deinit(alloc);
@@ -1230,7 +1243,7 @@ test "native font: color glyphs rasterize into straight-alpha RGBA masks scaled 
 
     // A normal terminal font (no emoji family configured) should reach the
     // colour emoji fallback face through fontconfig when one is installed.
-    var def = try Font.init(alloc, .{ .size_px = 14.0 });
+    var def = try Font.init(alloc, .{ .size_pt = 14.0, .dpi = 72.0 });
     defer def.deinit();
     if (!def.using_bitmap_fallback) {
         var dm = def.rasterizeGlyph(alloc, 0x1F600, .{}) catch GlyphMask{};

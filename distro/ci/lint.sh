@@ -151,7 +151,7 @@ if have fish; then
 else
 	skip "fish not installed"
 fi
-for f in "$shell_integration_dir"/a.bash "$shell_integration_dir"/a.zsh "$shell_integration_dir"/a.fish; do
+for f in "$shell_integration_dir"/a.bash "$shell_integration_dir"/a.zsh; do
 	if grep -q '133;A' "$f" && grep -q '133;B' "$f" &&
 		grep -q '133;C' "$f" && grep -q '133;D' "$f" &&
 		grep -q ']7;file://' "$f"; then
@@ -160,6 +160,15 @@ for f in "$shell_integration_dir"/a.bash "$shell_integration_dir"/a.zsh "$shell_
 		fail "shell integration ${f##*/} missing OSC 133/7 marks"
 	fi
 done
+# Fish >= 4 emits OSC 133 prompt marks natively; the integration only adds
+# OSC 7 and the window title.
+if grep -q ']7;file://' "$shell_integration_dir/a.fish" &&
+	grep -q '__a_cwd_title' "$shell_integration_dir/a.fish" &&
+	! grep -q '133;' "$shell_integration_dir/a.fish"; then
+	pass "fish integration emits OSC 7/title and relies on native OSC 133"
+else
+	fail "fish integration must emit only OSC 7/title (fish >= 4 supplies OSC 133)"
+fi
 if grep -q 'tmux new-session -A' "$shell_integration_dir/a-tmux.sh" &&
 	grep -q 'SSH_CONNECTION' "$shell_integration_dir/a-tmux.sh" &&
 	grep -q 'A_NO_TMUX' "$shell_integration_dir/a-tmux.sh" &&
@@ -520,8 +529,8 @@ else
 fi
 
 # --- legacy installed-name guard ---------------------------------------------------
-# Source paths (distro/...) and deprecated DISTRO_* env fallbacks are allowed;
-# installed paths, package names, repo names and live helper names are not.
+# Installed paths, package names, repo names, live helper names and old
+# DISTRO_* environment variables are rejected.
 legacy_re='(/usr/share/distro\b|/usr/lib/distro\b|/etc/distro\b|/run/distro-repo\b|/usr/share/distro-keyring\b|/usr/share/pacman/keyrings/distro\b|/etc/pacman\.d/distro\b|/usr/bin/distro-|/usr/local/bin/distro-|\bdistro\.db\b|\bdistro\.files\b|\bdistro\.conf\b|\bdistro\.gpg\b|\bdistro\.preset\b|\bdistro-online\.conf\b|\bdistro-(base|themes|keyring|appearance|install|offline-repo|live-init|update|doctor|logind|brightness|led|volume|repo)\b|\[distro\])'
 legacy_roots=(
 	"$SCRIPT_DIR"
@@ -549,16 +558,11 @@ for root in "${legacy_roots[@]}"; do
 			-- "$root" 2>/dev/null || true)
 	fi
 	if [[ -n $hits ]]; then
-		# Lines explicitly marked with lint-allow-legacy document migration
-		# markers for old installations (e.g. the legacy User= drop-in).
-		hits=$(printf '%s\n' "$hits" | grep -v 'lint-allow-legacy' || true)
-	fi
-	if [[ -n $hits ]]; then
 		legacy_hits+="$hits"$'\n'
 	fi
 done
 if [[ -n $legacy_hits ]]; then
-	fail "legacy installed names remain (rename to a-*/[a]/* paths; legacy DISTRO_* env fallbacks are allowed):"
+	fail "legacy installed names or DISTRO_* env vars remain (use a-*/[a]/* and A_* only):"
 	printf '%s' "$legacy_hits" | sed 's/^/    /' >&2
 else
 	pass "no legacy installed names in scripts/ISO/packages/system"

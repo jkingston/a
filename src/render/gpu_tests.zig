@@ -49,6 +49,7 @@ const Scene = struct {
     theme: grid.Theme,
     cursor: ?grid.Cursor = null,
     selection: ?grid.Selection = null,
+    blending: color.AlphaBlending = .native,
     grapheme_storage: ?[]?[]const u8 = null,
 
     fn init(allocator: std.mem.Allocator, cols: u32, rows: u32) !Scene {
@@ -78,7 +79,7 @@ const Scene = struct {
     }
 
     fn options(self: *const Scene) grid.RenderOptions {
-        return .{ .theme = &self.theme, .cursor = self.cursor, .selection = self.selection };
+        return .{ .theme = &self.theme, .cursor = self.cursor, .selection = self.selection, .blending = self.blending };
     }
 
     fn at(self: *Scene, col: u32, row: u32) *Cell {
@@ -152,7 +153,14 @@ fn gpuReference(
 ) ![]u32 {
     try rl.build(list, &scene.snap, font, atlas, scene.options());
     off.begin();
-    try renderer.render(list, atlas, scene.theme.background, off.width, off.height);
+    try renderer.renderFrame(.{
+        .list = list,
+        .atlas = atlas,
+        .clear_rgb = scene.theme.background,
+        .viewport_w = off.width,
+        .viewport_h = off.height,
+        .blending = scene.blending,
+    });
     return off.readXrgb(allocator);
 }
 
@@ -325,7 +333,7 @@ test "GLES3 renderer matches CPU grid.render pixel-exactly with the bitmap font"
 test "GLES3 renderer matches CPU with native FreeType/HarfBuzz text (shaped runs)" {
     const allocator = testing.allocator;
     const family = "DejaVu Sans Mono";
-    var font = try font_mod.Font.init(allocator, .{ .family = family, .size_px = 14.0, .use_system_fonts = true });
+    var font = try font_mod.Font.init(allocator, .{ .family = family, .size_pt = 14.0, .dpi = 72.0, .use_system_fonts = true });
     defer font.deinit();
     std.debug.print("\ngpu_tests: native font {s} 14px: requested_family_found={} bitmap_fallback={} cell={d:.2}x{d:.2}\n", .{
         family, font.requested_family_found, font.using_bitmap_fallback, font.metrics.cell_width, font.metrics.cell_height,
@@ -383,7 +391,7 @@ test "GLES3 renderer matches CPU with native FreeType/HarfBuzz text (shaped runs
 
 test "graphemes overlay: native shaping draws combining marks and matches CPU/GPU" {
     const allocator = testing.allocator;
-    var font = try font_mod.Font.init(allocator, .{ .family = "DejaVu Sans Mono", .size_px = 14.0, .use_system_fonts = true });
+    var font = try font_mod.Font.init(allocator, .{ .family = "DejaVu Sans Mono", .size_pt = 14.0, .dpi = 72.0, .use_system_fonts = true });
     defer font.deinit();
     var off = try Offscreen.init(allocator, 640, 200);
     defer off.deinit();
@@ -449,7 +457,7 @@ test "atlas sync: full upload, dirty sub-rect, idle frame, mid-frame clear retry
         try testing.expectEqual(@as(usize, 0), renderer.stats.atlas_bytes);
         // A blank grid still emits one background-fill quad (no glyph quads).
         try testing.expectEqual(@as(usize, 1), renderer.stats.draw_calls);
-        try testing.expectEqual(@as(usize, 40), renderer.stats.geometry_bytes);
+        try testing.expectEqual(@as(usize, 44), renderer.stats.geometry_bytes);
         try testing.expectEqual(@as(usize, 0), renderer.stats.glyph_quads);
     }
 
@@ -477,7 +485,7 @@ test "atlas sync: full upload, dirty sub-rect, idle frame, mid-frame clear retry
         try testing.expect(!renderer.stats.atlas_full_upload);
         try testing.expectEqual(@as(usize, 0), renderer.stats.atlas_bytes);
         try testing.expectEqual(@as(usize, 1), renderer.stats.draw_calls);
-        try testing.expectEqual(@as(usize, 40), renderer.stats.geometry_bytes / list.count());
+        try testing.expectEqual(@as(usize, 44), renderer.stats.geometry_bytes / list.count());
     }
 
     // 4. Multi-page rollover and LRU eviction on a small 64x32 atlas: a page
@@ -812,7 +820,7 @@ test "GLES3 color glyphs: real emoji font matches CPU reference when installed" 
     // Prefer the normal terminal font (exercises the emoji fallback face +
     // scaling to the primary cell box); fall back to an emoji family alone.
     {
-        var f = try font_mod.Font.init(allocator, .{ .size_px = 14.0 });
+        var f = try font_mod.Font.init(allocator, .{ .size_pt = 14.0, .dpi = 72.0 });
         if (!f.using_bitmap_fallback) {
             var probe = f.rasterizeGlyph(allocator, 0x1F600, .{}) catch font_mod.GlyphMask{};
             const ok = probe.format == .rgba and !probe.isEmpty();
@@ -824,7 +832,7 @@ test "GLES3 color glyphs: real emoji font matches CPU reference when installed" 
         } else f.deinit();
     }
     if (font == null) for (families) |family| {
-        var f = try font_mod.Font.init(allocator, .{ .family = family, .size_px = 16.0 });
+        var f = try font_mod.Font.init(allocator, .{ .family = family, .size_pt = 16.0, .dpi = 72.0 });
         if (f.using_bitmap_fallback) {
             f.deinit();
             continue;
@@ -955,4 +963,43 @@ test "GLES3 image layers interleave with cell backgrounds and text" {
     try expectPixel(out, off.width, 2, 0, Rgb.fromHex(0xFFFFFF)); // 'A' row0 " .###." -> x=2 ink
     try expectPixel(out, off.width, 6, 0, scene.theme.background); // outside cell, grid background
     try testing.expectEqual(@as(usize, 2), renderer.stats.image_draws);
+}
+
+test "GLES3 linear-corrected glyph blending matches CPU and differs from native" {
+    const allocator = testing.allocator;
+    var font = try font_mod.Font.init(allocator, .{ .family = "DejaVu Sans Mono", .size_pt = 14.0, .dpi = 72.0, .use_system_fonts = true });
+    defer font.deinit();
+    if (font.using_bitmap_fallback) return error.SkipZigTest;
+
+    var off = try Offscreen.init(allocator, 640, 180);
+    defer off.deinit();
+    var renderer = try gles.GlesRenderer.init(allocator);
+    defer renderer.deinit();
+    var list = rl.RenderList.init(allocator);
+    defer list.deinit();
+    var gpu_atlas = try Atlas.init(allocator, 1024, 1024);
+    defer gpu_atlas.deinit();
+    var cpu_atlas = try Atlas.init(allocator, 1024, 1024);
+    defer cpu_atlas.deinit();
+
+    var scene = try Scene.init(allocator, 70, 6);
+    defer scene.deinit();
+    scene.text(0, 0, "Linear corrected glyph weight 0123456789", .{ .fg = .fromHex(0xC5D1D1), .bg = .fromHex(0x002B36) });
+    scene.text(0, 2, "Dark on light theme body text", .{ .fg = .fromHex(0x073642), .bg = .fromHex(0xFDF6E3) });
+    scene.text(0, 4, "Red accent on Solarized dark", .{ .fg = .fromHex(0xFF7268), .bg = .fromHex(0x002B36) });
+    scene.selection = .{ .start = .{ .row = 0, .col = 4 }, .end = .{ .row = 0, .col = 12 } };
+
+    // Corrected mode must match the CPU reference within LUT/GPU rounding.
+    scene.blending = .linear_corrected;
+    const d = try checkScene(allocator, &off, &renderer, &list, &scene, &font, &gpu_atlas, &cpu_atlas, "linear-corrected", 4);
+    try testing.expect(d.max_channel_diff <= 4);
+
+    // And its antialiased edges must differ measurably from native sRGB blending.
+    const corrected = try cpuReference(allocator, off.width, off.height, &scene, &font, &cpu_atlas);
+    defer allocator.free(corrected);
+    scene.blending = .native;
+    const native = try cpuReference(allocator, off.width, off.height, &scene, &font, &cpu_atlas);
+    defer allocator.free(native);
+    const delta = diffXrgb(corrected, native, off.width, off.height);
+    try testing.expect(delta.mismatched > 100);
 }

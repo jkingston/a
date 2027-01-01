@@ -417,6 +417,9 @@ pub const Target = struct {
     /// Primary plane for this CRTC supporting XRGB8888; 0 if not found.
     plane_id: u32 = 0,
     mode: Mode,
+    /// Connector physical dimensions from EDID (0 when unavailable).
+    mm_width: u32 = 0,
+    mm_height: u32 = 0,
     gamma: CrtcGamma,
 
     pub fn width(self: *const Target) u32 {
@@ -535,6 +538,8 @@ pub fn selectTarget(fd: c_int, opts: SelectOptions) !Target {
         .encoder_id = encoder_id,
         .plane_id = plane_id,
         .mode = mode,
+        .mm_width = conn.mmWidth,
+        .mm_height = conn.mmHeight,
         .gamma = gamma,
     };
 }

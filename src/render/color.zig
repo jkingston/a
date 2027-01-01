@@ -12,6 +12,158 @@
 
 const std = @import("std");
 
+/// Colour space used for glyph alpha blending.
+pub const AlphaBlending = enum {
+    /// Blend coverage in sRGB space (gamma-incorrect; legacy appearance).
+    native,
+    /// Blend coverage in linear light, then sRGB-encode the result.
+    linear,
+    /// Linear-light blending with a luminance-based coverage correction that
+    /// matches native apparent stroke weight (Ghostty's `linear-corrected`).
+    linear_corrected,
+
+    pub fn name(self: AlphaBlending) []const u8 {
+        return switch (self) {
+            .native => "native",
+            .linear => "linear",
+            .linear_corrected => "linear_corrected",
+        };
+    }
+
+    pub fn fromName(s: []const u8) ?AlphaBlending {
+        if (std.mem.eql(u8, s, "native")) return .native;
+        if (std.mem.eql(u8, s, "linear")) return .linear;
+        if (std.mem.eql(u8, s, "linear_corrected")) return .linear_corrected;
+        return null;
+    }
+};
+
+/// sRGB 8-bit -> linear-light [0,1] lookup.
+pub const srgb_linear_lut: [256]f32 = blk: {
+    @setEvalBranchQuota(2_000_000);
+    var out: [256]f32 = undefined;
+    for (0..256) |i| {
+        const v: f32 = @as(f32, @floatFromInt(i)) / 255.0;
+        out[i] = if (v <= 0.04045)
+            v / 12.92
+        else
+            std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+    }
+    break :blk out;
+};
+
+/// Linear-light [0,1] -> sRGB byte lookup with 1/4096 resolution.
+const linear_srgb_lut: [4097]u8 = blk: {
+    @setEvalBranchQuota(20_000_000);
+    var out: [4097]u8 = undefined;
+    for (0..4097) |i| {
+        const v: f32 = @as(f32, @floatFromInt(i)) / 4096.0;
+        const e: f32 = if (v <= 0.0031308)
+            v * 12.92
+        else
+            1.055 * std.math.pow(f32, v, 1.0 / 2.4) - 0.055;
+        const c = @max(@as(f32, 0.0), @min(@as(f32, 1.0), e));
+        out[i] = @intFromFloat(@round(c * 255.0));
+    }
+    break :blk out;
+};
+
+pub fn srgbToLinearByte(v: u8) f32 {
+    return srgb_linear_lut[v];
+}
+
+pub fn linearToSrgbByte(v: f32) u8 {
+    if (!(v > 0.0)) return 0;
+    if (v >= 1.0) return 255;
+    const idx: usize = @intFromFloat(@round(@min(v, 1.0) * 4096.0));
+    return linear_srgb_lut[@min(idx, 4096)];
+}
+
+fn srgbToLinearFloat(v: f32) f32 {
+    if (v <= 0.04045) return v / 12.92;
+    return std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
+}
+
+fn linearToSrgbFloat(v: f32) f32 {
+    if (v <= 0.0031308) return v * 12.92;
+    return 1.055 * std.math.pow(f32, v, 1.0 / 2.4) - 0.055;
+}
+
+fn luminanceLinear(rgb_lin: [3]f32) f32 {
+    return 0.2126 * rgb_lin[0] + 0.7152 * rgb_lin[1] + 0.0722 * rgb_lin[2];
+}
+
+fn linearizeRgb(rgb: Rgb) [3]f32 {
+    return .{ srgb_linear_lut[rgb.r], srgb_linear_lut[rgb.g], srgb_linear_lut[rgb.b] };
+}
+
+fn encodeLinearRgb(lin: [3]f32) Rgb {
+    return .{
+        .r = linearToSrgbByte(lin[0]),
+        .g = linearToSrgbByte(lin[1]),
+        .b = linearToSrgbByte(lin[2]),
+    };
+}
+
+/// Blend one opaque colour over another in linear light.
+pub fn blendRgbLinear(dst: Rgb, src: Rgb, alpha: u8) Rgb {
+    if (alpha == 255) return src;
+    if (alpha == 0) return dst;
+    const t: f32 = @as(f32, @floatFromInt(alpha)) / 255.0;
+    const d = linearizeRgb(dst);
+    const s = linearizeRgb(src);
+    return encodeLinearRgb(.{
+        d[0] + (s[0] - d[0]) * t,
+        d[1] + (s[1] - d[1]) * t,
+        d[2] + (s[2] - d[2]) * t,
+    });
+}
+
+/// Blend one opaque colour over another with a floating-point alpha in [0,1]
+/// in linear light.
+pub fn blendRgbLinearAlpha(dst: Rgb, src: Rgb, t_in: f32) Rgb {
+    const t = std.math.clamp(t_in, 0.0, 1.0);
+    if (t >= 1.0) return src;
+    if (t <= 0.0) return dst;
+    const d = linearizeRgb(dst);
+    const s = linearizeRgb(src);
+    return encodeLinearRgb(.{
+        d[0] + (s[0] - d[0]) * t,
+        d[1] + (s[1] - d[1]) * t,
+        d[2] + (s[2] - d[2]) * t,
+    });
+}
+
+/// Effective linear-blend alpha for a monochrome glyph coverage value.
+/// `native` returns the coverage itself (caller handles sRGB blending);
+/// `linear` returns coverage/255; `linear_corrected` applies Ghostty's
+/// luminance-based weight correction using the foreground and cell background.
+pub fn glyphLinearAlpha(fg: Rgb, bg: Rgb, coverage: u8, mode: AlphaBlending) f32 {
+    var t: f32 = @as(f32, @floatFromInt(coverage)) / 255.0;
+    if (mode != .linear_corrected) return t;
+    const fg_lin = linearizeRgb(fg);
+    const bg_lin = linearizeRgb(bg);
+    const fg_l = luminanceLinear(fg_lin);
+    const bg_l = luminanceLinear(bg_lin);
+    if (@abs(fg_l - bg_l) > 0.001) {
+        const target = srgbToLinearFloat(linearToSrgbFloat(fg_l) * t + linearToSrgbFloat(bg_l) * (1.0 - t));
+        t = std.math.clamp((target - bg_l) / (fg_l - bg_l), 0.0, 1.0);
+    }
+    return t;
+}
+
+/// Composite a monochrome glyph coverage mask of `fg` over `bg` using the
+/// selected alpha-blending mode. `coverage` is 0..255 (already opacity-scaled).
+/// `native` uses sRGB-space interpolation; `linear` uses linear-light
+/// interpolation; `linear_corrected` applies Ghostty's luminance-based
+/// coverage correction before linear interpolation.
+pub fn blendGlyph(fg: Rgb, bg: Rgb, coverage: u8, mode: AlphaBlending) Rgb {
+    if (mode == .native) return blendRgb(bg, fg, coverage);
+    if (coverage == 255) return fg;
+    if (coverage == 0) return bg;
+    return blendRgbLinearAlpha(bg, fg, glyphLinearAlpha(fg, bg, coverage, mode));
+}
+
 // ---------------------------------------------------------------------------
 // Rgb / Rgba
 // ---------------------------------------------------------------------------
@@ -418,4 +570,24 @@ test "Palette honours custom base for 0..15 and keeps standard 16..255" {
     const def = Palette.default();
     try testing.expect(def.get(4).eql(ansi16[4]));
     try testing.expect(def.get(244).eql(Rgb.fromHex(0x808080)));
+}
+
+test "alpha blending modes: sRGB, linear, linear-corrected" {
+    const fg = Rgb.fromHex(0xFFFFFF);
+    const bg = Rgb.fromHex(0x000000);
+    try testing.expectEqual(@as(u8, 128), blendGlyph(fg, bg, 128, .native).r);
+    try testing.expectEqual(@as(u8, 188), blendGlyph(fg, bg, 128, .linear).r);
+    const corrected = blendGlyph(fg, bg, 128, .linear_corrected);
+    try testing.expect(corrected.r >= 126 and corrected.r <= 130);
+    // Light text on a dark themed pair keeps near-native weight.
+    const dark_fg = Rgb.fromHex(0xC5D1D1);
+    const dark_bg = Rgb.fromHex(0x002B36);
+    const n = blendGlyph(dark_fg, dark_bg, 128, .native);
+    const l = blendGlyph(dark_fg, dark_bg, 128, .linear);
+    const c = blendGlyph(dark_fg, dark_bg, 128, .linear_corrected);
+    try testing.expect(@abs(@as(i32, l.g) - @as(i32, n.g)) > 20);
+    try testing.expect(@abs(@as(i32, c.g) - @as(i32, n.g)) <= 6);
+    try testing.expect(AlphaBlending.fromName("linear_corrected") == .linear_corrected);
+    try testing.expect(AlphaBlending.fromName("linear-corrected") == null);
+    try testing.expect(std.mem.eql(u8, AlphaBlending.linear_corrected.name(), "linear_corrected"));
 }

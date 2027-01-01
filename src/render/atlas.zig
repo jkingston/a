@@ -374,11 +374,6 @@ pub const Atlas = struct {
         return d;
     }
 
-    /// Compatibility wrapper for page 0 (the common single-page case).
-    pub fn takeDirty(self: *Atlas) Dirty {
-        return self.takePageDirty(0);
-    }
-
     fn markDirty(self: *Atlas, page_index: u16, x: u32, y: u32, w: u32, h: u32) void {
         if (w == 0 or h == 0) return;
         const page = &self.pages.items[page_index];
@@ -891,13 +886,13 @@ test "atlas insert carries placement metadata and page index" {
 test "atlas tracks per-page dirty rectangles and generations across inserts and clears" {
     var atlas = try Atlas.init(testing.allocator, 32, 32);
     defer atlas.deinit();
-    try testing.expectEqual(@as(?Rect, null), atlas.takeDirty().rect);
-    try testing.expectEqual(@as(u32, 0), atlas.takeDirty().generation);
+    try testing.expectEqual(@as(?Rect, null), atlas.takePageDirty(0).rect);
+    try testing.expectEqual(@as(u32, 0), atlas.takePageDirty(0).generation);
 
     const m = [_]u8{ 1, 2, 3, 4, 5, 6 }; // 3x2
     const a = try atlas.addSynthetic(cpKey('A'), 3, 2, &m);
     try testing.expectEqual(Rect{ .x0 = 0, .y0 = 0, .x1 = 3, .y1 = 2 }, atlas.pageAt(0).dirty.?);
-    const d1 = atlas.takeDirty();
+    const d1 = atlas.takePageDirty(0);
     try testing.expectEqual(@as(?Rect, null), atlas.pageAt(0).dirty);
     try testing.expectEqual(Rect{ .x0 = 0, .y0 = 0, .x1 = 3, .y1 = 2 }, d1.rect.?);
     try testing.expectEqual(@as(u32, 0), d1.generation);
@@ -910,7 +905,7 @@ test "atlas tracks per-page dirty rectangles and generations across inserts and 
     const b = try atlas.addSynthetic(cpKey('B'), 3, 2, &m);
     try testing.expectEqual(@as(u16, 4), b.x);
     try testing.expectEqual(Rect{ .x0 = 4, .y0 = 0, .x1 = 7, .y1 = 2 }, atlas.pageAt(0).dirty.?);
-    _ = atlas.takeDirty();
+    _ = atlas.takePageDirty(0);
     _ = a;
 
     // clear() bumps the page generation and drops the rectangle.
@@ -934,7 +929,7 @@ test "atlas getOrInsert is cache-first, skips oversized glyphs, propagates Atlas
     const m: [15]u8 = @splat(9); // 5x3
 
     const a = (try atlas.getOrInsert(cpKey('a'), .{ .width = 5, .height = 3, .coverage = &m })).?;
-    _ = atlas.takeDirty();
+    _ = atlas.takePageDirty(0);
     const again = (try atlas.getOrInsert(cpKey('a'), .{ .width = 5, .height = 3, .coverage = &m })).?;
     try testing.expectEqual(a.x, again.x);
     try testing.expectEqual(a.page, again.page);
@@ -942,7 +937,7 @@ test "atlas getOrInsert is cache-first, skips oversized glyphs, propagates Atlas
 
     const b = (try atlas.getOrInsert(cpKey('b'), .{ .width = 5, .height = 3, .coverage = &m })).?;
     try testing.expectEqual(@as(u16, 4), b.y);
-    _ = atlas.takeDirty();
+    _ = atlas.takePageDirty(0);
 
     // Page is full, single-page hard cap: a third key fails with AtlasFull
     // instead of clearing texels that may already be referenced this frame.

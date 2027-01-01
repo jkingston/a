@@ -170,12 +170,37 @@ pub const ShapedGlyph = struct {
 pub const ShapedList = std.ArrayListUnmanaged(ShapedGlyph);
 
 /// Font selection/configuration shared by the native and fallback backends.
+pub const default_dpi: f32 = 96.0;
+
+/// Convert a point size to pixels at `dpi` (1 pt = 1/72 inch).
+pub fn pixelsFromPoints(points: f32, dpi: f32) f32 {
+    return points * dpi / 72.0;
+}
+
+/// Derive a physical diagonal PPI from a mode resolution and connector
+/// millimetre dimensions. Returns null for missing/implausible EDID values.
+pub fn ppiFromPhysical(width_px: u32, height_px: u32, width_mm: u32, height_mm: u32) ?f32 {
+    if (width_px == 0 or height_px == 0 or width_mm == 0 or height_mm == 0) return null;
+    const w: f64 = @floatFromInt(width_px);
+    const h: f64 = @floatFromInt(height_px);
+    const wm: f64 = @floatFromInt(width_mm);
+    const hm: f64 = @floatFromInt(height_mm);
+    const inches = @sqrt(wm * wm + hm * hm) / 25.4;
+    if (!(inches > 0.5)) return null;
+    const ppi = @sqrt(w * w + h * h) / inches;
+    if (!std.math.isFinite(ppi) or ppi < 50.0 or ppi > 800.0) return null;
+    return @floatCast(ppi);
+}
+
 pub const Config = struct {
     /// Fontconfig family name. The default matches the Nerd Font "Mono"
     /// variant (fixed advance width, patched for icons).
     family: []const u8 = "CaskaydiaCove NFM",
-    /// Em size in pixels at 72 DPI (1 pt == 1 px).
-    size_px: f32 = 14.0,
+    /// Em size in points (1 pt = 1/72 inch).
+    size_pt: f32 = 12.0,
+    /// Output DPI used to convert `size_pt` to pixels. DRM sets this from the
+    /// panel's physical PPI; headless/unknown displays use 96.
+    dpi: f32 = default_dpi,
     /// CSS-style font weight (100..900, 400 = regular). Matches the terminal
     /// `font.weight` setting. Bold cells request at least weight 700 on top of
     /// this base weight. Values outside 100..900 are clamped.
@@ -274,4 +299,14 @@ test "GlyphKey distinguishes kinds and styles" {
     try testing.expectEqual(@as(?u32, 1), map.get(a));
     try testing.expectEqual(@as(?u32, 2), map.get(b));
     try testing.expectEqual(@as(?u32, 3), map.get(c));
+}
+
+test "physical PPI and point-to-pixel conversion" {
+    const ppi = ppiFromPhysical(1920, 1080, 508, 286) orelse return error.TestUnexpectedResult;
+    try std.testing.expectApproxEqAbs(@as(f32, 96.0), ppi, 0.5);
+    try std.testing.expect(ppiFromPhysical(1920, 1080, 0, 0) == null);
+    try std.testing.expect(ppiFromPhysical(1920, 1080, 1, 1) == null);
+    try std.testing.expectEqual(@as(f32, 16.0), pixelsFromPoints(12.0, 96.0));
+    try std.testing.expectApproxEqAbs(@as(f32, 27.0), pixelsFromPoints(13.5, 144.0), 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.96), pixelsFromPoints(12.0, 185.76), 0.01);
 }

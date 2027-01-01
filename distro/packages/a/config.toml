@@ -7,15 +7,16 @@
 # ~/.config/a/config.toml). Unknown keys and out-of-range values are errors.
 # The authoritative schema lives in src/core/config.zig.
 
-schema = 1                      # config schema version (currently 1)
+schema = 2                      # config schema version (currently 2)
 backend = "drm"                 # "drm" | "headless"
 
 [render]
 gpu = "auto"                     # "auto" | "on" | "off"
+alpha_blending = "linear_corrected" # "native" | "linear" | "linear_corrected"
 
 [font]
 family = "CaskaydiaCove NFM"
-size = 14.0                      # pixels, 4.0 .. 200.0
+size = 12.0                      # points, 4.0 .. 200.0 (scaled by panel PPI)
 weight = 400                     # CSS weight 100 .. 900
 
 [theme]

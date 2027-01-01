@@ -4,9 +4,9 @@
 # Latte hues with AA-tuned foreground tokens: the upstream Latte accent set
 # (yellow #df8e1d, green #40a02b, peach #fe640b, ...) drops below 3:1 on the
 # light base, so semantic/syntax/diff foreground tokens are darkened along the
-# same hue until they pass the contrast gates. The [ansi] table
-# is kept verbatim from the upstream Catppuccin terminal palette (ANSI is not
-# contrast-gated; it is an application identity table).
+# same hue until they pass the contrast gates. The [ansi] table keeps the
+# upstream Catppuccin neutrals but darkens the chromatic accents to clear
+# 4.5:1 on the light base.
 # Source palette: https://github.com/catppuccin/catppuccin (MIT).
 
 schema = 1
@@ -60,19 +60,19 @@ operator = "#0c767d"   # darkened teal
 [ansi]
 black          = "#5c5f77"
 red            = "#d20f39"
-green          = "#40a02b"
-yellow         = "#df8e1d"
-blue           = "#1e66f5"
-magenta        = "#ea76cb"
-cyan           = "#179299"
+green          = "#2c7a1c"
+yellow         = "#94600a"
+blue           = "#1a5ce0"
+magenta        = "#8839ef"
+cyan           = "#0c767d"
 white          = "#acb0be"
 bright_black   = "#6c6f85"
-bright_red     = "#d20f39"
-bright_green   = "#40a02b"
-bright_yellow  = "#df8e1d"
-bright_blue    = "#1e66f5"
-bright_magenta = "#ea76cb"
-bright_cyan    = "#179299"
+bright_red     = "#c20e34"
+bright_green   = "#2c7a1c"
+bright_yellow  = "#94600a"
+bright_blue    = "#1a5ce0"
+bright_magenta = "#8839ef"
+bright_cyan    = "#0c767d"
 bright_white   = "#bcc0cc"
 
 # Optional sparse overrides of the xterm 256-color cube (indices 16-255).

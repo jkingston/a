@@ -54,6 +54,15 @@ fn toVtRgb(c: core_theme.Rgb) vt.Rgb {
     return .{ .r = c.r, .g = c.g, .b = c.b };
 }
 
+/// Map core config blending mode to the renderer's colour module enum.
+pub fn renderBlending(b: core.AlphaBlending) render.color.AlphaBlending {
+    return switch (b) {
+        .native => .native,
+        .linear => .linear,
+        .linear_corrected => .linear_corrected,
+    };
+}
+
 /// Build the renderer theme from a core theme. Palette indices 0..15 come from
 /// `ansi`, 16..255 from the optional `palette256` (xterm defaults otherwise);
 /// selection background is opaque, matching the core theme model.
@@ -221,11 +230,19 @@ pub fn applyTerminalTheme(
 }
 
 /// Font configuration for the current CLI overrides + config. `size_override`
-/// lets the console app apply interactive font zoom on top of the config.
-pub fn loadConfiguredFont(gpa: Allocator, cli: *const Cli, cfg: *const core.Config, size_override: ?f32) !font_mod.Font {
+/// is an interactive zoom in points on top of the config; `dpi` is the
+/// output's physical PPI (or 96 when unknown/headless).
+pub fn loadConfiguredFont(
+    gpa: Allocator,
+    cli: *const Cli,
+    cfg: *const core.Config,
+    size_override: ?f32,
+    dpi: f32,
+) !font_mod.Font {
     const font_cfg: font_mod.Config = .{
         .family = cli.font_family orelse cfg.font.family,
-        .size_px = size_override orelse cli.font_size orelse cfg.font.size,
+        .size_pt = size_override orelse cli.font_size orelse cfg.font.size,
+        .dpi = dpi,
         .weight = cfg.font.weight,
         .use_system_fonts = cli.use_system_fonts,
     };
@@ -413,7 +430,7 @@ fn runHeadless(io: Io, gpa: Allocator, environ: std.process.Environ, cfg: *const
     const appearance = th.appearance;
     var palette = vtPalette(&th);
 
-    var font = try loadConfiguredFont(gpa, cli, cfg, null);
+    var font = try loadConfiguredFont(gpa, cli, cfg, null, render.font_types.default_dpi);
     defer font.deinit();
     const m = font.metrics;
     const cw_px: u32 = @max(1, @as(u32, @intFromFloat(@round(@max(m.cell_width, 1.0)))));
@@ -507,6 +524,7 @@ fn runHeadless(io: Io, gpa: Allocator, environ: std.process.Environ, cfg: *const
             .theme = &rtheme,
             .cursor = built.cursor,
             .selection = built.selection,
+            .blending = renderBlending(cfg.render.alpha_blending),
         },
         &image_list,
         cpu_images.items,

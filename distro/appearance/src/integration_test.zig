@@ -132,7 +132,7 @@ test "annotated example.toml stays schema-valid and round-trips through parse" {
     defer th.deinit();
     try testing.expectEqualStrings("example-midnight", th.meta.id);
     try testing.expectEqual(@as(usize, 2), th.extended_count);
-    try testing.expectEqualStrings("#ff4444", th.getToken("ansi.color196").?);
+    try testing.expectEqualStrings("#ff4444", th.getToken("ansi.extended.color196").?);
     try testing.expect(th.ansiColor(196) != null);
     // The example is documentation only: it must not be picked up as a theme
     // by the catalog (it lives at the themes root, not in a family directory).
@@ -594,8 +594,7 @@ test "CLI family list/set, temperature and invalid input handling" {
     try testing.expect(std.mem.indexOf(u8, help.stdout, "$XDG_DATA_HOME/a/catalog") != null);
     try testing.expect(std.mem.indexOf(u8, help.stdout, "A_THEMES_DIR") != null);
     try testing.expect(std.mem.indexOf(u8, help.stdout, "A_ACTL") != null);
-    try testing.expect(std.mem.indexOf(u8, help.stdout, "DISTRO_THEMES_DIR") != null);
-    try testing.expect(std.mem.indexOf(u8, help.stdout, "DISTRO_ACTL") != null);
+    try testing.expect(std.mem.indexOf(u8, help.stdout, "deprecated") == null);
     const ver = try fx.run(&.{ "a-appearance", "--version" }, NOON_UTC);
     try testing.expectEqual(@as(u8, 0), ver.code);
     try testing.expectEqualStrings("a-appearance 0.1.0-dev\n", ver.stdout);
