@@ -2,7 +2,7 @@
 //!
 //! Location: `$XDG_CONFIG_HOME/a/config.toml` (or
 //! `$HOME/.config/a/config.toml`) for a user-started `a`; the root console
-//! service (`a --login`) reads `/etc/a/config.toml` if present, then
+//! greeter renderer reads `/etc/a/config.toml` if present, then
 //! `/usr/share/a/config.toml`, then built-in defaults. Unknown keys and invalid
 //! values are hard errors so that typos and bad reloads are reported instead
 //! of silently ignored.

@@ -20,7 +20,7 @@ Use `zig build -Dghostty-prefix=/usr` to link the system `libghostty-vt`.
 ```sh
 ./zig-out/bin/a --version
 ./zig-out/bin/a --headless --dump /tmp/frame.ppm -- /bin/sh -c 'printf "hello\n"'
-./zig-out/bin/a --login --vt=tty1
+sudo ./zig-out/bin/a --broker --vt=tty1
 ```
 
 ## Install

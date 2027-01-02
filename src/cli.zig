@@ -17,7 +17,6 @@ pub const usage_text =
     \\  --size <pt>           override configured font size in points
     \\  --theme <name>        override theme for this run
     \\  --no-system-fonts     use built-in bitmap font (testing)
-    \\  --login               legacy root getty mode (spawn/respawn `/bin/login -p`)
     \\  --broker              root console broker (spawn unprivileged greeter/session)
     \\  --greeter             unprivileged login gate renderer (talks to --broker)
     \\  --session             unprivileged user session renderer
@@ -40,7 +39,6 @@ pub const Cli = struct {
     font_size: ?f32 = null,
     theme_name: ?[]const u8 = null,
     use_system_fonts: bool = true,
-    login: bool = false,
     broker: bool = false,
     greeter: bool = false,
     session: bool = false,
@@ -113,8 +111,6 @@ pub fn parseCli(args: []const []const u8) !Cli {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             cli.theme_name = args[i];
-        } else if (std.mem.eql(u8, arg, "--login")) {
-            cli.login = true;
         } else if (std.mem.eql(u8, arg, "--broker")) {
             cli.broker = true;
         } else if (std.mem.eql(u8, arg, "--greeter")) {
@@ -135,10 +131,10 @@ pub fn parseCli(args: []const []const u8) !Cli {
     }
     if (cmd_start) |start| cli.command = args[start..];
     if (cli.cols == 0 or cli.rows == 0) return error.InvalidArguments;
-    const modes = @as(u8, @intFromBool(cli.login)) + @intFromBool(cli.broker) +
+    const modes = @as(u8, @intFromBool(cli.broker)) +
         @intFromBool(cli.greeter) + @intFromBool(cli.session);
     if (modes > 1) return error.InvalidArguments;
-    if (cli.login or cli.broker or cli.greeter or cli.session) {
+    if (cli.broker or cli.greeter or cli.session) {
         if (cli.command.len != 0 or cli.backend == .headless or cli.dump_path != null)
             return error.InvalidArguments;
     }

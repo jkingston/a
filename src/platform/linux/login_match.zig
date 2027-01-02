@@ -1,7 +1,7 @@
 //! Password-to-account matching for the console login gate and encrypted-boot
 //! handoff. Mirrors Omarchy's omarchy-login-match: compare the typed password
 //! against each human account's shadow hash with libxcrypt, then let the
-//! caller verify the matched account through PAM. Linux-only (root `--login`).
+//! caller verify the matched account through PAM. Linux-only (root broker).
 
 const std = @import("std");
 const c = @import("c_system");
@@ -42,9 +42,8 @@ fn constantTimeEqual(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-/// Find a human account whose shadow password hash matches `password`.
-/// `preferred` wins when two accounts share a password (the installer owner).
-pub fn matchPassword(password: []const u8, preferred: ?[]const u8) ?UserName {
+/// Find the first human account whose shadow password hash matches `password`.
+pub fn matchPassword(password: []const u8) ?UserName {
     if (password.len == 0 or password.len > 511) return null;
     var pass_z: [512]u8 = @splat(0);
     defer {
@@ -53,8 +52,6 @@ pub fn matchPassword(password: []const u8, preferred: ?[]const u8) ?UserName {
     }
     @memcpy(pass_z[0..password.len], password);
 
-    var first: ?UserName = null;
-    var pref: ?UserName = null;
     var name_z: [max_user_len + 1]u8 = @splat(0);
     var hash_z: [512]u8 = @splat(0);
     var crypt_data: c.struct_crypt_data = std.mem.zeroes(c.struct_crypt_data);
@@ -99,15 +96,9 @@ pub fn matchPassword(password: []const u8, preferred: ?[]const u8) ?UserName {
         var hit: UserName = .{};
         @memcpy(hit.buf[0..name.len], name);
         hit.len = name.len;
-        if (preferred) |p| {
-            if (std.mem.eql(u8, name, p)) {
-                pref = hit;
-                break;
-            }
-        }
-        if (first == null) first = hit;
+        return hit;
     }
-    return pref orelse first;
+    return null;
 }
 
 pub fn hasCandidateUsers() bool {

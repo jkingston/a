@@ -1,5 +1,5 @@
 # Enable a's shell integration for login shells (sourced by /etc/profile).
-# Bash gets it here for `a --login` / tmux login shells; the installer also
+# Bash gets it here for `a --session` / tmux login shells; the installer also
 # adds the bash snippet to new users' ~/.bashrc for non-login interactive
 # shells. zsh users source /usr/share/a/shell/a.zsh explicitly; fish loads
 # /etc/fish/conf.d/a.fish automatically.

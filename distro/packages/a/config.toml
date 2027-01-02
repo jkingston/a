@@ -1,7 +1,7 @@
 # Default configuration for `a`.
 #
 # Installed as:
-#   /usr/share/a/config.toml          console service default (read by a --login)
+#   /usr/share/a/config.toml          console service default (read by a --greeter)
 #   /etc/skel/.config/a/config.toml   copied to new users by useradd/chpasswd
 # The root console service reads /etc/a/config.toml first when present (create
 # it with only the keys you want to override, then run `actl reload`). A

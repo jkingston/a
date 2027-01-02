@@ -56,14 +56,11 @@ const tp = @import("input/touchpad_config.zig");
 const c_deps = @import("c_deps");
 const csys = @import("c_system");
 const pam_auth = @import("pam_auth.zig");
-const keyring_mod = @import("platform/linux/keyring.zig");
 const login_match_mod = @import("platform/linux/login_match.zig");
-const boot_guard = @import("platform/linux/boot_guard.zig");
 const broker_mod = @import("platform/linux/broker.zig");
 const broker_proto = @import("platform/linux/broker_proto.zig");
 const notify_mod = @import("platform/linux/notify.zig");
 const logind_mod = @import("platform/linux/logind.zig");
-const issue_mod = @import("platform/linux/issue.zig");
 const device_mod = @import("platform/drm/device.zig");
 
 extern "c" fn mallopt(param: c_int, value: c_int) c_int;
@@ -88,19 +85,6 @@ const blink_period_ms: u64 = 530;
 const pointer_hide_after_ms: u32 = 1500;
 const autoscroll_interval_ms: u64 = 50;
 const image_cache_grace_frames: u64 = 30;
-/// Fallback idle thresholds if the config is unavailable.
-const login_clear_env = [_][]const u8{
-    "XDG_RUNTIME_DIR",
-    "XDG_SESSION_ID",
-    "XDG_SESSION_TYPE",
-    "XDG_SESSION_CLASS",
-    "XDG_SESSION_DESKTOP",
-    "XDG_SEAT",
-    "XDG_VTNR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "A_LOGIN_USER",
-};
-
 /// Set from the signal handler; checked by the event loop.
 var g_stop = std.atomic.Value(bool).init(false);
 /// Pending VT_PROCESS request: 0 none, 1 release (SIGUSR1), 2 acquire
@@ -147,10 +131,6 @@ fn installSignalHandlers() void {
 const PamJob = struct {
     user: [login_match_mod.max_user_len + 1]u8 = @splat(0),
     pass: [512]u8 = @splat(0),
-    /// Login gate: match the password against human accounts first, then PAM
-    /// verify the matched account via a-login. Lock screen: authenticate the
-    /// session owner via a-lock.
-    login_gate: bool = false,
     /// Greeter renderer: send the password to the root broker and wait for
     /// its PAM verdict instead of authenticating in this process.
     greeter: bool = false,
@@ -171,16 +151,6 @@ fn pamWorker(job: *PamJob, write_fd: c_int) void {
         if (broker_proto.sendPassword(job.greeter_fd, pass_c)) {
             var user_buf: [broker_proto.max_user + 1]u8 = undefined;
             if (broker_proto.readAuthResult(job.greeter_fd, &user_buf)) |name| {
-                result.ok = 1;
-                result.user_len = @intCast(name.len);
-                @memcpy(result.user[0..name.len], name);
-            }
-        }
-    } else if (job.login_gate) {
-        const preferred: ?[]const u8 = if (user_c.len > 0) user_c else null;
-        if (login_match_mod.matchPassword(pass_c, preferred)) |matched| {
-            const name = matched.slice();
-            if (pam_auth.authenticateLogin(name, pass_c)) {
                 result.ok = 1;
                 result.user_len = @intCast(name.len);
                 @memcpy(result.user[0..name.len], name);
@@ -214,124 +184,6 @@ fn log(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
     const line = std.fmt.bufPrint(&buf, "a: " ++ fmt ++ "\n", args) catch return;
     std.Io.File.stderr().writeStreamingAll(std.Options.debug_io, line) catch {};
-}
-
-fn validLoginUser(user: []const u8) bool {
-    if (user.len == 0 or user.len > 32) return false;
-    if (!(std.ascii.isLower(user[0]) or user[0] == '_')) return false;
-    for (user[1..]) |ch| {
-        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
-    }
-    return true;
-}
-
-fn configuredLoginUser(environ: std.process.Environ) ?[]const u8 {
-    const raw = std.process.Environ.getPosix(environ, "A_LOGIN_USER") orelse return null;
-    const user = std.mem.trim(u8, raw, " \t\r\n");
-    if (!validLoginUser(user)) {
-        log("ignoring invalid A_LOGIN_USER", .{});
-        return null;
-    }
-    return user;
-}
-
-/// Consume the LUKS passphrase cached by systemd-cryptsetup, match it to a
-/// human account's login password (preferring the installer owner), verify
-/// that account through PAM, and copy the matched username into `out`. The
-/// cached key is invalidated whether it matches or not.
-fn bootHandoffUser(io: Io, gpa: Allocator, preferred: ?[]const u8, out: *[login_match_mod.max_user_len + 1]u8) ?[]const u8 {
-    var pass = keyring_mod.readBootPassphrase() catch return null;
-    defer pass.deinit();
-    if (boot_guard.denyReason(io, gpa)) |reason| {
-        log("boot handoff skipped: {s}", .{reason});
-        return null;
-    }
-    const matched = login_match_mod.matchPassword(pass.slice(), preferred) orelse {
-        log("cached boot passphrase did not match any login account", .{});
-        return null;
-    };
-    const name = matched.slice();
-    if (!pam_auth.authenticateLogin(name, pass.slice())) {
-        log("cached boot passphrase rejected for {s}; showing login prompt", .{name});
-        return null;
-    }
-    @memcpy(out[0..name.len], name);
-    log("single-password boot login for {s}", .{name});
-    return out[0..name.len];
-}
-
-const LoginSpawn = union(enum) {
-    /// /bin/login -p (no configured single user)
-    plain,
-    /// /bin/login -p USER: hidden behind a's own password gate, or a manual
-    /// username-prefilled fallback; login only prompts for the password.
-    prompt: []const u8,
-    /// /bin/login -p -f USER: PAM authentication already succeeded.
-    trusted: []const u8,
-};
-
-/// Spawn `/bin/login` on a fresh PTY with a clean session environment.
-/// XDG_SEAT/XDG_VTNR describe the console so pam_systemd registers the
-/// authenticated user's session correctly.
-fn spawnLoginPty(
-    gpa: Allocator,
-    environ: std.process.Environ,
-    cols: u16,
-    rows: u16,
-    vt_name: []const u8,
-    spawn: LoginSpawn,
-) !pty_mod.Pty {
-    var argv_buf: [5][]const u8 = undefined;
-    var argc: usize = 0;
-    argv_buf[argc] = "/bin/login";
-    argc += 1;
-    argv_buf[argc] = "-p";
-    argc += 1;
-    switch (spawn) {
-        .plain => {},
-        .prompt => |user| {
-            argv_buf[argc] = user;
-            argc += 1;
-        },
-        .trusted => |user| {
-            argv_buf[argc] = "-f";
-            argc += 1;
-            argv_buf[argc] = user;
-            argc += 1;
-        },
-    }
-    var vtnr_buf: [32]u8 = undefined;
-    var vtnr: ?[]const u8 = null;
-    if (std.mem.startsWith(u8, vt_name, "tty")) {
-        const digits = vt_name[3..];
-        var all_digits = digits.len > 0;
-        for (digits) |ch| if (!std.ascii.isDigit(ch)) {
-            all_digits = false;
-        };
-        if (all_digits) {
-            const n = std.fmt.parseInt(u32, digits, 10) catch 0;
-            if (n >= 1 and n <= 63) {
-                vtnr = std.fmt.bufPrint(&vtnr_buf, "XDG_VTNR={d}", .{n}) catch null;
-            }
-        }
-    }
-    var extra_storage: [2][]const u8 = undefined;
-    var extra_count: usize = 0;
-    extra_storage[extra_count] = "XDG_SEAT=seat0";
-    extra_count += 1;
-    if (vtnr) |e| {
-        extra_storage[extra_count] = e;
-        extra_count += 1;
-    }
-    return pty_mod.spawn(gpa, environ, .{
-        .argv = argv_buf[0..argc],
-        .cols = cols,
-        .rows = rows,
-        .nonblocking = true,
-        .term = app_mod.term_name,
-        .extra_env = extra_storage[0..extra_count],
-        .clear_env = &login_clear_env,
-    });
 }
 
 /// Build the xkb keyboard from config; `null` means keyboard input is
@@ -817,17 +669,12 @@ const DrmApp = struct {
     pty_eof: bool = false,
     child_exited: bool = false,
     exit_status: ?pty_mod.ExitStatus = null,
-    login_mode: bool = false,
     /// Unprivileged login gate renderer spawned by the root broker.
     greeter_mode: bool = false,
     /// Unprivileged user console session renderer spawned by the broker.
     session_mode: bool = false,
     greeter_fd: c_int = -1,
     exit_requested: bool = false,
-    /// True while a's own single-user password gate is shown before a
-    /// `--login` child is allowed to run as the configured user.
-    login_gate: bool = false,
-    respawn_at_ms: u64 = 0,
     /// VT instance name (`tty1`, ...) when running on a named console.
     vt_name_buf: [32]u8 = undefined,
     vt_name_len: usize = 0,
@@ -837,7 +684,7 @@ const DrmApp = struct {
     lock_input: [128]u8 = undefined,
     lock_len: usize = 0,
     lock_error: bool = false,
-    /// User currently owning the console (logged-in user for `--login`).
+    /// User currently owning the console.
     session_uid: ?u32 = null,
     lock_user_buf: [64]u8 = undefined,
     lock_user_len: usize = 0,
@@ -858,9 +705,6 @@ const DrmApp = struct {
     lock_checking: bool = false,
     locked_hint_pending: bool = false,
     locked_hint_value: bool = false,
-    /// Login child lifetime for respawn backoff.
-    login_started_ms: u64 = 0,
-    respawn_delay_ms: u64 = 300,
     /// Active logind session object path for the login child (empty if none).
     session_path_buf: [256]u8 = undefined,
     session_path_len: usize = 0,
@@ -981,39 +825,13 @@ const DrmApp = struct {
         var term = try vt.Terminal.init(gpa, app_mod.terminalOptions(cols0, rows0, cw_px, ch_px, &cfg, &core_th, appearance, &palette));
         errdefer term.deinit();
 
-        // Effective VT name for console services (`--vt=ttyN` or `--login`
-        // deriving it from stdin's tty).
-        var vt_scratch: [32]u8 = undefined;
-        var vt_name: ?[]const u8 = cli.vt;
-        if (cli.login and vt_name == null) {
-            vt_name = ctl.stdinConsoleName(&vt_scratch) orelse return error.LoginRequiresVt;
-        }
-
-        // `a -- command args...` overrides everything. In `--login` mode (the
-        // root getty replacement service) spawn `/bin/login -p`; otherwise
-        // run the configured shell (config.shell.command -> $SHELL -> /bin/sh).
-        const login_mode = cli.login;
+        const vt_name: ?[]const u8 = cli.vt;
         const greeter_mode = cli.greeter;
         const session_mode = cli.session;
-        const login_user: ?[]const u8 = if (login_mode) configuredLoginUser(environ) else null;
-        var login_gate_initial = false;
-        var boot_user_buf: [login_match_mod.max_user_len + 1]u8 = undefined;
         var owned_argv: ?[]const []const u8 = null;
-        if (cli.command.len == 0 and !login_mode and !greeter_mode) owned_argv = try cfg.shellArgv(gpa, environ);
+        if (cli.command.len == 0 and !greeter_mode) owned_argv = try cfg.shellArgv(gpa, environ);
         defer if (owned_argv) |a| core.Config.freeShellArgv(gpa, a);
-        var pty = if (login_mode) blk: {
-            if (bootHandoffUser(io, gpa, login_user, &boot_user_buf)) |matched| {
-                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .trusted = matched });
-            }
-            if (login_user != null or login_match_mod.hasCandidateUsers()) {
-                login_gate_initial = true;
-                if (login_user) |user| {
-                    break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .prompt = user });
-                }
-                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .plain);
-            }
-            break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .plain);
-        } else if (greeter_mode) blk: {
+        var pty = if (greeter_mode) blk: {
             // The greeter has no real child output; keep a quiet placeholder
             // so the shared DrmApp event loop and PTY fields stay valid.
             const argv = [_][]const u8{ "/usr/bin/sleep", "2147483647" };
@@ -1083,31 +901,17 @@ const DrmApp = struct {
         var scratch: app_mod.RenderScratch = .{};
         errdefer scratch.deinit(gpa);
 
-        var console_runtime_ok = false;
-        if (login_mode) {
-            console_runtime_ok = if (ensureConsoleRuntimeDir()) |_| true else |err| blk: {
-                log("console runtime dir /run/a unavailable or unsafe ({s}); control socket disabled", .{@errorName(err)});
-                break :blk false;
-            };
-        }
-        const sock_path = if (login_mode and console_runtime_ok)
-            try ctl.consoleSocketPath(gpa, vt_name.?)
-        else
-            try ctl.socketPath(gpa, environ);
+        const sock_path = try ctl.socketPath(gpa, environ);
         defer gpa.free(sock_path);
-        var server_opt: ?ctl.Server = if ((login_mode and !console_runtime_ok) or greeter_mode) null else ctl.Server.start(io, gpa, sock_path, .{
+        var server_opt: ?ctl.Server = if (greeter_mode) null else ctl.Server.start(io, gpa, sock_path, .{
             .ctx = app,
             .on_request = onRequest,
-            .authorize = if (login_mode) authorizePeer else null,
             .socket_mode = 0o600,
-            .dir_mode = if (login_mode) 0o755 else 0o700,
+            .dir_mode = 0o700,
         }) catch |err| blk: {
             log("control socket unavailable ({s})", .{@errorName(err)});
             break :blk null;
         };
-        if (server_opt) |*srv| {
-            if (login_mode) srv.timeout_ms = 500;
-        }
         errdefer if (server_opt) |*s| s.deinit();
 
         app.* = .{
@@ -1134,7 +938,6 @@ const DrmApp = struct {
             .presenter = .{ .allocator = gpa },
             .input_ctx = input_ctx,
             .kbd = kbd,
-            .login_mode = login_mode,
             .greeter_mode = greeter_mode,
             .session_mode = session_mode,
             .pointer = pointer,
@@ -1149,79 +952,19 @@ const DrmApp = struct {
         };
         if (vt_name) |n| app.setVtName(n);
         app.last_activity_ms = nowMs();
-        app.login_started_ms = app.last_activity_ms;
         if (greeter_mode) {
             const fd = broker_proto.connectBroker() orelse {
                 log("greeter cannot connect to the console broker at {s}", .{broker_proto.socket_path});
                 return error.GreeterBrokerUnavailable;
             };
             app.greeter_fd = fd;
-            app.session_uid = null;
-            app.beginLoginGate(null);
-        } else if (login_mode) {
-            if (app.have_server) {
-                app.publishControlPts();
-            } else {
-                app.removeControlPts();
-            }
-            if (login_gate_initial) app.beginLoginGate(login_user);
-            app.feedIssue();
+            app.beginGreeterGate();
         } else {
             const uid = std.c.getuid();
             app.session_uid = uid;
             app.resolveLockUserFromUid(uid);
         }
         return app;
-    }
-
-    /// Create `/run/a` as a root-owned 0755 directory, refusing symlinks or
-    /// directories writable by other users before the control socket is bound.
-    fn ensureConsoleRuntimeDir() !void {
-        _ = csys.mkdir("/run/a", 0o755);
-        var st: csys.struct_stat = undefined;
-        if (csys.lstat("/run/a", &st) != 0) return error.RuntimeDirUnavailable;
-        const ifmt = st.st_mode & 0o170000;
-        if (ifmt != 0o040000) return error.RuntimeDirUnsafe;
-        if (st.st_uid != 0) return error.RuntimeDirUnsafe;
-        if ((st.st_mode & 0o022) != 0) return error.RuntimeDirUnsafe;
-        if (csys.chmod("/run/a", 0o755) != 0) return error.RuntimeDirUnavailable;
-    }
-
-    /// Transfer ownership of the root console control socket to the logged-in
-    /// user while a session is active (root retains access by privilege).
-    fn setSocketOwner(self: *DrmApp, uid: u32) void {
-        if (!self.login_mode or !self.have_server) return;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = self.server.path;
-        if (path.len >= buf.len) return;
-        @memcpy(buf[0..path.len], path);
-        buf[path.len] = 0;
-        const z: [*:0]const u8 = @ptrCast(&buf);
-        const gid: u32 = 0xFFFF_FFFF; // leave group unchanged
-        if (std.os.linux.chown(z, uid, gid) != 0) {
-            log("control socket chown failed (uid {d})", .{uid});
-        }
-    }
-
-    /// Publish the PTY slave path of the current login session so `actl` run
-    /// inside the console shell can find `/run/a/<vt>.sock` (stdin there is a
-    /// pts, not the VT device).
-    fn publishControlPts(self: *DrmApp) void {
-        if (!self.login_mode or !self.have_server or self.pty.pts_number < 0) return;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/run/a/{s}.pts", .{self.vtName()}) catch return;
-        var content_buf: [32]u8 = undefined;
-        const content = std.fmt.bufPrint(&content_buf, "/dev/pts/{d}\n", .{self.pty.pts_number}) catch return;
-        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = content }) catch |err| {
-            log("failed to publish console pts mapping ({s})", .{@errorName(err)});
-        };
-    }
-
-    fn removeControlPts(self: *DrmApp) void {
-        if (!self.login_mode or self.vt_name_len == 0) return;
-        var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/run/a/{s}.pts", .{self.vtName()}) catch return;
-        std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
     }
 
     fn setVtName(self: *DrmApp, name: []const u8) void {
@@ -1234,33 +977,11 @@ const DrmApp = struct {
         return self.vt_name_buf[0..self.vt_name_len];
     }
 
-    fn feedIssue(self: *DrmApp) void {
-        if (!self.login_mode) return;
-        const text = issue_mod.build(self.io, self.gpa, self.vtName()) catch |err| blk: {
-            log("issue load failed: {s}", .{@errorName(err)});
-            break :blk null;
-        };
-        if (text) |t| {
-            defer self.gpa.free(t);
-            self.term.feed(t) catch {};
-        }
-    }
-
-    /// Application control-socket policy for the root getty service: root and
-    /// the user currently logged in on this console may control it.
-    fn authorizePeer(ctx: ?*anyopaque, peer: ctl.Peer) bool {
-        const self: *DrmApp = @ptrCast(@alignCast(ctx orelse return false));
-        if (peer.uid == 0) return true;
-        const uid = self.session_uid orelse return false;
-        return peer.uid == uid;
-    }
-
     fn destroy(self: *DrmApp) void {
         if (self.greeter_fd >= 0) {
             _ = csys.close(self.greeter_fd);
             self.greeter_fd = -1;
         }
-        self.removeControlPts();
         self.releaseSleepInhibitor();
         if (self.pam_pipe_fd >= 0) {
             _ = csys.close(self.pam_pipe_fd);
@@ -1343,7 +1064,7 @@ const DrmApp = struct {
     fn onDisable(ctx: ?*anyopaque) void {
         const self: *DrmApp = @ptrCast(@alignCast(ctx.?));
         // Switching away from the VT locks an active login session.
-        if ((self.login_mode or self.session_mode) and self.cfg.console.lock_on_vt_switch and self.canLock()) self.lockScreen();
+        if (self.session_mode and self.cfg.console.lock_on_vt_switch and self.canLock()) self.lockScreen();
         self.disableSession();
     }
 
@@ -1785,9 +1506,6 @@ const DrmApp = struct {
     /// idle console stay fully asleep between events (no 20 Hz polling).
     fn nextWakeMs(self: *DrmApp, now: u64) ?u64 {
         var next: ?u64 = null;
-        if (self.child_exited and self.login_mode and self.respawn_at_ms != 0) {
-            next = earlierDeadline(next, self.respawn_at_ms);
-        }
         if (self.pty_eof and !self.child_exited) next = earlierDeadline(next, now +| 50);
         if (self.repeat_key) |r| next = earlierDeadline(next, r.next_ms);
         if (self.dirty and self.active and !self.dpms_off and !self.sleeping) {
@@ -1806,7 +1524,7 @@ const DrmApp = struct {
         }
         if (self.last_activity_ms != 0 and !self.sleeping) {
             const ccfg = &self.cfg.console;
-            if ((self.login_mode or self.session_mode) and ccfg.lock_timeout > 0 and !self.locked and self.canLock()) {
+            if (self.session_mode and ccfg.lock_timeout > 0 and !self.locked and self.canLock()) {
                 next = earlierDeadline(next, self.last_activity_ms +| @as(u64, ccfg.lock_timeout) * 1000);
             }
             if (ccfg.dpms_timeout > 0 and !self.dpms_off and !self.dpms_blank_attempted) {
@@ -1839,10 +1557,7 @@ const DrmApp = struct {
             self.processVtPending();
             if (!self.pty_eof) self.drainPty();
             if (self.pty_eof and !self.child_exited) self.reapChild();
-            if (self.child_exited) {
-                if (!self.login_mode) break;
-                if (nowMs() >= self.respawn_at_ms) self.restartLoginSession();
-            }
+            if (self.child_exited) break;
             self.flushLockedHint();
 
             var fds: [16]posix.pollfd = undefined;
@@ -1991,7 +1706,7 @@ const DrmApp = struct {
         if (self.last_activity_ms != 0 and !self.sleeping) {
             const idle = now -| self.last_activity_ms;
             const ccfg = &self.cfg.console;
-            if ((self.login_mode or self.session_mode) and ccfg.lock_timeout > 0 and !self.locked and self.canLock() and
+            if (self.session_mode and ccfg.lock_timeout > 0 and !self.locked and self.canLock() and
                 idle >= @as(u64, ccfg.lock_timeout) * 1000)
             {
                 self.lockScreen();
@@ -2170,78 +1885,6 @@ const DrmApp = struct {
         self.exit_status = st;
         self.child_exited = true;
         self.repeat_key = null;
-        if (self.login_mode) {
-            const lived = nowMs() -| self.login_started_ms;
-            if (lived < 2000) {
-                self.respawn_delay_ms = @min(self.respawn_delay_ms * 2, 5000);
-            } else {
-                self.respawn_delay_ms = 300;
-            }
-            self.respawn_at_ms = nowMs() + self.respawn_delay_ms;
-        }
-    }
-
-    fn restartLoginSession(self: *DrmApp) void {
-        var new_term = vt.Terminal.init(self.gpa, app_mod.terminalOptions(
-            self.cols,
-            self.rows,
-            self.cell_w_px,
-            self.cell_h_px,
-            &self.cfg,
-            &self.core_theme,
-            self.appearance,
-            &self.vt_palette,
-        )) catch |err| {
-            log("login respawn terminal init failed: {s}", .{@errorName(err)});
-            self.respawn_at_ms = nowMs() + 1000;
-            return;
-        };
-        const login_user: ?[]const u8 = configuredLoginUser(self.environ);
-        const spawn: LoginSpawn = if (login_user) |user| .{ .prompt = user } else .plain;
-        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), spawn) catch |err| {
-            new_term.deinit();
-            log("login respawn failed: {s}", .{@errorName(err)});
-            self.respawn_at_ms = nowMs() + 1000;
-            return;
-        };
-        var old_term = self.term;
-        var old_pty = self.pty;
-        self.term = new_term;
-        self.pty = new_pty;
-        // Publish the new PTY mapping before closing the old PTY (whose pts
-        // number the kernel may immediately reuse for another process).
-        self.publishControlPts();
-        old_term.deinit();
-        old_pty.deinit();
-
-        // The previous login session is gone: clear its identity and any
-        // lock state before showing the fresh login prompt.
-        if (self.session_path_len != 0 and self.logind.isActive()) {
-            self.logind.setLockedHint(self.sessionPath(), false);
-        }
-        self.clearSessionPath();
-        self.session_uid = null;
-        self.lock_user_len = 0;
-        self.setSocketOwner(0);
-        self.locked_hint_pending = false;
-        self.clearLockState();
-
-        self.login_started_ms = nowMs();
-        self.pty_eof = false;
-        self.child_exited = false;
-        self.exit_status = null;
-        self.repeat_key = null;
-        self.pointer_mods = .{};
-        self.consumed_keys = @splat(false);
-        if (login_user != null or login_match_mod.hasCandidateUsers()) {
-            self.beginLoginGate(login_user);
-        } else {
-            self.feedIssue();
-        }
-        self.blink_on = true;
-        self.blink_next_ms = nowMs() + blink_period_ms;
-        self.last_activity_ms = nowMs();
-        self.dirty = true;
     }
 
     // -----------------------------------------------------------------------
@@ -2653,7 +2296,6 @@ const DrmApp = struct {
     /// True when there is a logged-in user that can be locked and unlocked.
     fn canLock(self: *const DrmApp) bool {
         if (self.session_uid == null) return false;
-        if (self.login_mode and self.session_uid.? == 0) return false;
         return self.lock_user_len != 0;
     }
 
@@ -2704,17 +2346,16 @@ const DrmApp = struct {
         if (self.lock_user_len == 0 and info.name.slice().len != 0) {
             self.copyLockUserName(info.name.slice());
         }
-        self.setSocketOwner(info.uid);
         self.syncLockedHint();
-        log("login session {s} for {s} (uid {d})", .{ self.sessionPath(), self.lock_user_buf[0..self.lock_user_len], info.uid });
+        log("console session {s} for {s} (uid {d})", .{ self.sessionPath(), self.lock_user_buf[0..self.lock_user_len], info.uid });
         return true;
     }
 
     /// Adopt an already-existing logind session for the current login child
     /// (normally sessions are announced via `SessionNew`).
     fn adoptLogindSession(self: *DrmApp) void {
-        if ((!self.login_mode and !self.session_mode) or !self.logind.isActive() or self.session_path_len != 0) return;
-        const pid: u32 = if (self.login_mode) @intCast(self.pty.child) else @intCast(std.c.getpid());
+        if (!self.session_mode or !self.logind.isActive() or self.session_path_len != 0) return;
+        const pid: u32 = @intCast(std.c.getpid());
         const info = self.logind.findSessionByLeader(pid) orelse return;
         _ = self.adoptSessionInfo(info);
     }
@@ -2726,27 +2367,20 @@ const DrmApp = struct {
     fn clearLockState(self: *DrmApp) void {
         self.cancelPamCheck();
         self.locked = false;
-        self.login_gate = false;
         self.lock_checking = false;
         self.lock_len = 0;
         self.lock_error = false;
         secureZeroBytes(&self.lock_input);
     }
 
-    /// Show a's own minimal password-only login gate. The hidden `/bin/login`
-    /// child behind it only becomes the session after PAM accepts a password;
-    /// `user` is the preferred installer owner (may be null for multi-user).
-    fn beginLoginGate(self: *DrmApp, user: ?[]const u8) void {
-        if (user) |u| {
-            self.copyLockUserName(u);
-        } else {
-            self.lock_user_len = 0;
-            self.lock_gid = 0;
-            self.lock_home_len = 0;
-        }
+    /// Show the unprivileged greeter's password gate. Authentication is done
+    /// by the root broker over greeter_fd.
+    fn beginGreeterGate(self: *DrmApp) void {
+        self.lock_user_len = 0;
+        self.lock_gid = 0;
+        self.lock_home_len = 0;
         self.session_uid = null;
         self.cancelPamCheck();
-        self.login_gate = true;
         self.locked = true;
         self.lock_checking = false;
         self.lock_len = 0;
@@ -2757,79 +2391,12 @@ const DrmApp = struct {
         self.dirty = true;
     }
 
-    /// PAM accepted the gate password: replace the hidden login child with a
-    /// pre-authenticated `/bin/login -f USER -p` session on a fresh VT grid.
-    fn completeLoginGate(self: *DrmApp) void {
-        if (self.lock_user_len == 0) {
-            self.lock_error = true;
-            self.dirty = true;
-            return;
-        }
-        var new_term = vt.Terminal.init(self.gpa, app_mod.terminalOptions(
-            self.cols,
-            self.rows,
-            self.cell_w_px,
-            self.cell_h_px,
-            &self.cfg,
-            &self.core_theme,
-            self.appearance,
-            &self.vt_palette,
-        )) catch |err| {
-            log("login terminal init failed: {s}", .{@errorName(err)});
-            self.lock_error = true;
-            self.dirty = true;
-            return;
-        };
-        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), .{
-            .trusted = self.lock_user_buf[0..self.lock_user_len],
-        }) catch |err| {
-            new_term.deinit();
-            log("login spawn failed: {s}", .{@errorName(err)});
-            self.lock_error = true;
-            self.dirty = true;
-            return;
-        };
-        var old_term = self.term;
-        var old_pty = self.pty;
-        self.term = new_term;
-        self.pty = new_pty;
-        self.publishControlPts();
-        old_pty.signal(posix.SIG.HUP);
-        old_term.deinit();
-        old_pty.deinit();
-        // Reap the hidden login waiting behind the gate so it cannot linger
-        // as a zombie for the lifetime of the console service.
-        _ = old_pty.wait() catch {};
-
-        self.login_gate = false;
-        self.locked = false;
-        self.lock_checking = false;
-        self.lock_len = 0;
-        self.lock_error = false;
-        secureZeroBytes(&self.lock_input);
-        self.login_started_ms = nowMs();
-        self.respawn_at_ms = 0;
-        self.respawn_delay_ms = 300;
-        self.pty_eof = false;
-        self.child_exited = false;
-        self.exit_status = null;
-        self.repeat_key = null;
-        self.pointer_mods = .{};
-        self.consumed_keys = @splat(false);
-        self.blink_on = true;
-        self.blink_next_ms = nowMs() + blink_period_ms;
-        self.last_activity_ms = nowMs();
-        self.dirty = true;
-        log("console login for {s}", .{self.lock_user_buf[0..self.lock_user_len]});
-    }
-
     fn handleLogindEvent(self: *DrmApp, ev: logind_mod.Event) void {
         switch (ev) {
             .session_new => |path| {
-                if ((!self.login_mode and !self.session_mode) or !self.logind.isActive()) return;
+                if (!self.session_mode or !self.logind.isActive()) return;
                 const leader = self.logind.sessionLeader(path.slice()) orelse return;
-                const expect: u32 = if (self.login_mode) @intCast(self.pty.child) else @intCast(std.c.getpid());
-                if (leader != expect) return;
+                if (leader != @as(u32, @intCast(std.c.getpid()))) return;
                 const info = self.logind.lookupSession(path.slice()) orelse return;
                 _ = self.adoptSessionInfo(info);
             },
@@ -2839,7 +2406,6 @@ const DrmApp = struct {
                 self.clearSessionPath();
                 self.session_uid = null;
                 self.lock_user_len = 0;
-                self.setSocketOwner(0);
                 const was_locked = self.locked;
                 self.clearLockState();
                 if (was_locked) self.dirty = true;
@@ -2942,7 +2508,7 @@ const DrmApp = struct {
     fn startPamCheck(self: *DrmApp, now_ms: u64) void {
         if (self.lock_checking or self.pam_pipe_fd >= 0) return;
         if (self.lock_len == 0) return;
-        if (!self.login_gate and self.lock_user_len == 0) return;
+        if (!self.greeter_mode and self.lock_user_len == 0) return;
         var fds: [2]c_int = undefined;
         if (csys.pipe(&fds) != 0) {
             self.lock_error = true;
@@ -2960,7 +2526,6 @@ const DrmApp = struct {
             return;
         };
         const job: *PamJob = @ptrCast(@alignCast(job_raw));
-        job.login_gate = self.login_gate;
         job.greeter = self.greeter_mode;
         job.greeter_fd = self.greeter_fd;
         if (self.lock_user_len > 0) {
@@ -3005,11 +2570,6 @@ const DrmApp = struct {
                 if (res.user_len > 0) self.copyLockUserName(res.user[0..res.user_len]);
                 log("greeter accepted {s}", .{self.lock_user_buf[0..self.lock_user_len]});
                 self.exit_requested = true;
-            } else if (self.login_gate) {
-                if (res.user_len > 0 and res.user_len <= self.lock_user_buf.len) {
-                    self.copyLockUserName(res.user[0..res.user_len]);
-                }
-                self.completeLoginGate();
             } else {
                 self.unlockScreen();
             }
@@ -3373,61 +2933,11 @@ const DrmApp = struct {
         self.runSystemHelper(inv.program, inv.args);
     }
 
-    /// Run an a-* hardware helper in the logged-in user's session context.
-    /// In `--login` mode the daemon is root, so use `setpriv` to drop to the
-    /// authenticated user (with their supplementary groups) and provide the
-    /// session environment needed by logind/PipeWire/MPRIS.
+    /// Run an a-* hardware helper in the current user session context.
     fn runSystemHelper(self: *DrmApp, program: []const u8, args: []const []const u8) void {
         if (args.len > 6) return;
         var argv_buf: [16][]const u8 = undefined;
         var argc: usize = 0;
-        var env = std.process.Environ.Map.init(self.gpa);
-        defer env.deinit();
-        var env_ptr: ?*const std.process.Environ.Map = null;
-
-        if (self.login_mode) {
-            const uid = self.session_uid orelse {
-                self.logThrottled("system key ignored: no active login session", .{});
-                return;
-            };
-            if (self.lock_user_len == 0) {
-                self.logThrottled("system key ignored: cannot resolve session user", .{});
-                return;
-            }
-            var uid_buf: [16]u8 = undefined;
-            var gid_buf: [16]u8 = undefined;
-            var runtime_buf: [64]u8 = undefined;
-            var bus_buf: [128]u8 = undefined;
-            const uid_s = std.fmt.bufPrint(&uid_buf, "{d}", .{uid}) catch return;
-            const gid_s = std.fmt.bufPrint(&gid_buf, "{d}", .{self.lock_gid}) catch return;
-            const runtime = std.fmt.bufPrint(&runtime_buf, "/run/user/{d}", .{uid}) catch return;
-            const bus = std.fmt.bufPrint(&bus_buf, "unix:path=/run/user/{d}/bus", .{uid}) catch return;
-            const user = self.lock_user_buf[0..self.lock_user_len];
-
-            env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin") catch return;
-            env.put("USER", user) catch return;
-            env.put("LOGNAME", user) catch return;
-            if (self.lock_home_len > 0) env.put("HOME", self.lock_home_buf[0..self.lock_home_len]) catch return;
-            env.put("XDG_RUNTIME_DIR", runtime) catch return;
-            env.put("DBUS_SESSION_BUS_ADDRESS", bus) catch return;
-            if (self.session_path_len > 0) env.put("A_SESSION_PATH", self.sessionPath()) catch return;
-            env_ptr = &env;
-
-            argv_buf[argc] = "/usr/bin/setpriv";
-            argc += 1;
-            argv_buf[argc] = "--reuid";
-            argc += 1;
-            argv_buf[argc] = uid_s;
-            argc += 1;
-            argv_buf[argc] = "--regid";
-            argc += 1;
-            argv_buf[argc] = gid_s;
-            argc += 1;
-            argv_buf[argc] = "--init-groups";
-            argc += 1;
-            argv_buf[argc] = "--";
-            argc += 1;
-        }
         argv_buf[argc] = program;
         argc += 1;
         for (args) |arg| {
@@ -3437,7 +2947,6 @@ const DrmApp = struct {
 
         const result = std.process.run(self.gpa, self.io, .{
             .argv = argv_buf[0..argc],
-            .environ_map = env_ptr,
             .stdout_limit = .limited(4096),
             .stderr_limit = .limited(4096),
             .timeout = .{ .duration = .{ .raw = .fromMilliseconds(1500), .clock = .awake } },
@@ -3827,18 +3336,15 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         log("--session must run as an unprivileged user", .{});
         return error.PermissionDenied;
     }
-    if (cli.login and std.c.geteuid() != 0) {
-        log("--login requires root (run it from a system service or as root)", .{});
-        return error.PermissionDenied;
-    }
     // Cap glibc malloc arenas before any Mesa/worker threads start; llvmpipe
     // otherwise reserves one 64 MiB PROT_NONE arena per rasterizer thread.
     _ = mallopt(M_ARENA_MAX, 2);
     _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
 
     // Seed the default config on first run (never overwrites an existing file).
-    // The root getty service has no user HOME and must not write /root config.
-    if (!cli.login and !cli.greeter) {
+    // The unprivileged greeter uses the system console config and must not
+    // seed a user config.
+    if (!cli.greeter) {
         if (core.seedDefault(io, gpa, environ)) |p| {
             gpa.free(p);
         } else |err| {
@@ -3846,7 +3352,7 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         }
     }
 
-    var loaded = (if (cli.login or cli.greeter)
+    var loaded = (if (cli.greeter)
         core.loadConsoleDefaults(io, gpa)
     else
         core.loadForConsole(io, gpa, environ)) catch |err| {

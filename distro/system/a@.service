@@ -19,7 +19,6 @@ Type=simple
 # this root process.
 StandardOutput=journal
 StandardError=journal
-EnvironmentFile=-/etc/a/session.conf
 ExecStartPre=/usr/lib/a/a-session-guard %I
 ExecStart=/usr/bin/a --broker --vt=%I
 Restart=on-failure

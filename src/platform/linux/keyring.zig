@@ -3,7 +3,7 @@
 //! With `sd-encrypt` and `password-cache=yes`, systemd-cryptsetup stores the
 //! interactively entered passphrase in root's user keyring under the key
 //! description `cryptsetup` (type `user`, NUL-separated attempts; the last
-//! non-empty entry is the successful one). `a --login` consumes it once to
+//! non-empty entry is the successful one). The root broker consumes it once to
 //! authenticate the configured login user through PAM and then invalidates
 //! the key. Linux-only (imported only by the DRM app module).
 

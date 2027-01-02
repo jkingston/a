@@ -1,6 +1,6 @@
 //! Minimal sd_notify client for the DRM console service.
 //!
-//! `a --login` sends READY=1 once its first frame has been presented so
+//! The console broker relays READY=1 once the greeter/session has presented
 //! systemd's ExecStartPost (`plymouth quit --retain-splash`) runs only after
 //! the login screen is on screen. No-op when NOTIFY_SOCKET is unset.
 

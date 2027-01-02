@@ -10,7 +10,8 @@
 #     pacman config
 #   - installs a-keyring, a, a-base, a-themes, a-meta, kernel, firmware,
 #     microcode, bootloader, base userland, NetworkManager/iwd and OpenSSH
-#   - creates the user, enables a@tty1 (root broker + unprivileged renderers),
+#   - creates the user and greeter account, enables a@tty1 (root broker +
+#     unprivileged greeter/session renderers),
 #     installs systemd-boot and writes the online [a] repo config
 #
 # Safety: --dry-run prints every action without touching disks; --probe-only
@@ -1128,13 +1129,6 @@ EOF
 a-root UUID=$LUKS_UUID none x-initrd.attach,discard,password-cache=yes
 EOF
 	fi
-	# Single-user console: a shows its own password prompt (or consumes the
-	# cached LUKS passphrase) and starts /bin/login -f for this user, so there
-	# is no username prompt and no second password prompt on encrypted boot.
-	twrite /etc/a/session.conf 644 <<EOF
-# Written by a-install: single-user console login target.
-A_LOGIN_USER=$USER_NAME
-EOF
 }
 
 write_base_config() {

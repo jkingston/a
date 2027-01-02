@@ -280,9 +280,9 @@ log "bootstrap complete"
 cat >&2 <<'EOF'
 
 Next steps:
-  - a@tty1.service is installed by a-base as a root getty replacement: `a --login`
-    spawns /bin/login on the VT and respawns the login prompt after logout. Do
-    not add a legacy User= drop-in. Enable it with:
+  - a@tty1.service is installed by a-base as the root console broker
+    (`a --broker`), launching unprivileged greeter/session services. Do not
+    add a User= drop-in. Enable it with:
       systemctl disable getty@tty1.service && systemctl enable --now a@tty1.service
   - Run `a-doctor` to verify the installation.
   - Upgrade with `sudo pacman -Syu` (full upgrade; includes [a]).

@@ -158,9 +158,6 @@ if [[ -f $unit ]]; then
 	if grep -qE '^[[:space:]]*ExecStart=.*--broker' "$unit" &&
 		grep -qE '^[[:space:]]*ExecStart=.*--vt=%I' "$unit"; then
 		ok "a@.service uses the root broker + unprivileged greeter/session model (a --broker --vt=%I)"
-	elif grep -qE '^[[:space:]]*ExecStart=.*--login' "$unit" &&
-		grep -qE '^[[:space:]]*ExecStart=.*--vt=%I' "$unit"; then
-		warn "a@.service uses legacy root login model (a --login); reinstall a-base for the unprivileged greeter broker"
 	else
 		fail "a@.service does not run 'a --broker --vt=%I' (reinstall a-base)"
 	fi
@@ -286,11 +283,6 @@ if [[ -r /etc/crypttab ]] && grep -qE '^[[:space:]]*[^#].*x-initrd\.attach' /etc
 		ok "mkinitcpio hooks include sd-encrypt"
 	else
 		fail "LUKS root in /etc/crypttab but mkinitcpio hooks lack sd-encrypt"
-	fi
-	if [[ -s /etc/a/session.conf ]] && grep -q '^A_LOGIN_USER=' /etc/a/session.conf; then
-		ok "single-user login configured (/etc/a/session.conf)"
-	else
-		warn "encrypted root but /etc/a/session.conf has no A_LOGIN_USER (login will ask twice)"
 	fi
 	if grep -qs 'root=/dev/mapper/' /boot/loader/entries/*.conf; then
 		ok "systemd-boot root entry points at /dev/mapper/"

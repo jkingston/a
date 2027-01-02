@@ -87,22 +87,14 @@ fn lookupUser(name: []const u8) ?UserInfo {
     return info;
 }
 
-fn preferredLoginUser(environ: std.process.Environ) ?[]const u8 {
-    const raw = std.process.Environ.getPosix(environ, "A_LOGIN_USER") orelse return null;
-    const user = std.mem.trim(u8, raw, " \t\r\n");
-    if (!login_match_mod.validAccountName(user)) return null;
-    return user;
-}
-
-fn bootAutologin(io: Io, gpa: Allocator, environ: std.process.Environ, out: *[proto.max_user + 1]u8) ?[]const u8 {
+fn bootAutologin(io: Io, gpa: Allocator, out: *[proto.max_user + 1]u8) ?[]const u8 {
     var pass = keyring_mod.readBootPassphrase() catch return null;
     defer pass.deinit();
     if (boot_guard.denyReason(io, gpa)) |reason| {
         log("boot handoff skipped: {s}", .{reason});
         return null;
     }
-    const preferred = preferredLoginUser(environ);
-    const matched = login_match_mod.matchPassword(pass.slice(), preferred) orelse {
+    const matched = login_match_mod.matchPassword(pass.slice()) orelse {
         log("cached boot passphrase did not match any login account", .{});
         return null;
     };
@@ -282,7 +274,6 @@ fn handleGreeter(
     gpa: Allocator,
     fd: c_int,
     environ: std.process.Environ,
-    preferred: ?[]const u8,
     out_user: *[proto.max_user + 1]u8,
     ready_sent: *bool,
 ) ?[]const u8 {
@@ -303,7 +294,7 @@ fn handleGreeter(
                     _ = proto.sendAuthFail(fd);
                     continue;
                 }
-                const matched = login_match_mod.matchPassword(pass, preferred) orelse {
+                const matched = login_match_mod.matchPassword(pass) orelse {
                     _ = proto.sendAuthFail(fd);
                     log("login gate authentication failed", .{});
                     continue;
@@ -354,7 +345,7 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
     const greeter_unit = try std.fmt.allocPrint(arena_state.allocator(), "a-greeter-{s}.service", .{vt});
 
     var autologin_buf: [proto.max_user + 1]u8 = undefined;
-    var pending_user: ?[]const u8 = bootAutologin(io, gpa, environ, &autologin_buf);
+    var pending_user: ?[]const u8 = bootAutologin(io, gpa, &autologin_buf);
     var ready_sent = false;
 
     while (!g_stop.load(.seq_cst)) {
@@ -377,7 +368,7 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
                 if (!g_stop.load(.seq_cst)) _ = c.sleep(1);
                 continue;
             };
-            matched_user = handleGreeter(io, gpa, cfd, environ, preferredLoginUser(environ), &user_buf, &ready_sent);
+            matched_user = handleGreeter(io, gpa, cfd, environ, &user_buf, &ready_sent);
             _ = c.close(cfd);
             stopUnit(io, gpa, greeter_unit);
             if (matched_user == null and !g_stop.load(.seq_cst)) {
