@@ -30,6 +30,9 @@ Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=1
 NoNewPrivileges=no
+# Link the root user keyring into the service session keyring so request_key()
+# can find the LUKS passphrase cached by systemd-cryptsetup ("cryptsetup").
+KeyringMode=shared
 
 [Install]
 WantedBy=multi-user.target

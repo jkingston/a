@@ -34,6 +34,8 @@ pub const Config = struct {
     allow_legacy_fallback: bool = true,
     /// Initial pattern drawn into the first framebuffer during modeset.
     initial_fill: pattern.Fill = .bars,
+    /// Solid XRGB8888 colour used with `.solid` (and as the modeset fill).
+    initial_color: u32 = 0x00101824,
 };
 
 pub const FrameBuffer = struct {
@@ -175,7 +177,7 @@ pub const Output = struct {
             try self.createDumb(&self.fbs[i]);
             self.fb_count += 1;
         }
-        self.draw(&self.fbs[0], config.initial_fill, pattern.pack(0x10, 0x18, 0x24));
+        self.draw(&self.fbs[0], config.initial_fill, config.initial_color);
         self.front = 0;
 
         // --- modeset -------------------------------------------------------

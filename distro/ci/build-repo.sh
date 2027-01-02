@@ -42,7 +42,7 @@ REQUIRE_SIGN=0
 KEEP_WORK=0
 RUN_NAMCAP=1
 
-ALL_PACKAGES=(a-keyring a a-base a-themes a-meta)
+ALL_PACKAGES=(a-keyring a a-base a-themes a-splash a-meta)
 PACKAGES=("${ALL_PACKAGES[@]}")
 
 usage() {
@@ -335,6 +335,10 @@ stage_package() {
 			;;
 		a-base)
 			cp -a -- "$DISTRO_DIR/system" "$tarroot/system"
+			;;
+		a-splash)
+			# Package-specific files live next to its PKGBUILD and are copied
+			# into packaging/ by the generic loop above.
 			;;
 		a-themes)
 			if [[ -d "$DISTRO_DIR/themes" ]]; then

@@ -1,14 +1,15 @@
 //! Configuration discovery, TOML parsing, validation and defaults for `a`.
 //!
 //! Location: `$XDG_CONFIG_HOME/a/config.toml` (or
-//! `$HOME/.config/a/config.toml`). If the file is missing, built-in defaults
-//! are used. Unknown keys and invalid values are hard errors so that typos
-//! and bad reloads are reported instead of silently ignored.
+//! `$HOME/.config/a/config.toml`) for a user-started `a`; the root console
+//! service (`a --login`) reads `/etc/a/config.toml` if present, then
+//! `/usr/share/a/config.toml`, then built-in defaults. Unknown keys and invalid
+//! values are hard errors so that typos and bad reloads are reported instead
+//! of silently ignored.
 //!
-//! Schema (also emitted verbatim by `seedDefault`):
+//! Default configuration (also emitted verbatim by `seedDefault`):
 //!
 //! ```toml
-//! schema = 2                          # config schema version (currently 2)
 //! backend = "drm"                     # "drm" | "headless"
 //!
 //! [render]
@@ -260,7 +261,6 @@ pub const ParseError = toml.Error || error{
     InvalidShellCommand,
     InvalidKeybinding,
     InvalidConsoleTimeout,
-    UnsupportedSchema,
 };
 
 pub const ValidationError = error{
@@ -283,8 +283,6 @@ pub const ValidationError = error{
 pub const Config = struct {
     /// Owns all strings and the keybinding map. `deinit` frees everything.
     arena: std.heap.ArenaAllocator,
-    /// Config schema version; only the current schema (2) is accepted.
-    schema: u32 = 2,
     backend: Backend = .drm,
     render: RenderConfig = .{},
     font: FontConfig = .{},
@@ -464,17 +462,11 @@ fn expectInt(v: toml.Value) ParseError!i64 {
 }
 
 fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
-    var schema_seen = false;
     var it = root.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const val = entry.value_ptr.*;
-        if (std.mem.eql(u8, key, "schema")) {
-            const i = try expectInt(val);
-            if (i != 2) return error.UnsupportedSchema;
-            cfg.schema = @intCast(i);
-            schema_seen = true;
-        } else if (std.mem.eql(u8, key, "backend")) {
+        if (std.mem.eql(u8, key, "backend")) {
             const s = try expectString(val);
             cfg.backend = if (std.mem.eql(u8, s, "drm"))
                 .drm
@@ -508,7 +500,6 @@ fn applyRoot(cfg: *Config, root: *const toml.Table) ParseError!void {
             return error.UnknownOption;
         }
     }
-    if (!schema_seen) return error.UnsupportedSchema;
 }
 
 fn applyRender(cfg: *Config, table: *const toml.Table) ParseError!void {
@@ -851,13 +842,18 @@ pub fn loadForConsole(io: Io, gpa: Allocator, environ: std.process.Environ) !Loa
 }
 
 fn loadSystemConfigOrDefaults(io: Io, gpa: Allocator) !Loaded {
-    const text = std.Io.Dir.cwd().readFileAlloc(io, "/usr/share/a/config.toml", gpa, .limited(max_config_bytes)) catch |err| switch (err) {
-        error.FileNotFound => return .{ .config = Config.defaults(gpa), .path = null },
-        else => return err,
-    };
-    defer gpa.free(text);
-    const cfg = try Config.parse(gpa, text);
-    return .{ .config = cfg, .path = null };
+    // Admin override first, then the distro default shipped by the a package.
+    const paths = [_][]const u8{ "/etc/a/config.toml", "/usr/share/a/config.toml" };
+    for (paths) |path| {
+        const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_config_bytes)) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        defer gpa.free(text);
+        const cfg = try Config.parse(gpa, text);
+        return .{ .config = cfg, .path = null };
+    }
+    return .{ .config = Config.defaults(gpa), .path = null };
 }
 
 /// Write the seeded default config to the XDG location if it does not exist
@@ -885,7 +881,6 @@ pub const default_text =
     \\# a configuration — see `man a` / docs for the full reference.
     \\# Unknown keys or out-of-range values are reported as errors on startup/reload.
     \\
-    \\schema = 2                      # config schema version (currently 2)
     \\backend = "drm"                 # "drm" | "headless"
     \\
     \\[render]
@@ -939,6 +934,8 @@ pub const default_text =
     \\lock_on_vt_switch = true         # lock when switching away to another VT
     \\
     \\[keys]
+    \\# Built-in defaults when unbound: Ctrl+Plus/Minus zoom the font, Ctrl+0
+    \\# resets it; Ctrl+Shift+C/V copy and paste.
     \\# "ctrl+shift+c" = "copy"
     \\# "ctrl+shift+v" = "paste"
     \\# "ctrl+shift+equal" = "font-increase"
@@ -976,7 +973,6 @@ test "default_text parses to the built-in defaults" {
     var defaults = Config.defaults(testing.allocator);
     defer defaults.deinit();
 
-    try testing.expectEqual(@as(u32, 2), from_text.schema);
     try testing.expectEqual(defaults.backend, from_text.backend);
     try testing.expectEqual(Backend.drm, from_text.backend);
     try testing.expectEqualStrings(defaults.font.family, from_text.font.family);
@@ -1014,7 +1010,6 @@ test "default_text parses to the built-in defaults" {
 
 test "parse overrides defaults and keeps unspecified values" {
     const src =
-        \\schema = 2
         \\backend = "headless"
         \\[render]
         \\gpu = "off"
@@ -1084,39 +1079,39 @@ test "parse overrides defaults and keeps unspecified values" {
 
 test "validation rejects bad values" {
     const cases = .{
-        .{ "schema = 2\nbackend = \"framebuffer\"\n", error.InvalidBackend },
-        .{ "", error.UnsupportedSchema },
-        .{ "schema = 2\n[render]\ngpu = \"gpu\"\n", error.InvalidGpuMode },
-        .{ "schema = 2\n[render]\nalpha_blending = \"linear-corrected\"\n", error.InvalidAlphaBlending },
-        .{ "schema = 2\nkeybindings = {}\n", error.UnknownOption },
-        .{ "schema = 2\nbackend = 1\n", error.InvalidOptionType },
-        .{ "schema = 2\nunknown = true\n", error.UnknownOption },
-        .{ "schema = 2\n[font]\nsize = 1.0\n", error.InvalidFontSize },
-        .{ "schema = 2\n[font]\nsize = 500\n", error.InvalidFontSize },
-        .{ "schema = 2\n[font]\nsize = \"big\"\n", error.InvalidOptionType },
-        .{ "schema = 2\n[font]\nweight = 50\n", error.InvalidFontWeight },
-        .{ "schema = 2\n[font]\nfamily = \"\"\n", error.InvalidFontFamily },
-        .{ "schema = 2\n[font]\nother = 1\n", error.UnknownOption },
-        .{ "schema = 2\n[theme]\ndark = \"../evil\"\n", error.InvalidThemeName },
-        .{ "schema = 2\n[scrollback]\nlimit = -1\n", error.InvalidScrollback },
-        .{ "schema = 2\n[scrollback]\nlimit = 2000000\n", error.InvalidScrollback },
-        .{ "schema = 2\n[gamma]\nmin = 500\n", error.InvalidGamma },
-        .{ "schema = 2\n[gamma]\nmax = 30000\n", error.InvalidGamma },
-        .{ "schema = 2\n[gamma]\nmin = 8000\nmax = 7000\n", error.InvalidGamma },
-        .{ "schema = 2\n[gamma]\ndefault = 9000\nmax = 8000\n", error.InvalidGamma },
-        .{ "schema = 2\n[pointer]\naccel_profile = \"curve\"\n", error.InvalidAccelProfile },
-        .{ "schema = 2\n[pointer]\naccel_speed = 1.5\n", error.InvalidAccelSpeed },
-        .{ "schema = 2\n[pointer]\nscroll_multiplier = 0.01\n", error.InvalidScrollMultiplier },
-        .{ "schema = 2\n[pointer]\ntap = \"yes\"\n", error.InvalidOptionType },
-        .{ "schema = 2\n[shell]\ncommand = \"\"\nlogin = 1\n", error.InvalidOptionType },
-        .{ "schema = 1\n", error.UnsupportedSchema },
-        .{ "schema = 2\n[console]\nlock_timeout = -1\n", error.InvalidConsoleTimeout },
-        .{ "schema = 2\n[console]\ndpms_timeout = 99999999\n", error.InvalidConsoleTimeout },
-        .{ "schema = 2\n[console]\nlock_on_vt_switch = \"yes\"\n", error.InvalidOptionType },
-        .{ "schema = 2\n[console]\nunknown = 1\n", error.UnknownOption },
-        .{ "schema = 2\n[keys]\n\"bad chord\" = \"copy\"\n", error.InvalidKeybinding },
-        .{ "schema = 2\n[keys]\n\"ctrl+c\" = \"\"\n", error.InvalidKeybinding },
-        .{ "schema = 2\nbackend = \"drm\"\nbackend = \"drm\"\n", error.InvalidToml },
+        .{ "backend = \"framebuffer\"\n", error.InvalidBackend },
+        .{ "[render]\ngpu = \"gpu\"\n", error.InvalidGpuMode },
+        .{ "[render]\nalpha_blending = \"linear-corrected\"\n", error.InvalidAlphaBlending },
+        .{ "keybindings = {}\n", error.UnknownOption },
+        .{ "backend = 1\n", error.InvalidOptionType },
+        .{ "unknown = true\n", error.UnknownOption },
+        .{ "[font]\nsize = 1.0\n", error.InvalidFontSize },
+        .{ "[font]\nsize = 500\n", error.InvalidFontSize },
+        .{ "[font]\nsize = \"big\"\n", error.InvalidOptionType },
+        .{ "[font]\nweight = 50\n", error.InvalidFontWeight },
+        .{ "[font]\nfamily = \"\"\n", error.InvalidFontFamily },
+        .{ "[font]\nother = 1\n", error.UnknownOption },
+        .{ "[theme]\ndark = \"../evil\"\n", error.InvalidThemeName },
+        .{ "[scrollback]\nlimit = -1\n", error.InvalidScrollback },
+        .{ "[scrollback]\nlimit = 2000000\n", error.InvalidScrollback },
+        .{ "[gamma]\nmin = 500\n", error.InvalidGamma },
+        .{ "[gamma]\nmax = 30000\n", error.InvalidGamma },
+        .{ "[gamma]\nmin = 8000\nmax = 7000\n", error.InvalidGamma },
+        .{ "[gamma]\ndefault = 9000\nmax = 8000\n", error.InvalidGamma },
+        .{ "[pointer]\naccel_profile = \"curve\"\n", error.InvalidAccelProfile },
+        .{ "[pointer]\naccel_speed = 1.5\n", error.InvalidAccelSpeed },
+        .{ "[pointer]\nscroll_multiplier = 0.01\n", error.InvalidScrollMultiplier },
+        .{ "[pointer]\ntap = \"yes\"\n", error.InvalidOptionType },
+        .{ "[shell]\ncommand = \"\"\nlogin = 1\n", error.InvalidOptionType },
+        .{ "schema = 1\n", error.UnknownOption },
+        .{ "schema = 2\n", error.UnknownOption },
+        .{ "[console]\nlock_timeout = -1\n", error.InvalidConsoleTimeout },
+        .{ "[console]\ndpms_timeout = 99999999\n", error.InvalidConsoleTimeout },
+        .{ "[console]\nlock_on_vt_switch = \"yes\"\n", error.InvalidOptionType },
+        .{ "[console]\nunknown = 1\n", error.UnknownOption },
+        .{ "[keys]\n\"bad chord\" = \"copy\"\n", error.InvalidKeybinding },
+        .{ "[keys]\n\"ctrl+c\" = \"\"\n", error.InvalidKeybinding },
+        .{ "backend = \"drm\"\nbackend = \"drm\"\n", error.InvalidToml },
     };
     inline for (cases) |case| {
         const res = Config.parse(testing.allocator, case[0]);
@@ -1209,13 +1204,13 @@ test "load, seedDefault and reload roundtrip" {
     // Seeding again must not overwrite user edits.
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = seeded_path,
-        .data = "schema = 2\nbackend = \"headless\"\n[font]\nsize = 18\n",
+        .data = "backend = \"headless\"\n[font]\nsize = 18\n",
     });
     const again = try seedDefault(io, testing.allocator, env.environ());
     defer testing.allocator.free(again);
     const text2 = try std.Io.Dir.cwd().readFileAlloc(io, again, testing.allocator, .limited(max_config_bytes));
     defer testing.allocator.free(text2);
-    try testing.expectEqualStrings("schema = 2\nbackend = \"headless\"\n[font]\nsize = 18\n", text2);
+    try testing.expectEqualStrings("backend = \"headless\"\n[font]\nsize = 18\n", text2);
 
     var loaded2 = try load(io, testing.allocator, env.environ());
     defer loaded2.deinit(testing.allocator);
@@ -1225,7 +1220,7 @@ test "load, seedDefault and reload roundtrip" {
     try testing.expectEqual(@as(f32, 18.0), loaded2.config.font.size);
 
     // Invalid config file surfaces the parse error.
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = seeded_path, .data = "schema = 2\nbackend = \"nope\"\n" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = seeded_path, .data = "backend = \"nope\"\n" });
     try testing.expectError(error.InvalidBackend, load(io, testing.allocator, env.environ()));
 }
 
@@ -1246,7 +1241,6 @@ test "shell resolution and argv" {
     try testing.expectEqualStrings("/bin/sh", cfg.shellCommand(env_no_shell.environ()));
 
     var cfg2 = try Config.parse(testing.allocator,
-        \\schema = 2
         \\[shell]
         \\command = "/usr/bin/fish"
         \\login = true
@@ -1269,6 +1263,6 @@ test "putKeybinding copies strings into the config arena" {
 }
 
 test "unknown gamma keys report UnknownOption regardless of value type" {
-    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "schema = 2\n[gamma]\nbogus = \"x\"\n"));
-    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "schema = 2\n[gamma]\nbogus = 1\n"));
+    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "[gamma]\nbogus = \"x\"\n"));
+    try testing.expectError(error.UnknownOption, Config.parse(testing.allocator, "[gamma]\nbogus = 1\n"));
 }

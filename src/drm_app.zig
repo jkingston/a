@@ -56,6 +56,8 @@ const tp = @import("input/touchpad_config.zig");
 const c_deps = @import("c_deps");
 const csys = @import("c_system");
 const pam_auth = @import("pam_auth.zig");
+const keyring_mod = @import("platform/linux/keyring.zig");
+const notify_mod = @import("platform/linux/notify.zig");
 const logind_mod = @import("platform/linux/logind.zig");
 const issue_mod = @import("platform/linux/issue.zig");
 const device_mod = @import("platform/drm/device.zig");
@@ -83,7 +85,6 @@ const pointer_hide_after_ms: u32 = 1500;
 const autoscroll_interval_ms: u64 = 50;
 const image_cache_grace_frames: u64 = 30;
 /// Fallback idle thresholds if the config is unavailable.
-const login_argv = [_][]const u8{ "/bin/login", "-p" };
 const login_clear_env = [_][]const u8{
     "XDG_RUNTIME_DIR",
     "XDG_SESSION_ID",
@@ -93,6 +94,7 @@ const login_clear_env = [_][]const u8{
     "XDG_SEAT",
     "XDG_VTNR",
     "DBUS_SESSION_BUS_ADDRESS",
+    "A_LOGIN_USER",
 };
 
 /// Set from the signal handler; checked by the event loop.
@@ -172,10 +174,66 @@ fn log(comptime fmt: []const u8, args: anytype) void {
     std.Io.File.stderr().writeStreamingAll(std.Options.debug_io, line) catch {};
 }
 
-/// Spawn `/bin/login -p` on a fresh PTY with a clean session environment.
-/// XDG_SEAT/XDG_VTNR describe the console so pam_systemd registers the
-/// authenticated user's session correctly.
-fn spawnLoginPty(gpa: Allocator, environ: std.process.Environ, cols: u16, rows: u16, vt_name: []const u8) !pty_mod.Pty {
+fn validLoginUser(user: []const u8) bool {
+    if (user.len == 0 or user.len > 32) return false;
+    if (!(std.ascii.isLower(user[0]) or user[0] == '_')) return false;
+    for (user[1..]) |ch| {
+        if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '-')) return false;
+    }
+    return true;
+}
+
+/// Resolve the single-password boot handoff: consume the LUKS passphrase
+/// cached by systemd-cryptsetup, verify it through the login PAM stack, and
+/// return the configured user when it authenticates. The cached key is
+/// invalidated whether authentication succeeds or fails.
+fn bootHandoffUser(environ: std.process.Environ) ?[]const u8 {
+    const raw = std.process.Environ.getPosix(environ, "A_LOGIN_USER") orelse return null;
+    const user = std.mem.trim(u8, raw, " \t\r\n");
+    if (!validLoginUser(user)) {
+        log("ignoring invalid A_LOGIN_USER", .{});
+        return null;
+    }
+    var pass = keyring_mod.readBootPassphrase() catch {
+        log("single-password login unavailable for {s}: no cached boot passphrase", .{user});
+        return null;
+    };
+    defer pass.deinit();
+    if (!pam_auth.authenticate(user, pass.slice())) {
+        log("cached boot passphrase rejected for {s}; showing login prompt", .{user});
+        return null;
+    }
+    log("single-password boot login for {s}", .{user});
+    return user;
+}
+
+/// Spawn `/bin/login` on a fresh PTY with a clean session environment.
+/// `boot_handoff` is true only for the initial login spawn: if the boot
+/// passphrase authenticates `A_LOGIN_USER`, `/bin/login -f <user> -p` skips
+/// the duplicate password prompt. Respawns after logout always use plain
+/// `/bin/login -p`. XDG_SEAT/XDG_VTNR describe the console so pam_systemd
+/// registers the authenticated user's session correctly.
+fn spawnLoginPty(
+    gpa: Allocator,
+    environ: std.process.Environ,
+    cols: u16,
+    rows: u16,
+    vt_name: []const u8,
+    boot_handoff: bool,
+) !pty_mod.Pty {
+    const handoff_user: ?[]const u8 = if (boot_handoff) bootHandoffUser(environ) else null;
+    var argv_buf: [4][]const u8 = undefined;
+    var argc: usize = 0;
+    argv_buf[argc] = "/bin/login";
+    argc += 1;
+    if (handoff_user) |user| {
+        argv_buf[argc] = "-f";
+        argc += 1;
+        argv_buf[argc] = user;
+        argc += 1;
+    }
+    argv_buf[argc] = "-p";
+    argc += 1;
     var vtnr_buf: [32]u8 = undefined;
     var vtnr: ?[]const u8 = null;
     if (std.mem.startsWith(u8, vt_name, "tty")) {
@@ -200,7 +258,7 @@ fn spawnLoginPty(gpa: Allocator, environ: std.process.Environ, cols: u16, rows: 
         extra_count += 1;
     }
     return pty_mod.spawn(gpa, environ, .{
-        .argv = login_argv[0..],
+        .argv = argv_buf[0..argc],
         .cols = cols,
         .rows = rows,
         .nonblocking = true,
@@ -780,6 +838,7 @@ const DrmApp = struct {
     shown_pointer_cursor: bool = false,
 
     // --- timers / redraw ---
+    notify_ready_sent: bool = false,
     malloc_trimmed: bool = false,
     dirty: bool = true,
     render_retry_ms: u64 = 0,
@@ -834,7 +893,9 @@ const DrmApp = struct {
         var palette = app_mod.vtPalette(&core_th);
         const rtheme = app_mod.renderTheme(&core_th);
 
-        var font = try app_mod.loadConfiguredFont(gpa, cli, &cfg, null, render.font_types.default_dpi);
+        // Initial PTY geometry uses the built-in bitmap metrics; the configured
+        // font is loaded once after DRM reports the output's physical PPI.
+        var font = try app_mod.loadFallbackFont(gpa);
         errdefer font.deinit();
         const fm = font.metrics;
         const cw_px: u32 = @max(1, @as(u32, @intFromFloat(@round(@max(fm.cell_width, 1.0)))));
@@ -861,7 +922,7 @@ const DrmApp = struct {
         if (cli.command.len == 0 and !login_mode) owned_argv = try cfg.shellArgv(gpa, environ);
         defer if (owned_argv) |a| core.Config.freeShellArgv(gpa, a);
         var pty = if (login_mode)
-            try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?)
+            try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, true)
         else blk: {
             const argv: []const []const u8 = if (cli.command.len > 0) cli.command else owned_argv.?;
             break :blk try pty_mod.spawn(gpa, environ, .{
@@ -1270,6 +1331,9 @@ const DrmApp = struct {
                 .prefer_atomic = true,
                 .allow_legacy_fallback = true,
                 .initial_fill = .solid,
+                .initial_color = (@as(u32, self.rtheme.background.r) << 16) |
+                    (@as(u32, self.rtheme.background.g) << 8) |
+                    @as(u32, self.rtheme.background.b),
             }) catch |err| {
                 log("card{d}: output init failed: {s}", .{ card, @errorName(err) });
                 self.session.closeDevice(&self.device);
@@ -2015,7 +2079,7 @@ const DrmApp = struct {
             self.respawn_at_ms = nowMs() + 1000;
             return;
         };
-        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName()) catch |err| {
+        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), false) catch |err| {
             new_term.deinit();
             log("login respawn failed: {s}", .{@errorName(err)});
             self.respawn_at_ms = nowMs() + 1000;
@@ -2306,6 +2370,7 @@ const DrmApp = struct {
                     _ = malloc_trim(0);
                     self.malloc_trimmed = true;
                 }
+                self.notifyReady();
                 self.dirty = false;
                 self.render_retry_ms = 0;
                 return;
@@ -2352,8 +2417,15 @@ const DrmApp = struct {
             _ = malloc_trim(0);
             self.malloc_trimmed = true;
         }
+        self.notifyReady();
         self.dirty = false;
         self.render_retry_ms = 0;
+    }
+
+    fn notifyReady(self: *DrmApp) void {
+        if (self.notify_ready_sent) return;
+        self.notify_ready_sent = true;
+        notify_mod.ready(self.environ);
     }
 
     // -----------------------------------------------------------------------
@@ -2740,42 +2812,36 @@ const DrmApp = struct {
         return buf[0..n];
     }
 
+    fn lockCenterX(cols: u32, text: []const u8) u32 {
+        const w: u32 = @intCast(text.len);
+        return if (cols > w) (cols - w) / 2 else 0;
+    }
+
+    /// Minimal unlock prompt shared in wording and layout with the Plymouth
+    /// disk-unlock dialog: same password, same "Enter password" label, bullets
+    /// instead of echo. No host/session chatter.
     fn fillLockScreen(self: *DrmApp, cells: []grid.Cell, cols: u32, rows: u32) void {
         const dim = grid.Cell{ .codepoint = ' ', .fg = .fromPalette(7), .bg = .fromPalette(0) };
         @memset(cells, dim);
-        const bold = grid.Cell{ .fg = .fromPalette(15), .bg = .fromPalette(0), .attrs = .{ .bold = true } };
+        const prompt_style = grid.Cell{ .fg = .fromPalette(15), .bg = .fromPalette(0), .attrs = .{ .bold = true } };
         const normal = grid.Cell{ .fg = .fromPalette(7), .bg = .fromPalette(0) };
         const err_style = grid.Cell{ .fg = .fromHex(0xFF5555), .bg = .fromPalette(0) };
-        const y: u32 = if (rows > 6) 2 else 0;
-        var host_buf: [64]u8 = undefined;
-        const host = self.machineName(&host_buf);
-        if (host.len > 0) {
-            var title_buf: [128]u8 = undefined;
-            const title = std.fmt.bufPrint(&title_buf, "{s} - screen locked", .{host}) catch "screen locked";
-            grid.putText(cells, cols, rows, 2, y, title, bold);
-        } else {
-            grid.putText(cells, cols, rows, 2, y, "screen locked", bold);
-        }
-        var line: [256]u8 = undefined;
-        const user = self.lock_user_buf[0..self.lock_user_len];
-        const subtitle = std.fmt.bufPrint(&line, "Session for {s}. Enter your password to unlock.", .{user}) catch "Session locked.";
-        grid.putText(cells, cols, rows, 2, y + 2, subtitle, normal);
+        const y: u32 = if (rows > 6) rows / 3 else 0;
+        const prompt = "Enter password";
+        grid.putText(cells, cols, rows, lockCenterX(cols, prompt), y, prompt, prompt_style);
         if (self.lock_checking) {
-            grid.putText(cells, cols, rows, 2, y + 4, "Checking password...", normal);
+            const checking = "Checking password...";
+            grid.putText(cells, cols, rows, lockCenterX(cols, checking), y + 2, checking, normal);
         } else {
-            var prompt_buf: [192]u8 = undefined;
-            var plen: usize = 0;
-            const prompt = "Password: ";
-            @memcpy(prompt_buf[0..prompt.len], prompt);
-            plen = prompt.len;
-            var i: usize = 0;
-            while (i < self.lock_len and plen < prompt_buf.len) : (i += 1) {
-                prompt_buf[plen] = '*';
-                plen += 1;
+            var bullets_buf: [256]u8 = undefined;
+            const n: usize = @min(self.lock_len, bullets_buf.len);
+            @memset(bullets_buf[0..n], '*');
+            if (n > 0) {
+                grid.putText(cells, cols, rows, lockCenterX(cols, bullets_buf[0..n]), y + 2, bullets_buf[0..n], normal);
             }
-            grid.putText(cells, cols, rows, 2, y + 4, prompt_buf[0..plen], normal);
             if (self.lock_error) {
-                grid.putText(cells, cols, rows, 2, y + 5, "Authentication failed. Try again.", err_style);
+                const err = "Authentication failed. Try again.";
+                grid.putText(cells, cols, rows, lockCenterX(cols, err), y + 4, err, err_style);
             }
         }
     }
@@ -3265,6 +3331,17 @@ const DrmApp = struct {
             if (m.ctrl and m.shift and !m.alt and !m.super) {
                 if (kev.keysym == 'c' or kev.keysym == 'C') break :blk "copy";
                 if (kev.keysym == 'v' or kev.keysym == 'V') break :blk "paste";
+            }
+            // kmscon-style font zoom: Ctrl+Plus, Ctrl+Minus, Ctrl+0 reset.
+            // Layouts differ ( Ctrl+= vs Ctrl+Shift+= ), so match both the
+            // shifted and unshifted keysyms and the numeric keypad.
+            if (m.ctrl and !m.alt and !m.super) {
+                switch (kev.keysym) {
+                    '-', '_', c_deps.XKB_KEY_KP_Subtract => break :blk "font-decrease",
+                    '+', '=', c_deps.XKB_KEY_KP_Add => break :blk "font-increase",
+                    '0', c_deps.XKB_KEY_KP_0 => if (!m.shift) break :blk "font-reset",
+                    else => {},
+                }
             }
             return false;
         };

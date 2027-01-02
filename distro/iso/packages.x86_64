@@ -29,6 +29,7 @@ util-linux
 # --- installer dependencies ---
 arch-install-scripts
 archlinux-keyring
+cryptsetup
 sudo
 pciutils
 usbutils

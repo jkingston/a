@@ -271,6 +271,43 @@ else
 	info "skipping bootloader check on non-UEFI boot"
 fi
 
+section "Encryption and splash"
+if [[ -r /etc/crypttab ]] && grep -qE '^[[:space:]]*[^#].*x-initrd\.attach' /etc/crypttab; then
+	ok "LUKS root configured in /etc/crypttab (x-initrd.attach)"
+	if grep -qE '(^|[[:space:]])sd-encrypt([[:space:]]|\)|$)' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
+		ok "mkinitcpio hooks include sd-encrypt"
+	else
+		fail "LUKS root in /etc/crypttab but mkinitcpio hooks lack sd-encrypt"
+	fi
+	if [[ -s /etc/a/session.conf ]] && grep -q '^A_LOGIN_USER=' /etc/a/session.conf; then
+		ok "single-password login user configured (/etc/a/session.conf)"
+	else
+		warn "encrypted root but /etc/a/session.conf has no A_LOGIN_USER (login will ask twice)"
+	fi
+	if grep -qs 'root=/dev/mapper/' /boot/loader/entries/*.conf; then
+		ok "systemd-boot root entry points at /dev/mapper/"
+	else
+		warn "boot entry does not use root=/dev/mapper/ (encrypted root may not boot)"
+	fi
+else
+	info "no encrypted root configured in /etc/crypttab"
+fi
+if [[ -r /etc/plymouth/plymouthd.conf ]]; then
+	splash_theme=$(sed -nE 's/^[[:space:]]*Theme[[:space:]]*=[[:space:]]*([^[:space:]#]+).*/\1/p' /etc/plymouth/plymouthd.conf | tail -n1)
+	if [[ -n $splash_theme && -r "/usr/share/plymouth/themes/$splash_theme/$splash_theme.plymouth" ]]; then
+		ok "Plymouth splash theme '$splash_theme' configured"
+	else
+		warn "Plymouth theme '${splash_theme:-?}' configured but not installed"
+	fi
+	if grep -qE '(^|[[:space:]])plymouth([[:space:]]|\)|$)' /etc/mkinitcpio.conf /etc/mkinitcpio.conf.d/*.conf 2>/dev/null; then
+		ok "mkinitcpio hooks include plymouth"
+	else
+		warn "Plymouth configured but plymouth hook missing from mkinitcpio"
+	fi
+else
+	info "Plymouth splash not configured"
+fi
+
 section "Repository and keyring"
 if [[ -f /etc/pacman.d/a.conf ]]; then
 	if grep -qE '^[[:space:]]*\[a\][[:space:]]*$' /etc/pacman.d/a.conf; then

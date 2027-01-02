@@ -3,7 +3,7 @@
 #
 # Installs an installed system from the signed offline repository baked into
 # this image. No network access is required or attempted:
-#   - partitions the chosen whole disk (GPT: ESP + ext4 root, UEFI only)
+#   - partitions the chosen whole disk (GPT: ESP + ext4 or LUKS2 root, UEFI only)
 #   - probes DMI/PCI/CPU for microcode, firmware vendor packages and optional
 #     non-free drivers (e.g. broadcom-wl-dkms)
 #   - pacstraps the target from file://$OFFLINE_REPO via a temporary offline
@@ -51,6 +51,8 @@ ALLOW_INSECURE=0
 NO_BOOTLOADER=0
 ZRAM=0
 ZRAM_EXPLICIT=0
+ENCRYPT=0
+ENCRYPT_EXPLICIT=0
 PROBE_ONLY=0
 
 # Runtime state
@@ -58,8 +60,11 @@ REPO_AVAILABLE=0
 USE_KEYRING=1
 MOUNTED=0
 ROOT_UUID=00000000-0000-0000-0000-000000000000
+LUKS_UUID=
+LUKS_OPENED=0
 ESP_PART=
 ROOT_PART=
+ROOT_DEV=
 CPU_VENDOR=
 DMI_VENDOR=
 DMI_PRODUCT=
@@ -109,6 +114,12 @@ System:
                         adds zswap.enabled=0 to systemd-boot entries; default off)
   --no-zram             disable zram (default with --yes/--dry-run; interactive
                         mode asks unless --zram/--no-zram is given)
+  --encrypt             encrypt the root partition with LUKS2 (sd-encrypt) using
+                        the same password as the user; first boot login uses
+                        that cached passphrase once (no second prompt)
+  --no-encrypt          leave the root partition unencrypted (default with
+                        --yes/--dry-run; interactive mode asks unless
+                        --encrypt/--no-encrypt is given)
   --user NAME           initial unprivileged user (added to wheel,audio,video,input,render)
   --password PASS       password for that user ($A_USER_PASSWORD)
   --root-password PASS  set a root password; default keeps root locked ($A_ROOT_PASSWORD)
@@ -294,6 +305,16 @@ while (($#)); do
 	--no-zram)
 		ZRAM=0
 		ZRAM_EXPLICIT=1
+		shift
+		;;
+	--encrypt)
+		ENCRYPT=1
+		ENCRYPT_EXPLICIT=1
+		shift
+		;;
+	--no-encrypt)
+		ENCRYPT=0
+		ENCRYPT_EXPLICIT=1
 		shift
 		;;
 	*)
@@ -485,7 +506,7 @@ select_packages() {
 
 	# Core target system. Keep this list in sync with the closure list in
 	# distro/ci/build-iso.sh (which must contain a superset of these packages).
-	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd openssh a-keyring a a-base a-themes a-meta base-devel git paru-bin wifitui-bin pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils alsa-ucm-conf playerctl tlp btop tmux neovim ttf-cascadia-code-nerd ttf-cascadia-mono-nerd ttf-jetbrains-mono-nerd ttf-firacode-nerd ttf-nerd-fonts-symbols-mono)
+	local -a required_pkgs=(base linux mkinitcpio efibootmgr sudo networkmanager iwd openssh a-keyring a a-base a-themes a-splash a-meta base-devel git paru-bin wifitui-bin pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils alsa-ucm-conf playerctl tlp btop tmux neovim ttf-cascadia-code-nerd ttf-cascadia-mono-nerd ttf-jetbrains-mono-nerd ttf-firacode-nerd ttf-nerd-fonts-symbols-mono)
 	for pkg in "${required_pkgs[@]}"; do
 		_PLAN_SEEN[$pkg]=1
 		PLAN_PKGS+=("$pkg")
@@ -499,6 +520,13 @@ select_packages() {
 		PLAN_PKGS+=("zram-generator")
 		if [[ $REPO_AVAILABLE == 1 ]] && ! repo_has_pkg zram-generator; then
 			MISSING_ESSENTIAL+=("zram-generator")
+		fi
+	fi
+	if ((ENCRYPT)); then
+		_PLAN_SEEN[cryptsetup]=1
+		PLAN_PKGS+=("cryptsetup")
+		if [[ $REPO_AVAILABLE == 1 ]] && ! repo_has_pkg cryptsetup; then
+			MISSING_ESSENTIAL+=("cryptsetup")
 		fi
 	fi
 
@@ -631,6 +659,7 @@ print_plan() {
 preflight() {
 	local tools=(sgdisk wipefs mkfs.fat mkfs.ext4 mount umount blkid lsblk findmnt pacstrap genfstab arch-chroot pacman-key udevadm)
 	local t missing=()
+	((ENCRYPT)) && tools+=(cryptsetup)
 
 	if ((!DRY_RUN)); then
 		((EUID == 0)) || die "must run as root (the live ISO logs in as root on tty1)"
@@ -825,6 +854,12 @@ prompt_configuration() {
 		fi
 	fi
 
+	[[ -n ${USER_PASSWORD:-} ]] || die "password must not be empty"
+	if [[ $USER_PASSWORD == *$'\n'* || $USER_PASSWORD == *$'\r'* ]]; then
+		die "password must not contain newlines"
+	fi
+	(( ${#USER_PASSWORD} <= 511 )) || die "password is too long (max 511 bytes)"
+
 	if ((!ASSUME_YES && !DRY_RUN)); then
 		cat >&2 <<EOF
 
@@ -837,6 +872,7 @@ Installation summary:
   timezone:  $TIMEZONE
   keymap:    $KEYMAP
   zram:      $( ((ZRAM)) && echo "enabled ($(zram_size_label))" || echo "disabled" )
+  encrypt:   $( ((ENCRYPT)) && echo "LUKS2 root (same password as $USER_NAME)" || echo "disabled" )
   bootloader: $( ((NO_BOOTLOADER)) && echo "skipped" || echo "systemd-boot (UEFI)" )
   packages:  ${#PLAN_PKGS[@]} (see plan above)
 
@@ -851,12 +887,17 @@ EOF
 # Disk setup and mounting
 # ---------------------------------------------------------------------------
 partition_and_mount() {
-	log "partitioning $DISK (GPT: ${ESP_SIZE_MIB} MiB ESP + ext4 root)"
+	local root_type=8300 root_desc="ext4 root"
+	if ((ENCRYPT)); then
+		root_type=8309
+		root_desc="LUKS2 + ext4 root"
+	fi
+	log "partitioning $DISK (GPT: ${ESP_SIZE_MIB} MiB ESP + $root_desc)"
 	run wipefs -af -- "$DISK"
 	run sgdisk --zap-all -- "$DISK"
 	run sgdisk \
 		-n "1:0:+${ESP_SIZE_MIB}M" -t 1:ef00 -c 1:"ESP" \
-		-n "2:0:0" -t 2:8300 -c 2:"a-root" \
+		-n "2:0:0" -t "2:$root_type" -c 2:"a-root" \
 		-- "$DISK"
 	if have partprobe; then
 		run partprobe "$DISK"
@@ -883,16 +924,39 @@ partition_and_mount() {
 	fi
 
 	run mkfs.fat -F 32 -n ESP -- "$ESP_PART"
-	run mkfs.ext4 -F -L a-root -- "$ROOT_PART"
-	run mkdir -p -- "$TARGET"
-	run mount -- "$ROOT_PART" "$TARGET"
+
+	if ((ENCRYPT)); then
+		ROOT_DEV=/dev/mapper/a-root
+		log "formatting LUKS2 container on $ROOT_PART (same password as $USER_NAME)"
+		if ((DRY_RUN)); then
+			printf '[dry-run] printf "%%s" "$USER_PASSWORD" | cryptsetup luksFormat --type luks2 --pbkdf argon2id --label a-root --batch-mode --key-file - %q\n' "$ROOT_PART" >&2
+			printf '[dry-run] printf "%%s" "$USER_PASSWORD" | cryptsetup open --key-file - %q a-root\n' "$ROOT_PART" >&2
+			LUKS_UUID=00000000-0000-0000-0000-000000000000
+		else
+			printf '%s' "$USER_PASSWORD" | cryptsetup luksFormat --type luks2 --pbkdf argon2id --label a-root --batch-mode --key-file - -- "$ROOT_PART" ||
+				die "cryptsetup luksFormat failed on $ROOT_PART"
+			printf '%s' "$USER_PASSWORD" | cryptsetup open --key-file - -- "$ROOT_PART" a-root ||
+				die "cryptsetup open failed on $ROOT_PART"
+			LUKS_OPENED=1
+			LUKS_UUID=$(cryptsetup luksUUID -- "$ROOT_PART" 2>/dev/null || true)
+			[[ -n $LUKS_UUID ]] || die "could not read LUKS UUID of $ROOT_PART"
+		fi
+		run mkfs.ext4 -F -L a-root -- "$ROOT_DEV"
+		run mkdir -p -- "$TARGET"
+		run mount -- "$ROOT_DEV" "$TARGET"
+	else
+		ROOT_DEV=$ROOT_PART
+		run mkfs.ext4 -F -L a-root -- "$ROOT_PART"
+		run mkdir -p -- "$TARGET"
+		run mount -- "$ROOT_PART" "$TARGET"
+	fi
 	run mkdir -p -- "$TARGET/boot"
 	run mount -- "$ESP_PART" "$TARGET/boot"
 
 	if ((!DRY_RUN)); then
 		MOUNTED=1
-		ROOT_UUID=$(blkid -s UUID -o value -- "$ROOT_PART" 2>/dev/null || true)
-		[[ -n $ROOT_UUID ]] || die "could not read UUID of $ROOT_PART"
+		ROOT_UUID=$(blkid -s UUID -o value -- "$ROOT_DEV" 2>/dev/null || true)
+		[[ -n $ROOT_UUID ]] || die "could not read UUID of $ROOT_DEV"
 	fi
 }
 
@@ -996,6 +1060,83 @@ vm.page-cluster = 0
 EOF
 }
 
+write_boot_config() {
+	log "writing initramfs hooks (plymouth$( ((ENCRYPT)) && echo " + sd-encrypt" )) and boot splash config"
+	local hooks_raw hooks_new=() tok has_systemd=0 has_plymouth=0 has_encrypt=0
+	if ((DRY_RUN)); then
+		hooks_raw="base systemd autodetect microcode modconf kms keyboard sd-vconsole block filesystems fsck"
+	else
+		hooks_raw=$(sed -nE 's/^[[:space:]]*HOOKS=\((.*)\).*/\1/p' "$TARGET/etc/mkinitcpio.conf" | tail -n1)
+	fi
+	[[ -n $hooks_raw ]] || die "could not read HOOKS from $TARGET/etc/mkinitcpio.conf"
+	local -a hooks_tokens=()
+	read -r -a hooks_tokens <<<"$hooks_raw"
+	for tok in "${hooks_tokens[@]}"; do
+		tok=${tok#\"}
+		tok=${tok%\"}
+		tok=${tok#\'}
+		tok=${tok%\'}
+		[[ -n $tok ]] || continue
+		[[ $tok == systemd ]] && has_systemd=1
+		[[ $tok == plymouth ]] && has_plymouth=1
+		[[ $tok == sd-encrypt ]] && has_encrypt=1
+	done
+	((has_systemd)) || die "target mkinitcpio HOOKS is not systemd-based (plymouth/sd-encrypt need the systemd hook)"
+	for tok in "${hooks_tokens[@]}"; do
+		tok=${tok#\"}
+		tok=${tok%\"}
+		tok=${tok#\'}
+		tok=${tok%\'}
+		[[ -n $tok ]] || continue
+		if [[ $tok == sd-vconsole && $has_plymouth == 0 ]]; then
+			hooks_new+=("$tok" plymouth)
+			has_plymouth=1
+			continue
+		fi
+		if [[ $tok == block ]]; then
+			if ((has_plymouth == 0)); then
+				hooks_new+=(plymouth)
+				has_plymouth=1
+			fi
+			hooks_new+=(block)
+			if ((ENCRYPT)) && ((has_encrypt == 0)); then
+				hooks_new+=(sd-encrypt)
+				has_encrypt=1
+			fi
+			continue
+		fi
+		hooks_new+=("$tok")
+	done
+	((has_plymouth)) || die "target mkinitcpio HOOKS has no block hook for plymouth"
+	((ENCRYPT == 0)) || ((has_encrypt)) || die "target mkinitcpio HOOKS has no block hook for sd-encrypt"
+
+	twrite /etc/mkinitcpio.conf.d/10-a-boot.conf 644 <<EOF
+# Written by a-install: boot splash$( ((ENCRYPT)) && echo " and LUKS2 root unlock" ).
+HOOKS=(${hooks_new[*]})
+EOF
+	twrite /etc/plymouth/plymouthd.conf 644 <<'EOF'
+# Written by a-install: default a terminal splash theme.
+[Daemon]
+Theme=a
+EOF
+
+	if ((ENCRYPT)); then
+		twrite /etc/crypttab 600 <<EOF
+# Written by a-install --encrypt. x-initrd.attach makes mkinitcpio's
+# sd-encrypt hook unlock the root container in the initramfs; password-cache
+# keeps the entered passphrase in root's user keyring for a --login.
+a-root UUID=$LUKS_UUID none x-initrd.attach,discard,password-cache=yes
+EOF
+		twrite /etc/a/session.conf 644 <<EOF
+# Written by a-install --encrypt: first-login single-password handoff user.
+# a --login consumes the cached boot passphrase once, validates it through the
+# login PAM stack and starts /bin/login -f for this user; fallback is the
+# normal login prompt.
+A_LOGIN_USER=$USER_NAME
+EOF
+	fi
+}
+
 write_base_config() {
 	log "writing base configuration into $TARGET"
 	twrite /etc/hostname 644 <<<"$HOST_NAME"
@@ -1082,6 +1223,18 @@ configure_chroot() {
 	if ! chroot_run hwclock --systohc; then
 		warn "hwclock --systohc failed (harmless in some VMs); system clock remains UTC"
 	fi
+	# Build the system font cache once at install time so fontconfig does not
+	# rescan /usr/share/fonts on every boot before a's login screen appears.
+	chroot_run fc-cache -s
+	# Stable machine-id and no first-boot prompts. systemd-firstboot would
+	# otherwise run on the first boot with an empty machine-id.
+	chroot_run systemd-machine-id-setup
+	if ((DRY_RUN)); then
+		printf '[dry-run] mask systemd-firstboot.service in %s\n' "$TARGET" >&2
+	else
+		install -d -- "$TARGET/etc/systemd/system"
+		ln -sfn -- /dev/null "$TARGET/etc/systemd/system/systemd-firstboot.service"
+	fi
 	# Refresh module dependencies so prebuilt out-of-tree modules (for
 	# example a-broadcom-wl) and blacklists are visible to the initramfs.
 	chroot_run depmod -a
@@ -1144,16 +1297,19 @@ write_boot_entries() {
 
 	twrite /boot/loader/loader.conf 644 <<EOF
 default arch.conf
-timeout 3
+timeout 0
+editor no
 EOF
 
 	((ZRAM)) && boot_extra=" zswap.enabled=0"
+	local root_spec="UUID=$ROOT_UUID"
+	((ENCRYPT)) && root_spec="/dev/mapper/a-root"
 	{
 		printf 'title   a Linux\n'
 		printf 'linux   /vmlinuz-linux\n'
 		for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 		printf 'initrd  /initramfs-linux.img\n'
-		printf 'options root=UUID=%s rw quiet%s\n' "$ROOT_UUID" "$boot_extra"
+		printf 'options root=%s rw quiet splash loglevel=3 vt.global_cursor_default=0 plymouth.ignore-serial-consoles%s\n' "$root_spec" "$boot_extra"
 	} | twrite /boot/loader/entries/arch.conf 644
 
 	if ((DRY_RUN)) || [[ -f "$TARGET/boot/initramfs-linux-fallback.img" ]]; then
@@ -1162,7 +1318,7 @@ EOF
 			printf 'linux   /vmlinuz-linux\n'
 			for f in "${initrds[@]}"; do printf 'initrd  %s\n' "$f"; done
 			printf 'initrd  /initramfs-linux-fallback.img\n'
-			printf 'options root=UUID=%s rw quiet%s\n' "$ROOT_UUID" "$boot_extra"
+			printf 'options root=%s rw quiet plymouth.enable=0%s\n' "$root_spec" "$boot_extra"
 		} | twrite /boot/loader/entries/arch-fallback.conf 644
 	fi
 }
@@ -1201,6 +1357,10 @@ cleanup() {
 			printf '%s: warning: could not unmount %s cleanly; unmount it manually before rebooting\n' "$prog" "$TARGET" >&2
 		fi
 	fi
+	if ((!DRY_RUN)) && ((LUKS_OPENED)) && ((MOUNTED == 0)); then
+		cryptsetup close a-root 2>/dev/null || true
+		LUKS_OPENED=0
+	fi
 	if [[ -n ${STAGE_DIR:-} && -d ${STAGE_DIR:-} && $DRY_RUN == 0 ]]; then
 		rm -rf -- "$STAGE_DIR" 2>/dev/null || true
 	fi
@@ -1221,6 +1381,13 @@ if ((!PROBE_ONLY && !DRY_RUN && !ASSUME_YES && !ZRAM_EXPLICIT)); then
 	read -r -p "Enable zram compressed swap? [y/N]: " zram_answer || zram_answer=
 	case $zram_answer in
 	y | Y | yes | YES) ZRAM=1 ;;
+	esac
+fi
+if ((!PROBE_ONLY && !DRY_RUN && !ASSUME_YES && !ENCRYPT_EXPLICIT)); then
+	encrypt_answer=
+	read -r -p "Encrypt the root filesystem with LUKS2 (same password as the user)? [y/N]: " encrypt_answer || encrypt_answer=
+	case $encrypt_answer in
+	y | Y | yes | YES) ENCRYPT=1 ;;
 	esac
 fi
 select_packages
@@ -1257,6 +1424,7 @@ pacstrap_target
 write_fstab
 write_base_config
 write_zram_config
+write_boot_config
 configure_chroot
 setup_bootloader
 write_online_repo_config
@@ -1276,6 +1444,8 @@ cat >&2 <<EOF
   User:      $USER_NAME (groups: wheel, audio, video, input, render)
   Terminal:  a@tty1.service enabled; getty@tty1.service disabled
   Zram:      $( ((ZRAM)) && echo "enabled ($(zram_size_label))" || echo disabled )
+  Encrypt:   $( ((ENCRYPT)) && echo "LUKS2 root (sd-encrypt; same password as $USER_NAME)" || echo disabled )
+  Splash:    plymouth theme a (use 'sudo a-splash-sync --style prompt|bootlog|banner|minimal' to match your theme)
   Boot:      $( ((NO_BOOTLOADER)) && echo "not installed (--no-bootloader)" || echo "systemd-boot on the ESP mounted at /boot" )
   Online repo (written to target /etc/pacman.d/a.conf):
              ${ONLINE_REPO_SERVER}

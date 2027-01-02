@@ -1,0 +1,28 @@
+# Maintainer: a maintainers
+#
+# Optional boot-splash integration for the `a` console. Themes themselves are
+# generated and shipped by a-themes from the semantic catalog; this package
+# wires Plymouth into the boot, adds the flicker-free handoff drop-in for
+# a@.service, and ships a-splash-sync to select the splash matching the user's
+# current appearance theme.
+
+pkgname=a-splash
+pkgver=${A_PKGVER:-0.1.0}
+pkgrel=${A_PKGREL:-1}
+pkgdesc="On-theme Plymouth boot splash integration for a"
+arch=('any')
+url="https://github.com/jkingston/a"
+license=('LicenseRef-a')
+depends=('plymouth' 'a-themes' 'a-base')
+source=("a-splash-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/a-splash-${pkgver}" || return 1
+  local pkgroot="${srcdir}/a-splash-${pkgver}/packaging"
+
+  install -Dm644 "${pkgroot}/10-splash.conf" \
+    "${pkgdir}/usr/lib/systemd/system/a@.service.d/10-splash.conf"
+  install -Dm755 "${pkgroot}/a-splash-sync" \
+    "${pkgdir}/usr/bin/a-splash-sync"
+}

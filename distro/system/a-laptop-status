@@ -2,12 +2,13 @@
 # a-laptop-status: compact one-line status for the tmux right side, plus
 # detail / picker views for clicks on those status segments.
 #
-# Shows a Wi-Fi icon, a battery icon + percentage, and an icon-only power
-# mode when it is not the default balanced mode. Hidden modules disappear:
-# desktops have no battery, no Wi-Fi means no Wi-Fi icon, balanced has no
-# mode icon. Intended to be called from tmux status-right as
-# `#(a-laptop-status --tmux ...)`; a-appearance supplies the active theme's
-# colors. Without --tmux the output is plain UTF-8.
+# Shows a Wi-Fi icon (when connected), a battery icon + percentage (on
+# laptops), and an always-present power-mode icon (leaf = power-saver,
+# speedometer = performance, gauge = balanced/unknown). Hidden data disappears:
+# desktops have no battery and no Wi-Fi means no Wi-Fi icon. Intended to be
+# called from tmux status-right as `#(a-laptop-status --tmux ...)`;
+# a-appearance supplies the active theme's colors. Without --tmux the output is
+# plain UTF-8.
 #
 # With --tmux each present module is wrapped in a tmux mouse range so the
 # status click bindings can tell Wi-Fi (control|0), battery (control|1) and
@@ -182,14 +183,17 @@ fast_tmux_status() {
 	esac
 
 	# --- formatting (no command substitutions) ----------------------------
-	local reset seg out='' sep=' · ' glyph bcolor=''
+	# Each item includes its surrounding spaces inside the mouse range: the
+	# click target is wider than the one-cell glyph, and adjacent items stay
+	# visually separated without a dot. Items are concatenated directly.
+	local reset seg out='' glyph bcolor=''
 	if [[ $base == default ]]; then reset='#[default]'; else reset="#[fg=$base]"; fi
 	if ((wifi_connected)); then
 		glyph='󰖩'
 		if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
 			glyph='󰤯'
 		fi
-		out="#[range=control|0]#[fg=$accent]$glyph$reset#[range=right]"
+		out="#[range=control|0]#[fg=$accent] $glyph $reset#[range=right]"
 	fi
 	if [[ -n $battery_cap ]]; then
 		if [[ $battery_status == Charging ]]; then
@@ -216,18 +220,17 @@ fast_tmux_status() {
 		else
 			glyph='󰁹'
 		fi
-		seg="#[range=control|1]#[fg=$bcolor]$glyph $battery_cap%$reset#[range=right]"
-		if [[ -n $out ]]; then out+="${sep}${seg}"; else out=$seg; fi
+		seg="#[range=control|1]#[fg=$bcolor] $glyph $battery_cap% $reset#[range=right]"
+		if [[ -n $out ]]; then out+=$seg; else out=$seg; fi
 	fi
-	if [[ -n $profile && $profile != balanced ]]; then
-		case $profile in
-		power-saver) bcolor=$ok glyph='󰌪' ;;
-		performance) bcolor=$warn glyph='󰓅' ;;
-		*) bcolor=$base glyph='󰊚' ;;
-		esac
-		seg="#[range=control|2]#[fg=$bcolor]$glyph$reset#[range=right]"
-		if [[ -n $out ]]; then out+="${sep}${seg}"; else out=$seg; fi
-	fi
+	# Always present so the power menu is always reachable by click.
+	case $profile in
+	power-saver) bcolor=$ok glyph='󰌪' ;;
+	performance) bcolor=$warn glyph='󰓅' ;;
+	*) bcolor=$base glyph='󰊚' ;;
+	esac
+	seg="#[range=control|2]#[fg=$bcolor] $glyph $reset#[range=right]"
+	if [[ -n $out ]]; then out+=$seg; else out=$seg; fi
 	printf '%s' "$out"
 	return 0
 }
@@ -389,10 +392,12 @@ style() {
 		else
 			reset="#[fg=$BASE]"
 		fi
+		# Surround with spaces inside the range so the click target includes
+		# padding and neighbouring items remain separated without a dot.
 		if [[ -n $range ]]; then
-			printf '#[range=control|%s]#[fg=%s]%s%s#[range=right]' "$range" "$color" "$text" "$reset"
+			printf '#[range=control|%s]#[fg=%s] %s %s#[range=right]' "$range" "$color" "$text" "$reset"
 		else
-			printf '#[fg=%s]%s%s#[range=right]' "$color" "$text" "$reset"
+			printf '#[fg=%s] %s %s#[range=right]' "$color" "$text" "$reset"
 		fi
 	else
 		printf '%s' "$text"
@@ -864,7 +869,6 @@ battery_segment() {
 }
 
 profile_segment() {
-	[[ -n $profile && $profile != balanced ]] || return 0
 	local color glyph
 	case $profile in
 	power-saver)
@@ -892,7 +896,7 @@ profile_seg=$(profile_segment)
 [[ -n $profile_seg ]] && segments+=("$profile_seg")
 
 if ((TMUX)); then
-	sep=' · '
+	sep=''
 else
 	sep='  '
 fi

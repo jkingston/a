@@ -106,6 +106,19 @@ build() {
     error "appearance did not emit any flat shell themes"
     return 1
   fi
+
+  # Generate terminal-style Plymouth script themes for every catalog theme
+  # and layout (prompt, banner, minimal) plus the default `a` alias.
+  rm -rf -- "${srcdir}/splash-out"
+  env -i HOME="${genroot}" \
+    XDG_CONFIG_HOME="${genroot}/config" \
+    XDG_DATA_HOME="${genroot}/data" \
+    XDG_STATE_HOME="${genroot}/state" \
+    XDG_CACHE_HOME="${genroot}/cache" \
+    XDG_RUNTIME_DIR="${genroot}/run" \
+    XDG_DATA_DIRS="/usr/share" \
+    A_THEMES_DIR="${themes_root}" \
+    "${srcdir}/appearance-out/bin/appearance" splash render "${srcdir}/splash-out" >/dev/null
 }
 
 package() {
@@ -130,4 +143,11 @@ package() {
 
   install -Dm755 "${srcdir}/appearance-out/bin/appearance" \
     "${pkgdir}/usr/bin/a-appearance"
+
+  # Terminal-style Plymouth splash themes generated from the same catalog.
+  install -d "${pkgdir}/usr/share/plymouth/themes"
+  cp -a "${srcdir}/splash-out/themes/." "${pkgdir}/usr/share/plymouth/themes/"
+  cp -a "${srcdir}/splash-out/a" "${pkgdir}/usr/share/plymouth/themes/a"
+  install -Dm644 "${srcdir}/splash-out/catalog.tsv" \
+    "${pkgdir}/usr/share/a/splash/catalog.tsv"
 }

@@ -41,6 +41,7 @@ GUEST_USER=${A_QEMU_USER:-tester}
 GUEST_PASSWORD=${A_QEMU_PASSWORD:-tester}
 GUEST_HOST=${A_QEMU_HOSTNAME:-a-qemu}
 ZRAM=0
+ENCRYPT=0
 KEEP=0
 DRY_RUN=${DRY_RUN:-0}
 OVMF_CODE=${OVMF_CODE:-}
@@ -68,6 +69,7 @@ Options:
   --password PASS      its password (default: tester)
   --hostname NAME      guest hostname (default: a-qemu)
   --zram               install with a-install --zram and verify zram setup
+  --encrypt            install with a-install --encrypt (LUKS2 root) and verify it
   --keep               keep the scratch disk and logs
   --dry-run            print the plan and QEMU invocation only
   -h, --help           show this help
@@ -142,6 +144,10 @@ while (($#)); do
 		;;
 	--zram)
 		ZRAM=1
+		shift
+		;;
+	--encrypt)
+		ENCRYPT=1
 		shift
 		;;
 	--keep)
@@ -257,17 +263,29 @@ printf -v GUEST_USER_Q '%q' "$GUEST_USER"
 printf -v GUEST_PASSWORD_Q '%q' "$GUEST_PASSWORD"
 INSTALL_CMD="a-install --yes --disk /dev/vda --target /target --hostname $GUEST_HOST_Q --user $GUEST_USER_Q --password $GUEST_PASSWORD_Q"
 ((ZRAM)) && INSTALL_CMD+=" --zram"
+((ENCRYPT)) && INSTALL_CMD+=" --encrypt"
 # a-install unmounts the target on success, so remount the root partition
 # (GPT layout: p1 ESP, p2 root) before inspecting the installed system.
 # a@tty1 uses the login-prompt getty replacement, so no legacy User= drop-in
 # may exist.
-VERIFY_CMD="pacman -Sy --noconfirm >/dev/null && pacman -Si a-broadcom-wl >/dev/null && mkdir -p /target /target/boot && mount /dev/vda2 /target && mount /dev/vda1 /target/boot && arch-chroot /target a-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a a-base a-themes a-keyring a-meta openssh base-devel git paru-bin wifitui-bin btop tmux neovim ttf-cascadia-code-nerd ttf-cascadia-mono-nerd ttf-jetbrains-mono-nerd ttf-firacode-nerd ttf-nerd-fonts-symbols-mono && test -x /target/usr/bin/paru && test -x /target/usr/bin/wifitui && test -x /target/usr/bin/ssh && test -x /target/usr/bin/sshd && test -x /target/usr/bin/ssh-keygen && arch-chroot /target ssh -V 2>&1 | grep -q '^OpenSSH_' && arch-chroot /target systemctl is-enabled sshd.service 2>&1 | grep -qx disabled && test -x /target/usr/bin/a-laptop-status && test ! -e /target/usr/bin/a-update && test -f /target/usr/share/a/tmux.conf && test -f /target/etc/skel/.config/tmux/tmux.conf && grep -q a-laptop-status /target/usr/share/a/tmux.conf && grep -q '^set -g mouse on$' /target/usr/share/a/tmux.conf && grep -q '^set -g visual-bell on$' /target/usr/share/a/tmux.conf && test -f /target/home/$GUEST_USER/.config/tmux/tmux.conf && test -f /target/usr/share/a/shell/a.bash && test -f /target/usr/share/a/shell/a.zsh && test -f /target/usr/share/a/shell/a.fish && test -f /target/etc/profile.d/a-shell-integration.sh && test -f /target/etc/profile.d/a-tmux.sh && test -f /target/etc/fish/conf.d/a.fish && grep -qF /usr/share/a/shell/a.bash /target/home/$GUEST_USER/.bashrc && arch-chroot /target a --print-terminfo | grep -q '^xterm-ghostty|' && test -f /target/home/$GUEST_USER/.config/a/config.toml && test ! -e /target/usr/bin/a-aur && arch-chroot /target a-laptop-status --help >/dev/null && arch-chroot /target paru --version >/dev/null && arch-chroot /target wifitui --version >/dev/null && test -f /target/usr/share/a/themes/solarized-dark.toml && grep -q CaskaydiaCove /target/usr/share/a/config.toml && grep -q solarized-dark /target/usr/share/a/config.toml && test -f /target/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf && test ! -e /target/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf && test ! -e /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf && grep -q '^\\[a\\]' /target/etc/pacman.d/a.conf && grep -q '^Server = ' /target/etc/pacman.d/a.conf && grep -Eq '^[[:space:]]*Server[[:space:]]*=' /target/etc/pacman.d/mirrorlist && ! find /target/var/cache/pacman/pkg -mindepth 1 -print -quit 2>/dev/null | grep -q . && test ! -e /target/usr/share/man/man1/a.1 && stat -c %a /target/etc/pacman.d/gnupg | grep -qx 755"
+if ((ENCRYPT)); then
+	ROOT_MOUNT="printf '%s' $GUEST_PASSWORD_Q | cryptsetup open --key-file - /dev/vda2 target-root && mount /dev/mapper/target-root /target"
+	EXTRA_VERIFY_CMD="arch-chroot /target pacman -Q cryptsetup && grep -q 'x-initrd.attach' /target/etc/crypttab && grep -q 'password-cache=yes' /target/etc/crypttab && grep -q 'sd-encrypt' /target/etc/mkinitcpio.conf.d/10-a-boot.conf && grep -qx 'A_LOGIN_USER=$GUEST_USER' /target/etc/a/session.conf && grep -q 'root=/dev/mapper/a-root' /target/boot/loader/entries/arch.conf && grep -Eq '^UUID=.*[[:space:]]/[[:space:]]' /target/etc/fstab"
+else
+	ROOT_MOUNT="mount /dev/vda2 /target"
+	EXTRA_VERIFY_CMD="test ! -e /target/etc/a/session.conf && ! grep -q 'root=/dev/mapper/a-root' /target/boot/loader/entries/arch.conf && grep -Eq '^UUID=.*[[:space:]]/[[:space:]]' /target/etc/fstab"
+fi
+VERIFY_CMD="pacman -Sy --noconfirm >/dev/null && pacman -Si a-broadcom-wl >/dev/null && mkdir -p /target /target/boot && $ROOT_MOUNT && mount /dev/vda1 /target/boot && arch-chroot /target a-doctor && arch-chroot /target systemctl is-enabled a@tty1.service && arch-chroot /target pacman -Q a a-base a-themes a-splash a-keyring a-meta openssh plymouth base-devel git paru-bin wifitui-bin btop tmux neovim ttf-cascadia-code-nerd ttf-cascadia-mono-nerd ttf-jetbrains-mono-nerd ttf-firacode-nerd ttf-nerd-fonts-symbols-mono && test -x /target/usr/bin/paru && test -x /target/usr/bin/wifitui && test -x /target/usr/bin/ssh && test -x /target/usr/bin/sshd && test -x /target/usr/bin/ssh-keygen && arch-chroot /target ssh -V 2>&1 | grep -q '^OpenSSH_' && arch-chroot /target systemctl is-enabled sshd.service 2>&1 | grep -qx disabled && test -x /target/usr/bin/a-laptop-status && test ! -e /target/usr/bin/a-update && test -f /target/usr/share/a/tmux.conf && test -f /target/etc/skel/.config/tmux/tmux.conf && grep -q a-laptop-status /target/usr/share/a/tmux.conf && grep -q '^set -g mouse on$' /target/usr/share/a/tmux.conf && grep -q '^set -g visual-bell on$' /target/usr/share/a/tmux.conf"
+VERIFY_CMD2="test -f /target/home/$GUEST_USER/.config/tmux/tmux.conf && test -f /target/usr/share/a/shell/a.bash && test -f /target/usr/share/a/shell/a.zsh && test -f /target/usr/share/a/shell/a.fish && test -f /target/etc/profile.d/a-shell-integration.sh && test -f /target/etc/profile.d/a-tmux.sh && test -f /target/etc/fish/conf.d/a.fish && grep -qF /usr/share/a/shell/a.bash /target/home/$GUEST_USER/.bashrc && arch-chroot /target a --print-terminfo | grep -q '^xterm-ghostty|' && test -f /target/home/$GUEST_USER/.config/a/config.toml && test ! -e /target/usr/bin/a-aur && arch-chroot /target a-laptop-status --help >/dev/null && arch-chroot /target paru --version >/dev/null && arch-chroot /target wifitui --version >/dev/null && test -f /target/usr/share/a/themes/solarized-dark.toml && grep -q CaskaydiaCove /target/usr/share/a/config.toml && grep -q solarized-dark /target/usr/share/a/config.toml && test -f /target/usr/share/fonts/TTF/CaskaydiaCoveNerdFontMono-Regular.ttf && test ! -e /target/usr/share/fonts/TTF/CaskaydiaCoveNerdFont-Regular.ttf && test ! -e /target/etc/systemd/system/a@tty1.service.d/10-user.conf && test -f /target/boot/loader/entries/arch.conf"
+VERIFY_CMD3="grep -q '^\\[a\\]' /target/etc/pacman.d/a.conf && grep -q '^Server = ' /target/etc/pacman.d/a.conf && grep -Eq '^[[:space:]]*Server[[:space:]]*=' /target/etc/pacman.d/mirrorlist && ! find /target/var/cache/pacman/pkg -mindepth 1 -print -quit 2>/dev/null | grep -q . && test ! -e /target/usr/share/man/man1/a.1 && stat -c %a /target/etc/pacman.d/gnupg | grep -qx 755 && grep -qx 'timeout 0' /target/boot/loader/loader.conf && grep -qx 'editor no' /target/boot/loader/loader.conf && test -s /target/etc/machine-id && test -L /target/etc/systemd/system/systemd-firstboot.service && find /target/var/cache/fontconfig -type f -print -quit 2>/dev/null | grep -q . && grep -q systemd-user-sessions /target/usr/lib/systemd/system/a@.service && test -f /target/usr/lib/systemd/system/systemd-user-sessions.service.d/10-a-no-network.conf && ! grep -Eq '^After=.*network\.target' /target/usr/lib/systemd/system/systemd-user-sessions.service.d/10-a-no-network.conf && grep -q '^HOOKS=.*plymouth' /target/etc/mkinitcpio.conf.d/10-a-boot.conf && test -f /target/usr/share/plymouth/themes/a/a.plymouth && test -f /target/usr/share/plymouth/themes/a-solarized-dark-prompt/a-solarized-dark-prompt.plymouth && test -f /target/usr/share/a/splash/catalog.tsv && grep -q '^Theme=a$' /target/etc/plymouth/plymouthd.conf && grep -q 'Type=notify' /target/usr/lib/systemd/system/a@.service.d/10-splash.conf && grep -q 'splash loglevel=3 vt.global_cursor_default=0' /target/boot/loader/entries/arch.conf"
 
 if ((ZRAM)); then
-	VERIFY_CMD+=" && arch-chroot /target pacman -Q zram-generator && grep -qx '\[zram0\]' /target/etc/systemd/zram-generator.conf && grep -qx 'zram-size = min(ram / 2, 4096)' /target/etc/systemd/zram-generator.conf && grep -qx 'compression-algorithm = zstd' /target/etc/systemd/zram-generator.conf && grep -qx 'vm.swappiness = 180' /target/etc/sysctl.d/99-zram.conf && grep -q ' zswap.enabled=0$' /target/boot/loader/entries/arch.conf"
+	VERIFY_CMD3+=" && arch-chroot /target pacman -Q zram-generator && grep -qx '\[zram0\]' /target/etc/systemd/zram-generator.conf && grep -qx 'zram-size = min(ram / 2, 4096)' /target/etc/systemd/zram-generator.conf && grep -qx 'compression-algorithm = zstd' /target/etc/systemd/zram-generator.conf && grep -qx 'vm.swappiness = 180' /target/etc/sysctl.d/99-zram.conf && grep -q ' zswap.enabled=0$' /target/boot/loader/entries/arch.conf"
 else
-	VERIFY_CMD+=" && ! arch-chroot /target pacman -Q zram-generator >/dev/null 2>&1 && test ! -e /target/etc/systemd/zram-generator.conf && ! grep -q 'zswap.enabled=0' /target/boot/loader/entries/arch.conf"
+	VERIFY_CMD3+=" && ! arch-chroot /target pacman -Q zram-generator >/dev/null 2>&1 && test ! -e /target/etc/systemd/zram-generator.conf && ! grep -q 'zswap.enabled=0' /target/boot/loader/entries/arch.conf"
 fi
+
+EXTRA_VERIFY_CMD+=" && arch-chroot /target env -i PATH=/usr/bin:/bin A_STATUS_SYSFS=/nonexistent A_STATUS_NET_DIR=/nonexistent A_STATUS_PROFILE= A_STATUS_PLATFORM_PROFILE=/nonexistent A_STATUS_TLP_LAST_PWR=/nonexistent a-laptop-status --tmux >/dev/null"
 
 KERNEL_APPEND="archisobasedir=arch archisodevice=/dev/sr0 console=tty0 console=ttyS0,115200 rd.neednet=0"
 
@@ -280,7 +298,7 @@ if ((DRY_RUN)); then
 	printf '    -cdrom %q -boot d -nic none -display none -monitor none -serial stdio -no-reboot \\\n' "$ISO"
 	printf '    -kernel %q -initrd %q -append %q\n' "$RUN_DIR/vmlinuz-linux" "$RUN_DIR/initramfs-linux.img" "$KERNEL_APPEND"
 	printf '[dry-run] guest (serial ttyS0): %s\n' "$INSTALL_CMD"
-	printf '[dry-run] guest verify: %s\n' "$VERIFY_CMD"
+	printf '[dry-run] guest verify: %s && %s && %s\n' "$VERIFY_CMD" "$VERIFY_CMD2" "$VERIFY_CMD3"
 	log "dry-run complete; nothing was booted"
 	exit 0
 fi
@@ -434,7 +452,12 @@ log "a-install finished successfully"
 # --- verify target ---------------------------------------------------------------------
 log "verifying installed target in guest (a-doctor, services, packages, boot files)"
 rc=0
-run_guest_cmd "$VERIFY_CMD" "$VERIFY_TIMEOUT" || rc=$?
+for verify_cmd in "$VERIFY_CMD" "$VERIFY_CMD2" "$VERIFY_CMD3"; do
+	run_guest_cmd "$verify_cmd" "$VERIFY_TIMEOUT" || { rc=$?; break; }
+done
+if ((rc == 0)); then
+	run_guest_cmd "$EXTRA_VERIFY_CMD" "$VERIFY_TIMEOUT" || rc=$?
+fi
 if ((rc != 0)); then
 	dump_log_tail 120
 	die "target verification failed inside the guest (rc=$rc); serial log copied to $LAST_LOG"

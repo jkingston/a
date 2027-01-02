@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# a-passwd: change the LUKS root passphrase and the login password together.
+#
+# The installer uses one password for both when --encrypt is selected. This
+# helper keeps them in sync. It changes the LUKS keyslot first: if interrupted
+# afterwards, booting with the old passphrase still works and the login prompt
+# simply asks for the account password.
+
+set -euo pipefail
+
+prog=${0##*/}
+
+usage() {
+	cat <<'EOF'
+Usage: sudo a-passwd [user]
+
+Changes the LUKS2 root passphrase and the user's login password. Run as root
+(via sudo); the user defaults to $SUDO_USER, or pass a username explicitly.
+On an unencrypted system only the login password is changed.
+EOF
+}
+
+case ${1:-} in
+-h | --help)
+	usage
+	exit 0
+	;;
+'') ;;
+-*)
+	echo "$prog: unknown option '$1' (try --help)" >&2
+	exit 2
+	;;
+esac
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+	echo "$prog: run as root (for example: sudo $prog)" >&2
+	exit 1
+fi
+
+target_user=${1:-${SUDO_USER:-}}
+if [[ -z $target_user || $target_user == root ]]; then
+	echo "$prog: specify a non-root user (or run via sudo as that user)" >&2
+	exit 2
+fi
+if ! id -u -- "$target_user" >/dev/null 2>&1; then
+	echo "$prog: unknown user '$target_user'" >&2
+	exit 2
+fi
+
+crypttab=/etc/crypttab
+if [[ -r $crypttab ]]; then
+	line=$(awk '!/^[[:space:]]*($|#)/ && $4 ~ /x-initrd\.attach/ {print $1, $2; exit}' "$crypttab" 2>/dev/null || true)
+else
+	line=
+fi
+
+if [[ -n $line ]]; then
+	read -r name device_spec <<<"$line"
+	case $device_spec in
+	UUID=*) device=/dev/disk/by-uuid/${device_spec#UUID=} ;;
+	PARTUUID=*) device=/dev/disk/by-partuuid/${device_spec#PARTUUID=} ;;
+	PARTLABEL=*) device=/dev/disk/by-partlabel/${device_spec#PARTLABEL=} ;;
+	LABEL=*) device=/dev/disk/by-label/${device_spec#LABEL=} ;;
+	*) device=$device_spec ;;
+	esac
+	if [[ ! -b $device ]]; then
+		echo "$prog: encrypted device '$device' (for $name) not found" >&2
+		exit 1
+	fi
+	if ! command -v cryptsetup >/dev/null 2>&1; then
+		echo "$prog: cryptsetup is not installed; cannot change the disk passphrase" >&2
+		exit 1
+	fi
+	echo "Changing LUKS2 passphrase for $name ($device)."
+	echo "Use the SAME new passphrase for the login password in the next step."
+	cryptsetup luksChangeKey -- "$device"
+	echo
+fi
+
+echo "Changing login password for $target_user."
+passwd -- "$target_user"
+
+if [[ -n $line ]]; then
+	echo "LUKS and login passwords updated. Keep them identical for single-password boot."
+else
+	echo "Login password updated (no encrypted root configured)."
+fi

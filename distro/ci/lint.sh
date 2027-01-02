@@ -34,6 +34,8 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-media
 	"$DISTRO_DIR"/system/a-laptop-status
 	"$DISTRO_DIR"/system/a-doctor
+	"$DISTRO_DIR"/system/a-passwd
+	"$DISTRO_DIR"/packages/a-splash/a-splash-sync
 	"$DISTRO_DIR"/packages/*/*.install
 	"$DISTRO_DIR"/packages/a/shell/a.bash
 	"$DISTRO_DIR"/packages/a/shell/a-shell-integration.sh
@@ -59,12 +61,15 @@ required_integration_files=(
 	packages/a-base/PKGBUILD
 	packages/a-base/a-base.install
 	packages/a-themes/PKGBUILD
+	packages/a-splash/PKGBUILD
 	packages/a-meta/PKGBUILD
 	system/a-doctor
 	system/a-media
 	system/a-laptop-status
 	system/a-logind.sh
 	system/a-session-guard
+	system/a-passwd
+	system/systemd-user-sessions.service.d/10-a-no-network.conf
 )
 for rel in "${required_integration_files[@]}"; do
 	if [[ -f "$DISTRO_DIR/$rel" ]]; then

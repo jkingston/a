@@ -29,6 +29,7 @@ optdepends=(
   'wireplumber: PipeWire session/policy manager'
   'playerctl: a-media MPRIS backend (busctl fallback is built in)'
   'tlp: laptop battery and power-saving defaults (installed by the ISO)'
+  'cryptsetup: a-passwd changes the LUKS root passphrase'
 )
 source=("a-base-${pkgver}.tar.gz")
 sha256sums=('SKIP')
@@ -45,12 +46,14 @@ package() {
     "${pkgdir}/usr/lib/systemd/system-preset/90-a.preset"
   install -Dm644 system/modprobe.d/hid_apple.conf \
     "${pkgdir}/usr/lib/modprobe.d/hid_apple.conf"
+  install -Dm644 system/systemd-user-sessions.service.d/10-a-no-network.conf \
+    "${pkgdir}/usr/lib/systemd/system/systemd-user-sessions.service.d/10-a-no-network.conf"
 
   # Shared logind SetBrightness helpers and CLI entrypoints.
   install -Dm644 system/a-logind.sh \
     "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in a-brightness a-led a-volume a-media a-laptop-status a-doctor; do
+  for bin in a-brightness a-led a-volume a-media a-laptop-status a-doctor a-passwd; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 }

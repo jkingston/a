@@ -19,6 +19,7 @@ const clock = @import("clock.zig");
 const control = @import("control.zig");
 const compile_mod = @import("compile.zig");
 const fsutil = @import("fsutil.zig");
+const splash_mod = @import("splash.zig");
 
 pub const version = version_mod.string;
 pub const Diagnostic = diag_mod.Diagnostic;
@@ -33,6 +34,8 @@ pub const usage =
     \\  a-appearance temperature <K|neutral>
     \\  a-appearance status [--json]
     \\  a-appearance apply [--no-reload] [--no-control] [--json]
+    \\  a-appearance splash list
+    \\  a-appearance splash render <out-dir>
     \\  a-appearance --help | --version
     \\
     \\State:
@@ -54,6 +57,10 @@ pub const usage =
     \\              socket and availability of `actl`.
     \\  apply       Compile templates and btop.conf for the desired state, write
     \\              applied state, reload running apps and notify the shell.
+    \\  splash list List terminal-style Plymouth splash styles (prompt, bootlog, banner, minimal).
+    \\  splash render OUT
+    \\              Generate Plymouth script themes for every catalog theme and
+    \\              style under OUT (themes/, a/ and catalog.tsv).
     \\
     \\Flags:
     \\  --no-reload   Do not run template reload hooks (tmux source-file, btop SIGUSR2).
@@ -289,6 +296,31 @@ pub fn run(
             error.OutOfMemory => return error.OutOfMemory,
         };
         return applyAndPrint(a, io, env, &paths, loaded.desired, parsed.flags, now_secs, &out, &err);
+    }
+
+    if (std.mem.eql(u8, cmd, "splash")) {
+        if (pos.len == 2 and std.mem.eql(u8, pos[1], "list")) {
+            try out.writer.writeAll("styles:");
+            for (splash_mod.styles) |style| try out.writer.print(" {s}", .{style});
+            try out.writer.print("\ndefault: {s} ({s}, {s})\n", .{ splash_mod.default_theme, splash_mod.default_source_id, splash_mod.default_style });
+            return finish(0, &out, &err);
+        }
+        if (pos.len == 3 and std.mem.eql(u8, pos[1], "render")) {
+            const result = splash_mod.renderAll(a, io, &paths, pos[2]) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MissingColor => {
+                    try err.writer.writeAll("a-appearance: a catalog theme is missing a required colour token\n");
+                    return finish(1, &out, &err);
+                },
+                else => {
+                    try err.writer.print("a-appearance: splash render failed: {s}\n", .{@errorName(e)});
+                    return finish(1, &out, &err);
+                },
+            };
+            try out.writer.print("generated {d} splash themes ({d} files) in {s}\n", .{ result.themes, result.files, pos[2] });
+            return finish(0, &out, &err);
+        }
+        return usageError(&out, &err);
     }
 
     try err.writer.print("a-appearance: unknown command '{s}'\n\n{s}", .{ cmd, usage });

@@ -17,6 +17,7 @@ depends=(
   'a'
   'a-base'
   'a-themes'
+  'a-splash'
   'openssh'
   'pipewire'
   'wireplumber'

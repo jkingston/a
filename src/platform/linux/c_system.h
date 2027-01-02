@@ -22,6 +22,7 @@
 #include <sys/epoll.h>
 
 #include <security/pam_appl.h>
+#include <keyutils.h>
 
 #include <ifaddrs.h>
 #include <net/if.h>

@@ -64,6 +64,7 @@ CLOSURE_REQUIRED=(
   a
   a-base
   a-themes
+  a-splash
   a-meta
   base-devel
   git
@@ -78,6 +79,7 @@ CLOSURE_REQUIRED=(
   playerctl
   tlp
   zram-generator
+  cryptsetup
   btop
   tmux
   neovim

@@ -76,6 +76,7 @@ fn wireLinuxSystem(b: *std.Build, mod: *std.Build.Module, target: std.Build.Reso
     mod.addImport("c_system", tc.createModule());
     mod.link_libc = true;
     mod.linkSystemLibrary("pam", .{});
+    mod.linkSystemLibrary("keyutils", .{});
     mod.linkSystemLibrary("libsystemd", .{ .use_pkg_config = .force, .search_strategy = .paths_first });
 }
 

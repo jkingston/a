@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# a-splash-sync: select the generated Plymouth splash theme that matches the
+# user's current a-appearance family/mode (or an explicit theme/style), then
+# rebuild the initramfs. Run as root (sudo) after changing the appearance.
+
+set -euo pipefail
+
+prog=${0##*/}
+CATALOG=/usr/share/a/splash/catalog.tsv
+THEME_ROOT=/usr/share/plymouth/themes
+STYLE=prompt
+THEME_ID=
+USER_NAME=
+NO_REBUILD=0
+
+usage() {
+	cat <<'EOF'
+Usage: sudo a-splash-sync [options]
+
+Select the terminal-style Plymouth splash matching the current a theme:
+family + light/dark come from the user's a-appearance state
+(~/.config/a/appearance.toml); mode=auto resolves by the local clock.
+Between prompt, bootlog, banner and minimal layouts, the style defaults to prompt.
+
+Options:
+  --style STYLE     prompt | bootlog | banner | minimal (default: prompt)
+  --theme ID        explicit theme id (e.g. solarized-dark, catppuccin-mocha)
+  --user NAME       user whose appearance.toml to read (default: $SUDO_USER)
+  --no-rebuild      write the theme selection without rebuilding the initramfs
+  --list            list generated splash themes and styles
+  -h, --help        show this help
+EOF
+}
+
+while (($#)); do
+	case $1 in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--style)
+		(($# >= 2)) || {
+			echo "$prog: --style requires a value" >&2
+			exit 2
+		}
+		STYLE=$2
+		shift 2
+		;;
+	--theme)
+		(($# >= 2)) || {
+			echo "$prog: --theme requires a value" >&2
+			exit 2
+		}
+		THEME_ID=$2
+		shift 2
+		;;
+	--user)
+		(($# >= 2)) || {
+			echo "$prog: --user requires a value" >&2
+			exit 2
+		}
+		USER_NAME=$2
+		shift 2
+		;;
+	--no-rebuild)
+		NO_REBUILD=1
+		shift
+		;;
+	--list)
+		if [[ -r $CATALOG ]]; then
+			while IFS=$'\t' read -r family appearance id name; do
+				[[ -n $id ]] || continue
+				printf '%-10s %-5s %-20s %s\n' "$family" "$appearance" "$id" "$name"
+			done <"$CATALOG"
+		fi
+		exit 0
+		;;
+	*)
+		echo "$prog: unknown argument '$1' (try --help)" >&2
+		exit 2
+		;;
+	esac
+done
+
+case $STYLE in
+prompt | bootlog | banner | minimal) ;;
+*)
+	echo "$prog: invalid style '$STYLE' (expected prompt, bootlog, banner or minimal)" >&2
+	exit 2
+	;;
+esac
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+	echo "$prog: run with sudo (rebuilds the initramfs)" >&2
+	exit 1
+fi
+if ! command -v plymouth-set-default-theme >/dev/null 2>&1; then
+	echo "$prog: plymouth-set-default-theme not found (install a-splash)" >&2
+	exit 1
+fi
+[[ -r $CATALOG ]] || {
+	echo "$prog: missing $CATALOG (reinstall a-themes)" >&2
+	exit 1
+}
+
+if [[ -z $THEME_ID ]]; then
+	if [[ -z $USER_NAME ]]; then
+		if [[ -n ${SUDO_USER:-} && ${SUDO_USER} != root ]]; then
+			USER_NAME=$SUDO_USER
+		else
+			echo "$prog: no user selected; pass --user NAME or --theme ID" >&2
+			exit 2
+		fi
+	fi
+	home=$(getent passwd -- "$USER_NAME" | cut -d: -f6)
+	appearance_file="$home/.config/a/appearance.toml"
+	family=
+	appearance=
+	if [[ -r $appearance_file ]]; then
+		family=$(sed -nE 's/^[[:space:]]*family[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$appearance_file" | head -n1)
+		mode=$(sed -nE 's/^[[:space:]]*mode[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$appearance_file" | head -n1)
+		case $mode in
+		light | dark) appearance=$mode ;;
+		auto)
+			hour=$(date +%H)
+			if ((10#$hour >= 7 && 10#$hour < 19)); then
+				appearance=light
+			else
+				appearance=dark
+			fi
+			;;
+		esac
+	fi
+	if [[ -z $family || -z $appearance ]]; then
+		# Fall back to the default service theme (Solarized Dark) when the
+		# user has no appearance state yet.
+		THEME_ID=solarized-dark
+	else
+		THEME_ID=$(awk -F'\t' -v f="$family" -v a="$appearance" '$1 == f && $2 == a { print $3; exit }' "$CATALOG")
+		if [[ -z $THEME_ID ]]; then
+			echo "$prog: no generated splash for $family/$appearance; using solarized-dark" >&2
+			THEME_ID=solarized-dark
+		fi
+	fi
+fi
+
+theme_name="a-${THEME_ID}-${STYLE}"
+if [[ ! -r "$THEME_ROOT/$theme_name/$theme_name.plymouth" ]]; then
+	echo "$prog: splash theme '$theme_name' not found (see --list)" >&2
+	exit 1
+fi
+
+if ((NO_REBUILD)); then
+	plymouth-set-default-theme "$theme_name"
+else
+	plymouth-set-default-theme -R "$theme_name"
+fi
+printf 'boot splash theme: %s\n' "$theme_name"

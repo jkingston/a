@@ -45,6 +45,7 @@ depends=(
   'xkeyboard-config'       # XKB keymap data
   'libx11'                 # Compose locale data for xkbcommon
   'pam'                    # lock-screen authentication
+  'keyutils'               # boot-passphrase keyring handoff
   'util-linux'             # /bin/login for the root getty service
 )
 # zig: system toolchain; mise: pinned 0.17.0 toolchain from mise.toml when the

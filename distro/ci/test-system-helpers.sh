@@ -194,7 +194,7 @@ status_env=(
 	"A_STATUS_PROFILE=balanced"
 )
 out=$(env -i "${status_env[@]}" "$SYS/a-laptop-status")
-assert_eq "$out" "󰖩  󰂁 78%" "a-laptop-status healthy hides balanced profile and SSID"
+assert_eq "$out" "󰖩  󰂁 78%  󰊚" "a-laptop-status healthy shows balanced power gauge and hides SSID"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:30' \
 	A_STATUS_BATTERY=9 A_STATUS_BATTERY_STATUS=Discharging A_STATUS_PROFILE=power-saver \
 	"$SYS/a-laptop-status")
@@ -205,7 +205,7 @@ out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' \
 assert_eq "$out" "󰂄 64%  󰓅" "a-laptop-status charging + performance is icon-only"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	"$SYS/a-laptop-status")
-assert_eq "$out" "" "a-laptop-status emits nothing without battery/Wi-Fi/profile"
+assert_eq "$out" "󰊚" "a-laptop-status emits only the power gauge without battery/Wi-Fi/profile"
 printf 'low-power\n' >"$TMP/status-class/platform-profile-0/profile"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	"$SYS/a-laptop-status")
@@ -213,15 +213,15 @@ assert_eq "$out" "󰂁 78%  󰌪" "a-laptop-status reads class platform profile 
 rm -f "$TMP/status-class/platform-profile-0/profile"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='*:72' A_STATUS_PROFILE=balanced \
 	"$SYS/a-laptop-status")
-assert_eq "$out" "󰖩  󰂁 78%" "a-laptop-status reads battery sysfs"
+assert_eq "$out" "󰖩  󰂁 78%  󰊚" "a-laptop-status reads battery sysfs"
 # Explicit tmux colors (as passed by the generated theme fragment): each
 # present segment carries its click range and resets to range=right.
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	A_STATUS_PLATFORM_PROFILE=/nonexistent "$SYS/a-laptop-status" --tmux \
 	--base '#93a1a1' --accent '#4fa8e0' --ok '#b6c94a' --warn '#e0b23a' \
 	--err '#ff7268' --info '#59b7ea')
-assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
-	"a-laptop-status --tmux wraps colored battery in control|1 and resets to range=right"
+assert_eq "$out" '#[range=control|1]#[fg=#b6c94a] 󰂁 78% #[fg=#93a1a1]#[range=right]#[range=control|2]#[fg=#93a1a1] 󰊚 #[fg=#93a1a1]#[range=right]' \
+	"a-laptop-status --tmux wraps colored battery/power in control|1..2 with padded ranges"
 # No platform profile, no TLP state and no override: profile must remain defined
 # (set -u) and the battery segment must still render.
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
@@ -229,23 +229,23 @@ out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	A_STATUS_TLP_LAST_PWR="$TMP/status-no-last-pwr" "$SYS/a-laptop-status" --tmux \
 	--base '#93a1a1' --accent '#4fa8e0' --ok '#b6c94a' --warn '#e0b23a' \
 	--err '#ff7268' --info '#59b7ea')
-assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
+assert_eq "$out" '#[range=control|1]#[fg=#b6c94a] 󰂁 78% #[fg=#93a1a1]#[range=right]#[range=control|2]#[fg=#93a1a1] 󰊚 #[fg=#93a1a1]#[range=right]' \
 	"a-laptop-status --tmux works with no profile source (profile initialized)"
 out=$(env -i "${status_env[@]}" A_STATUS_WIFI_SSID=Test A_STATUS_WIFI_SIGNAL=72 A_STATUS_PROFILE=power-saver \
 	"$SYS/a-laptop-status" --tmux --base '#93a1a1' --accent '#4fa8e0' \
 	--ok '#b6c94a' --warn '#e0b23a' --err '#ff7268' --info '#59b7ea')
-assert_eq "$out" '#[range=control|0]#[fg=#4fa8e0]󰖩#[fg=#93a1a1]#[range=right] · #[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right] · #[range=control|2]#[fg=#b6c94a]󰌪#[fg=#93a1a1]#[range=right]' \
-	"a-laptop-status --tmux emits control|0..2 for Wi-Fi, battery and power mode"
+assert_eq "$out" '#[range=control|0]#[fg=#4fa8e0] 󰖩 #[fg=#93a1a1]#[range=right]#[range=control|1]#[fg=#b6c94a] 󰂁 78% #[fg=#93a1a1]#[range=right]#[range=control|2]#[fg=#b6c94a] 󰌪 #[fg=#93a1a1]#[range=right]' \
+	"a-laptop-status --tmux emits padded control|0..2 ranges for Wi-Fi, battery and power mode"
 out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status" --tmux)
-assert_eq "$out" "" "a-laptop-status --tmux emits no ranges when all modules are hidden"
+assert_eq "$out" '#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' "a-laptop-status --tmux keeps the power range when all other modules are hidden"
 
 # Fast tmux path: TLP state file fallback (no tlp-stat subprocess).
 printf '2 0\n' >"$TMP/status-last-pwr"
 out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE= A_STATUS_TLP_LAST_PWR="$TMP/status-last-pwr" \
 	"$SYS/a-laptop-status" --tmux)
-assert_eq "$out" '#[range=control|2]#[fg=green]󰌪#[default]#[range=right]' \
+assert_eq "$out" '#[range=control|2]#[fg=green] 󰌪 #[default]#[range=right]' \
 	"a-laptop-status --tmux reads TLP state file without tlp-stat"
 
 # Fast tmux path: wireless sysfs + /proc/net/wireless, no nmcli scan.
@@ -257,13 +257,13 @@ printf ' wlan0: 0000   15.  -80.  -256        0      0      0      0      0     
 out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
 	"$SYS/a-laptop-status" --tmux)
-assert_eq "$out" '#[range=control|0]#[fg=blue]󰤯#[default]#[range=right]' \
+assert_eq "$out" '#[range=control|0]#[fg=blue] 󰤯 #[default]#[range=right]#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' \
 	"a-laptop-status --tmux reads wireless state without scanning"
 printf 'dormant\n' >"$TMP/status-net/wlan0/operstate"
 out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
 	"$SYS/a-laptop-status" --tmux)
-assert_eq "$out" "" "a-laptop-status --tmux hides disconnected Wi-Fi"
+assert_eq "$out" '#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' "a-laptop-status --tmux hides disconnected Wi-Fi and keeps power gauge"
 rm -rf "$TMP/status-net/wlan0"
 
 # Detail views and power picker used by status click popups.

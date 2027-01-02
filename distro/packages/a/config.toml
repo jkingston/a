@@ -3,11 +3,13 @@
 # Installed as:
 #   /usr/share/a/config.toml          console service default (read by a --login)
 #   /etc/skel/.config/a/config.toml   copied to new users by useradd/chpasswd
-# The user runtime path is $XDG_CONFIG_HOME/a/config.toml (usually
+# The root console service reads /etc/a/config.toml first when present (create
+# it with only the keys you want to override, then run `actl reload`). A
+# user-started a reads $XDG_CONFIG_HOME/a/config.toml (usually
 # ~/.config/a/config.toml). Unknown keys and out-of-range values are errors.
-# The authoritative schema lives in src/core/config.zig.
+# Runtime font zoom: Ctrl+Plus / Ctrl+Minus, Ctrl+0 resets.
+# The authoritative option list lives in src/core/config.zig.
 
-schema = 2                      # config schema version (currently 2)
 backend = "drm"                 # "drm" | "headless"
 
 [render]
@@ -16,7 +18,7 @@ alpha_blending = "linear_corrected" # "native" | "linear" | "linear_corrected"
 
 [font]
 family = "CaskaydiaCove NFM"
-size = 12.0                      # points, 4.0 .. 200.0 (scaled by panel PPI)
+size = 12.0                      # points, 4.0 .. 200.0 (scaled by panel PPI; Ctrl+Plus/Minus zooms)
 weight = 400                     # CSS weight 100 .. 900
 
 [theme]

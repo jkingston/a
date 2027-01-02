@@ -229,6 +229,18 @@ pub fn applyTerminalTheme(
     try term.setColorScheme(toVtScheme(appearance));
 }
 
+/// Built-in bitmap font used for the initial PTY geometry before the DRM
+/// output's physical PPI is known. The configured font is loaded once in
+/// `DrmApp.enableSessionInner` at the real PPI.
+pub fn loadFallbackFont(gpa: Allocator) !font_mod.Font {
+    return font_mod.Font.init(gpa, .{
+        .family = "",
+        .size_pt = 12.0,
+        .dpi = render.font_types.default_dpi,
+        .use_system_fonts = false,
+    });
+}
+
 /// Font configuration for the current CLI overrides + config. `size_override`
 /// is an interactive zoom in points on top of the config; `dpi` is the
 /// output's physical PPI (or 96 when unknown/headless).

@@ -18,6 +18,7 @@ pub const clock = @import("clock.zig");
 pub const control = @import("control.zig");
 pub const shell_theme = @import("shell_theme.zig");
 pub const compile = @import("compile.zig");
+pub const splash = @import("splash.zig");
 pub const cli = @import("cli.zig");
 
 test {
@@ -36,6 +37,7 @@ test {
     _ = control;
     _ = shell_theme;
     _ = compile;
+    _ = splash;
     _ = cli;
     _ = @import("integration_test.zig");
 }
