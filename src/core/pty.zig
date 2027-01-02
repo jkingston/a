@@ -440,6 +440,9 @@ pub fn buildDefaultEnv(gpa: Allocator, environ: std.process.Environ) !EnvBlock {
 
 pub const SpawnOptions = struct {
     argv: []const []const u8,
+    /// Executable path when argv[0] is a login-shell name like "-bash".
+    /// Defaults to argv[0].
+    executable: ?[]const u8 = null,
     cols: u16 = 80,
     rows: u16 = 24,
     cwd: ?[]const u8 = null,
@@ -695,7 +698,7 @@ pub fn spawn(gpa: Allocator, environ: std.process.Environ, options: SpawnOptions
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const exe_z = try resolveExecutable(arena, options.argv[0], environ);
+    const exe_z = try resolveExecutable(arena, options.executable orelse options.argv[0], environ);
 
     var argv_list: std.ArrayList(?[*:0]const u8) = .empty;
     for (options.argv) |arg| {

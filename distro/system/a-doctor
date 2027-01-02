@@ -155,11 +155,19 @@ section "a@tty1 service"
 unit=/usr/lib/systemd/system/a@.service
 if [[ -f $unit ]]; then
 	ok "unit template $unit present"
-	if grep -qE '^[[:space:]]*ExecStart=.*--login' "$unit" &&
+	if grep -qE '^[[:space:]]*ExecStart=.*--broker' "$unit" &&
 		grep -qE '^[[:space:]]*ExecStart=.*--vt=%I' "$unit"; then
-		ok "a@.service uses the root getty login model (a --login --vt=%I)"
+		ok "a@.service uses the root broker + unprivileged greeter/session model (a --broker --vt=%I)"
+	elif grep -qE '^[[:space:]]*ExecStart=.*--login' "$unit" &&
+		grep -qE '^[[:space:]]*ExecStart=.*--vt=%I' "$unit"; then
+		warn "a@.service uses legacy root login model (a --login); reinstall a-base for the unprivileged greeter broker"
 	else
-		fail "a@.service does not run 'a --login --vt=%I' (old user-session unit? reinstall a-base)"
+		fail "a@.service does not run 'a --broker --vt=%I' (reinstall a-base)"
+	fi
+	if getent passwd a-greeter >/dev/null 2>&1; then
+		ok "unprivileged greeter user a-greeter present"
+	else
+		fail "missing a-greeter user (install a-base / run systemd-sysusers)"
 	fi
 else
 	fail "missing unit template $unit"

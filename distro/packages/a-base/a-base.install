@@ -1,14 +1,14 @@
 # a-base install script.
 #
-# a@.service is a root getty replacement: `a --login` runs as root on the VT
-# and spawns /bin/login on a PTY. No User= drop-in is needed or supported.
+# a@.service is the root console broker (`a --broker`): it asks systemd for the
+# unprivileged a-greeter renderer and, after PAM auth, the unprivileged user
+# session renderer. No User= drop-in is needed or supported.
 
 _a_base_notice_common() {
 	cat <<'EOF'
-a-base: a@.service is installed as a root getty replacement.
-It needs no User= drop-in: a --login runs as root on the VT and spawns
-/bin/login (PAM) on a PTY. User authentication, including the root password,
-stays managed by login. Enable it on tty1 with:
+a-base: a@.service is installed as the root console broker.
+It needs no User= drop-in: a --broker authenticates through PAM and launches
+unprivileged greeter/session services through systemd. Enable it on tty1 with:
 
   systemctl enable --now a@tty1.service
 
@@ -35,7 +35,7 @@ _a_base_warn_user_dropins() {
 		if [[ $val != root ]]; then
 			printf '%s\n' \
 				"a-base: WARNING: $file sets User=$val for a root getty service;" \
-				"  a@.service must run as root and spawn /bin/login. Remove that User= setting," \
+				"  a@.service must run as the root console broker. Remove that User= setting," \
 				"  then run:" \
 				"  systemctl daemon-reload && systemctl restart 'a@tty1.service'"
 		fi

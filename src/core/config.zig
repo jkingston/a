@@ -841,6 +841,13 @@ pub fn loadForConsole(io: Io, gpa: Allocator, environ: std.process.Environ) !Loa
     };
 }
 
+/// Load the system console config (/etc/a/config.toml, then
+/// /usr/share/a/config.toml) regardless of HOME. Used by the root greeter
+/// renderer so it matches the boot splash theme.
+pub fn loadConsoleDefaults(io: Io, gpa: Allocator) !Loaded {
+    return loadSystemConfigOrDefaults(io, gpa);
+}
+
 fn loadSystemConfigOrDefaults(io: Io, gpa: Allocator) !Loaded {
     // Admin override first, then the distro default shipped by the a package.
     const paths = [_][]const u8{ "/etc/a/config.toml", "/usr/share/a/config.toml" };

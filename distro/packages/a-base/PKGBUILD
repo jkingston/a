@@ -53,6 +53,8 @@ package() {
     "${pkgdir}/etc/pam.d/a-login"
   install -Dm644 system/pam.d/a-lock \
     "${pkgdir}/etc/pam.d/a-lock"
+  install -Dm644 packaging/sysusers.d/a-greeter.conf \
+    "${pkgdir}/usr/lib/sysusers.d/a-greeter.conf"
 
   # Shared logind SetBrightness helpers and CLI entrypoints.
   install -Dm644 system/a-logind.sh \

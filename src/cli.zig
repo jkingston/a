@@ -17,7 +17,10 @@ pub const usage_text =
     \\  --size <pt>           override configured font size in points
     \\  --theme <name>        override theme for this run
     \\  --no-system-fonts     use built-in bitmap font (testing)
-    \\  --login               getty replacement: spawn/respawn `/bin/login -p`
+    \\  --login               legacy root getty mode (spawn/respawn `/bin/login -p`)
+    \\  --broker              root console broker (spawn unprivileged greeter/session)
+    \\  --greeter             unprivileged login gate renderer (talks to --broker)
+    \\  --session             unprivileged user session renderer
     \\  --vt <ttyN>           VT to drive when using the direct DRM backend
     \\Options may also appear after --dump; command after `--` is run in a PTY.
 ;
@@ -38,6 +41,9 @@ pub const Cli = struct {
     theme_name: ?[]const u8 = null,
     use_system_fonts: bool = true,
     login: bool = false,
+    broker: bool = false,
+    greeter: bool = false,
+    session: bool = false,
     vt: ?[]const u8 = null,
     command: []const []const u8 = &.{},
     show_help: bool = false,
@@ -109,6 +115,12 @@ pub fn parseCli(args: []const []const u8) !Cli {
             cli.theme_name = args[i];
         } else if (std.mem.eql(u8, arg, "--login")) {
             cli.login = true;
+        } else if (std.mem.eql(u8, arg, "--broker")) {
+            cli.broker = true;
+        } else if (std.mem.eql(u8, arg, "--greeter")) {
+            cli.greeter = true;
+        } else if (std.mem.eql(u8, arg, "--session")) {
+            cli.session = true;
         } else if (std.mem.eql(u8, arg, "--vt")) {
             i += 1;
             if (i >= args.len or !validVtName(args[i])) return error.InvalidArguments;
@@ -123,9 +135,13 @@ pub fn parseCli(args: []const []const u8) !Cli {
     }
     if (cmd_start) |start| cli.command = args[start..];
     if (cli.cols == 0 or cli.rows == 0) return error.InvalidArguments;
-    if (cli.login) {
+    const modes = @as(u8, @intFromBool(cli.login)) + @intFromBool(cli.broker) +
+        @intFromBool(cli.greeter) + @intFromBool(cli.session);
+    if (modes > 1) return error.InvalidArguments;
+    if (cli.login or cli.broker or cli.greeter or cli.session) {
         if (cli.command.len != 0 or cli.backend == .headless or cli.dump_path != null)
             return error.InvalidArguments;
     }
+    if ((cli.broker or cli.greeter or cli.session) and cli.vt == null) return error.InvalidArguments;
     return cli;
 }

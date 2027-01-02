@@ -1,15 +1,15 @@
 #!/bin/sh
 # a-session-guard: ExecStartPre= for a@.service.
 #
-# a@.service is a root getty replacement: `a --login` owns the VT/DRM output
-# and spawns /bin/login on a PTY. User shells are never run by `a` itself.
+# a@.service is the root console broker: it spawns unprivileged greeter and
+# user-session renderers through systemd. User shells never run as root.
 
 set -eu
 
 tty="${1:-?}"
 
 if [ "$(id -u)" -ne 0 ]; then
-	echo "a-session-guard: a@.service must run as root (it spawns /bin/login)." >&2
+	echo "a-session-guard: a@.service must run as root (the console broker)." >&2
 	echo "Remove the legacy User= drop-in (e.g. /etc/systemd/system/a@tty1.service.d/10-user.conf)" >&2
 	echo "and run: systemctl daemon-reload && systemctl restart a@${tty}" >&2
 	exit 78

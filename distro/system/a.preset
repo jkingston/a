@@ -3,8 +3,8 @@
 # Start the terminal on tty1 by default. a@tty1.service Conflicts= with
 # getty@tty1.service, so the getty is displaced when both are enabled.
 #
-# a@tty1.service is a root getty replacement: `a --login` owns the VT and
-# spawns /bin/login on a PTY. It takes no User= drop-in.
+# a@tty1.service is the root console broker: it launches the unprivileged
+# greeter/session renderers through systemd. It takes no User= drop-in.
 enable a@tty1.service
 
 # OpenSSH is installed for the ssh client; keep the server disabled unless

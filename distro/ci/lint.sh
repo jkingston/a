@@ -73,6 +73,7 @@ required_integration_files=(
 	system/a-user
 	system/pam.d/a-login
 	system/pam.d/a-lock
+	packages/a-base/sysusers.d/a-greeter.conf
 	system/systemd-user-sessions.service.d/10-a-no-network.conf
 )
 for rel in "${required_integration_files[@]}"; do

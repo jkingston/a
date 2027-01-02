@@ -13,20 +13,15 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-# Getty replacement: runs as root to own the DRM output and VT. With
-# A_LOGIN_USER from /etc/a/session.conf, a shows a single-user password gate
-# (or consumes the cached LUKS passphrase) and starts /bin/login -f on a PTY;
-# user shells never run as root.
-TTYPath=/dev/%I
-TTYReset=yes
-TTYVHangup=yes
-TTYVTDisallocate=no
-StandardInput=tty
+# Root console broker: owns no DRM/VT/PTY terminal output. It asks systemd to
+# run the unprivileged greeter and, after PAM auth, the unprivileged user
+# session renderer. User shells and terminal escape sequences never run in
+# this root process.
 StandardOutput=journal
 StandardError=journal
 EnvironmentFile=-/etc/a/session.conf
 ExecStartPre=/usr/lib/a/a-session-guard %I
-ExecStart=/usr/bin/a --login --vt=%I
+ExecStart=/usr/bin/a --broker --vt=%I
 Restart=on-failure
 RestartPreventExitStatus=78
 RestartSec=1

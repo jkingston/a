@@ -10,7 +10,7 @@
 #     pacman config
 #   - installs a-keyring, a, a-base, a-themes, a-meta, kernel, firmware,
 #     microcode, bootloader, base userland, NetworkManager/iwd and OpenSSH
-#   - creates the user, enables a@tty1 (root getty replacement that spawns login),
+#   - creates the user, enables a@tty1 (root broker + unprivileged renderers),
 #     installs systemd-boot and writes the online [a] repo config
 #
 # Safety: --dry-run prints every action without touching disks; --probe-only
@@ -1124,7 +1124,7 @@ EOF
 		twrite /etc/crypttab 600 <<EOF
 # Written by a-install --encrypt. x-initrd.attach makes mkinitcpio's
 # sd-encrypt hook unlock the root container in the initramfs; password-cache
-# keeps the entered passphrase in root's user keyring for a --login.
+# keeps the entered passphrase in root's user keyring for the console broker.
 a-root UUID=$LUKS_UUID none x-initrd.attach,discard,password-cache=yes
 EOF
 	fi
@@ -1242,6 +1242,14 @@ configure_chroot() {
 
 	log "creating user $USER_NAME"
 	chroot_run groupadd -f render
+	if ((DRY_RUN)); then
+		printf '[dry-run] create system greeter user a-greeter (groups: video,input,render)\n' >&2
+	else
+		if ! arch-chroot "$TARGET" id -u a-greeter >/dev/null 2>&1; then
+			chroot_run useradd --system --no-create-home --home-dir /run/a-greeter \
+				--shell /usr/bin/nologin --groups video,input,render a-greeter
+		fi
+	fi
 	chroot_run useradd -m -G wheel,audio,video,input,render -s /bin/bash "$USER_NAME"
 	if ((DRY_RUN)); then
 		printf '[dry-run] printf "%%s:********\\n" %q | arch-chroot %q chpasswd\n' "$USER_NAME" "$TARGET" >&2
