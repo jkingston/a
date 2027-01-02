@@ -419,10 +419,11 @@ fi
 if grep -q '^set -g allow-passthrough on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
 	grep -q '^set -s input-buffer-size 67108864$' "$DISTRO_DIR/packages/a/tmux.conf" &&
 	grep -q 'terminal-features.*:kittygraphics' "$DISTRO_DIR/packages/a/tmux.conf" &&
-	grep -q '^kitty_storage_limit_mb = 32$' "$DISTRO_DIR/packages/a/config.toml"; then
-	pass "tmux Kitty image bridge, 3.9 feature and 32 MiB image limit configured"
+	grep -q '^kitty_storage_limit_mb = 32$' "$DISTRO_DIR/packages/a/config.toml" &&
+	grep -q '^kitty_file_media = true$' "$DISTRO_DIR/packages/a/config.toml"; then
+	pass "tmux Kitty image bridge, 3.9 feature, 32 MiB image limit and file media configured"
 else
-	fail "tmux Kitty image bridge or a 32 MiB image limit missing"
+	fail "tmux Kitty image bridge, image limit or file media missing"
 fi
 if grep -q '^set -g mouse on$' "$DISTRO_DIR/packages/a/tmux.conf" &&
 	grep -q '^set -g monitor-bell on$' "$DISTRO_DIR/packages/a/tmux.conf" &&

@@ -2038,3 +2038,166 @@ test "Kitty graphics: Unicode placeholder virtual placement scrolls and resizes"
     }
     try testing.expect(resized_found);
 }
+
+/// Base64-encode a local image path for a Kitty `t=f` file transmission.
+fn kittyFilePayload(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const out = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(path.len));
+    errdefer alloc.free(out);
+    _ = std.base64.standard.Encoder.encode(out, path);
+    return out;
+}
+
+test "Kitty graphics: glow t=f file images stay off by default" {
+    try vt.types.check(c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), @ptrCast(&stubDecodePng)));
+    defer _ = c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "glow.png",
+        .data = "\x89PNG\r\n\x1a\nstub",
+    });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const image_path = try std.fmt.bufPrint(&path_buf, "{s}/glow.png", .{dir_buf[0..dir_len]});
+    const payload = try kittyFilePayload(testing.allocator, image_path);
+    defer testing.allocator.free(payload);
+
+    var term = try vt.Terminal.init(testing.allocator, .{
+        .cols = 20,
+        .rows = 4,
+        .kitty_storage_limit = 1024 * 1024,
+    });
+    defer term.deinit();
+    var snap = vt.Snapshot.init(testing.allocator);
+    defer snap.deinit();
+
+    // Exact shape emitted by glow 3.1.1 for a small local PNG.
+    const seq = try std.fmt.allocPrint(
+        testing.allocator,
+        "\x1b_Gf=100,q=2,i=8630472,t=f,C=1,c=2,r=1,a=T;{s}\x1b\\",
+        .{payload},
+    );
+    defer testing.allocator.free(seq);
+    try term.feed(seq);
+    _ = try updateAndCapture(&term, &snap);
+
+    try testing.expect(placementById(&snap, 8630472) == null);
+    try testing.expect((try term.fetchImagePixels(testing.allocator, 8630472, null)) == null);
+}
+
+test "Kitty graphics: glow file and placeholder fixtures render with file media enabled" {
+    try vt.types.check(c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), @ptrCast(&stubDecodePng)));
+    defer _ = c.ghostty_sys_set(@intCast(c.GHOSTTY_SYS_OPT_DECODE_PNG), null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "glow.png",
+        .data = "\x89PNG\r\n\x1a\nstub",
+    });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const image_path = try std.fmt.bufPrint(&path_buf, "{s}/glow.png", .{dir_buf[0..dir_len]});
+    const payload = try kittyFilePayload(testing.allocator, image_path);
+    defer testing.allocator.free(payload);
+
+    // Direct CLI mode: glow emits inline transmit-and-display with t=f and C=1.
+    {
+        var term = try vt.Terminal.init(testing.allocator, .{
+            .cols = 20,
+            .rows = 4,
+            .kitty_storage_limit = 1024 * 1024,
+            .kitty_file_media = true,
+        });
+        defer term.deinit();
+        var snap = vt.Snapshot.init(testing.allocator);
+        defer snap.deinit();
+
+        const seq = try std.fmt.allocPrint(
+            testing.allocator,
+            "\x1b_Gf=100,q=2,i=8630472,t=f,C=1,c=2,r=1,a=T;{s}\x1b\\",
+            .{payload},
+        );
+        defer testing.allocator.free(seq);
+        try term.feed(seq);
+        _ = try updateAndCapture(&term, &snap);
+
+        const img = placementById(&snap, 8630472) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(vt.ImageProtocol.kitty, img.protocol);
+        try testing.expectEqual(vt.ImageLayer.above_text, img.layer);
+        try testing.expectEqual(vt.KittyPlacementKind.fixed, img.kitty_kind.?);
+        try testing.expectEqual(@as(u32, 2), img.cols);
+        try testing.expectEqual(@as(u32, 1), img.rows);
+        try testing.expectEqual(@as(u32, 16), img.pixel_width);
+        try testing.expectEqual(@as(u32, 16), img.pixel_height);
+        try testing.expectEqual(@as(u16, 0), snap.cursor.x); // C=1 leaves the cursor alone
+
+        var px = (try term.fetchImagePixels(testing.allocator, 8630472, null)) orelse
+            return error.TestUnexpectedResult;
+        defer px.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 1), px.width);
+        try testing.expectEqual(@as(u32, 1), px.height);
+        try testing.expectEqualSlices(u8, &.{ 200, 100, 50, 255 }, px.pixels);
+    }
+
+    // TUI mode: glow transmits via t=f, creates a virtual placement, then
+    // prints a placeholder grid using a truecolor foreground image id and a
+    // row diacritic only on the first cell of each row.
+    {
+        const id: u32 = 0x123456;
+        var term = try vt.Terminal.init(testing.allocator, .{
+            .cols = 20,
+            .rows = 6,
+            .kitty_storage_limit = 16 * 1024 * 1024,
+            .kitty_file_media = true,
+        });
+        defer term.deinit();
+        var snap = vt.Snapshot.init(testing.allocator);
+        defer snap.deinit();
+
+        const transmit = try std.fmt.allocPrint(
+            testing.allocator,
+            "\x1b_Ga=t,f=100,t=f,i={d},q=2;{s}\x1b\\",
+            .{ id, payload },
+        );
+        defer testing.allocator.free(transmit);
+        const place = try std.fmt.allocPrint(
+            testing.allocator,
+            "\x1b_Ga=p,U=1,i={d},c=2,r=2,q=2\x1b\\",
+            .{id},
+        );
+        defer testing.allocator.free(place);
+
+        try term.feed(transmit);
+        try term.feed(place);
+        try term.feed("\x1b[1;1H");
+        try term.feed("\x1b[38;2;18;52;86m\u{10EEEE}\u{0305}\u{10EEEE}\x1b[39m\r\n");
+        try term.feed("\x1b[38;2;18;52;86m\u{10EEEE}\u{030D}\u{10EEEE}\x1b[39m");
+        _ = try updateAndCapture(&term, &snap);
+
+        var count: usize = 0;
+        var rows_seen: u32 = 0;
+        var cols_seen: u32 = 0;
+        for (snap.images.items) |img| {
+            if (img.image_id != id) continue;
+            count += 1;
+            rows_seen += img.rows;
+            cols_seen = @max(cols_seen, img.cols);
+            try testing.expectEqual(vt.ImageLayer.below_text, img.layer);
+            try testing.expect(img.pixel_width > 0 and img.pixel_height > 0);
+        }
+        try testing.expectEqual(@as(usize, 2), count);
+        try testing.expectEqual(@as(u32, 2), rows_seen);
+        try testing.expectEqual(@as(u32, 2), cols_seen);
+
+        var px = (try term.fetchImagePixels(testing.allocator, id, null)) orelse
+            return error.TestUnexpectedResult;
+        defer px.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 1), px.width);
+        try testing.expectEqual(@as(u32, 1), px.height);
+        try testing.expectEqualSlices(u8, &.{ 200, 100, 50, 255 }, px.pixels);
+    }
+}

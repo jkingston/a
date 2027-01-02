@@ -30,6 +30,7 @@
 //!
 //! [graphics]
 //! kitty_storage_limit_mb = 32         # decoded RGBA MiB; fits one 4K image
+//! kitty_file_media = true             # allow Kitty t=f local-path images
 //!
 //! [gamma]
 //! default = 6500.0                    # Kelvin, inside [min, max]
@@ -191,6 +192,11 @@ pub const GraphicsConfig = struct {
     /// decoded RGBA (4 bytes per pixel). 32 MiB fits one 4K frame (~31.6 MiB);
     /// memory is used only while images are loaded. 0 disables image storage.
     kitty_storage_limit_mb: u64 = 32,
+    /// Allow Kitty graphics file transmission (`t=f`): programs can ask the
+    /// terminal to load and display an image from a local path. Needed by
+    /// glow and similar image tools. Disable when untrusted remote/SSH
+    /// programs should not be able to make the terminal read local files.
+    kitty_file_media: bool = true,
 };
 
 pub const GammaConfig = struct {
@@ -535,6 +541,8 @@ fn applyGraphics(cfg: *Config, table: *const toml.Table) ParseError!void {
             const i = try expectInt(val);
             if (i < 0 or i > 1024) return error.InvalidGraphicsLimit;
             cfg.graphics.kitty_storage_limit_mb = @intCast(i);
+        } else if (std.mem.eql(u8, key, "kitty_file_media")) {
+            cfg.graphics.kitty_file_media = try expectBool(val);
         } else {
             return error.UnknownOption;
         }
@@ -908,6 +916,7 @@ pub const default_text =
     \\
     \\[graphics]
     \\kitty_storage_limit_mb = 32      # decoded RGBA MiB; fits one 4K image (0 disables)
+    \\kitty_file_media = true          # allow Kitty t=f local-path images
     \\
     \\[gamma]
     \\default = 6500.0                 # Kelvin, within [min, max]
@@ -991,6 +1000,7 @@ test "default_text parses to the built-in defaults" {
     try testing.expectEqual(GpuMode.auto, from_text.render.gpu);
     try testing.expectEqual(AlphaBlending.linear_corrected, from_text.render.alpha_blending);
     try testing.expectEqual(@as(u64, 32), from_text.graphics.kitty_storage_limit_mb);
+    try testing.expect(from_text.graphics.kitty_file_media);
     try testing.expectEqual(@as(f32, 6500.0), from_text.gamma.default);
     try testing.expectEqual(@as(f32, 2500.0), from_text.gamma.min);
     try testing.expectEqual(@as(f32, 10000.0), from_text.gamma.max);
@@ -1099,6 +1109,8 @@ test "validation rejects bad values" {
         .{ "[font]\nfamily = \"\"\n", error.InvalidFontFamily },
         .{ "[font]\nother = 1\n", error.UnknownOption },
         .{ "[theme]\ndark = \"../evil\"\n", error.InvalidThemeName },
+        .{ "[graphics]\nkitty_file_media = \"yes\"\n", error.InvalidOptionType },
+        .{ "[graphics]\nkitty_file_media = 1\n", error.InvalidOptionType },
         .{ "[scrollback]\nlimit = -1\n", error.InvalidScrollback },
         .{ "[scrollback]\nlimit = 2000000\n", error.InvalidScrollback },
         .{ "[gamma]\nmin = 500\n", error.InvalidGamma },
@@ -1168,6 +1180,16 @@ test "loadForConsole tolerates an unset HOME but reports parse errors" {
     try testing.expectError(error.HomeNotSet, load(io, testing.allocator, env.environ()));
 }
 
+test "graphics kitty_file_media override" {
+    var cfg = try Config.parse(testing.allocator,
+        \\[graphics]
+        \\kitty_file_media = false
+    );
+    defer cfg.deinit();
+    try testing.expect(!cfg.graphics.kitty_file_media);
+    try testing.expectEqual(@as(u64, 32), cfg.graphics.kitty_storage_limit_mb);
+}
+
 test "shipped distro config parses and validates" {
     const io = testing.io;
     const text = std.Io.Dir.cwd().readFileAlloc(io, "distro/packages/a/config.toml", testing.allocator, .limited(max_config_bytes)) catch |err| switch (err) {
@@ -1179,6 +1201,7 @@ test "shipped distro config parses and validates" {
     defer cfg.deinit();
     try cfg.validate();
     try testing.expectEqualStrings("", cfg.keyboard.layout);
+    try testing.expect(cfg.graphics.kitty_file_media);
 }
 
 test "load, seedDefault and reload roundtrip" {

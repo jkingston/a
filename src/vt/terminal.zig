@@ -103,6 +103,10 @@ pub const Options = struct {
     /// Kitty graphics image storage limit in bytes. `null` keeps the library
     /// default (10 MB); 0 disables the Kitty graphics protocol entirely.
     kitty_storage_limit: ?u64 = null,
+    /// Allow Kitty graphics file transmission (`t=f`), which lets programs
+    /// load an image from a local filesystem path. Off by default to match
+    /// libghostty-vt's direct-only default; hosts opt in explicitly.
+    kitty_file_media: bool = false,
     /// Host default colours (OSC 10/11/12 may still override them per
     /// program). `null` leaves the library default unset/black/white.
     foreground: ?Rgb = null,
@@ -468,6 +472,10 @@ pub const Terminal = struct {
         if (options.kitty_storage_limit) |limit| {
             var v = limit;
             try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, @ptrCast(&v));
+        }
+        if (options.kitty_file_media) {
+            var enabled = true;
+            try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_MEDIUM_FILE, @ptrCast(&enabled));
         }
         var scrollback = options.scrollback_limit;
         try impl.setOpt(c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, @ptrCast(&scrollback));

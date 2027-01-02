@@ -191,6 +191,7 @@ pub fn terminalOptions(
         .cell_height_px = cell_h_px,
         .scrollback_limit = cfg.scrollback.limit,
         .kitty_storage_limit = kitty_limit,
+        .kitty_file_media = cfg.graphics.kitty_file_media,
         .foreground = toVtRgb(th.foreground),
         .background = toVtRgb(th.background),
         .cursor = toVtRgb(th.cursor),
