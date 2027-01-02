@@ -269,6 +269,7 @@ pub const UdevHotplug = struct {
 /// `Context.udevHandle()`.
 pub const UdevMonitor = struct {
     monitor: *c.udev_monitor,
+    owned_udev: ?*c.udev = null,
 
     pub const Error = error{ MonitorCreateFailed, MonitorFilterFailed, MonitorEnableFailed };
 
@@ -279,14 +280,33 @@ pub const UdevMonitor = struct {
         return .{ .monitor = mon };
     }
 
+    /// Create a monitor with its own udev context (for hotplug watching when
+    /// libinput is unavailable or has been paused).
+    pub fn initOwned() Error!UdevMonitor {
+        const udev = c.udev_new() orelse return error.MonitorCreateFailed;
+        errdefer _ = c.udev_unref(udev);
+        var mon = try init(udev);
+        mon.owned_udev = udev;
+        return mon;
+    }
+
     pub fn deinit(self: *UdevMonitor) void {
         _ = c.udev_monitor_unref(self.monitor);
+        if (self.owned_udev) |udev| _ = c.udev_unref(udev);
         self.* = undefined;
     }
 
     /// Restrict the monitor to the "input" subsystem and start receiving.
     pub fn watchInput(self: *UdevMonitor) Error!void {
         if (c.udev_monitor_filter_add_match_subsystem_devtype(self.monitor, "input", null) < 0)
+            return error.MonitorFilterFailed;
+        if (c.udev_monitor_enable_receiving(self.monitor) < 0)
+            return error.MonitorEnableFailed;
+    }
+
+    /// Watch DRM/KMS connector/device hotplug events.
+    pub fn watchDrm(self: *UdevMonitor) Error!void {
+        if (c.udev_monitor_filter_add_match_subsystem_devtype(self.monitor, "drm", null) < 0)
             return error.MonitorFilterFailed;
         if (c.udev_monitor_enable_receiving(self.monitor) < 0)
             return error.MonitorEnableFailed;

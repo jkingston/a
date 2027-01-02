@@ -769,6 +769,24 @@ const DrmApp = struct {
     /// the CPU presenter so a scanout/modifier problem cannot leave the screen
     /// black indefinitely.
     gpu_present_failures: u32 = 0,
+    /// Hardware cursor was rejected by the driver; keep using the software
+    /// pointer until the next seat enable.
+    hw_cursor_disabled: bool = false,
+
+    /// Udev DRM/KMS hotplug monitor and debounced output recheck deadline.
+    drm_monitor: ?li.UdevMonitor = null,
+    output_recheck_ms: u64 = 0,
+
+    // --- frame damage tracking (FB_DAMAGE_CLIPS) ---
+    damage_valid: bool = false,
+    damage_rect: output.DamageRect = undefined,
+    prev_cells: std.ArrayListUnmanaged(grid.Cell) = .empty,
+    prev_selected: std.ArrayListUnmanaged(bool) = .empty,
+    prev_overlay_hash: std.ArrayListUnmanaged(u64) = .empty,
+    prev_cols: u16 = 0,
+    prev_rows: u16 = 0,
+    prev_reverse_video: bool = false,
+    prev_cursor: ?grid.Cursor = null,
     held_dirty: bool = false,
     blink_on: bool = true,
     blink_next_ms: u64 = 0,
@@ -882,6 +900,19 @@ const DrmApp = struct {
         };
         errdefer if (input_ctx) |*ctx| ctx.deinit();
 
+        var drm_monitor: ?li.UdevMonitor = li.UdevMonitor.initOwned() catch |err| blk: {
+            log("DRM hotplug monitor unavailable ({s})", .{@errorName(err)});
+            break :blk null;
+        };
+        if (drm_monitor) |*mon| {
+            mon.watchDrm() catch |err| {
+                log("DRM hotplug monitor filter failed ({s})", .{@errorName(err)});
+                mon.deinit();
+                drm_monitor = null;
+            };
+        }
+        errdefer if (drm_monitor) |*mon| mon.deinit();
+
         var pointer = input_pointer.Pointer.init(.{
             .width = 1,
             .height = 1,
@@ -945,6 +976,7 @@ const DrmApp = struct {
             .image_list = image_list,
             .presenter = .{ .allocator = gpa },
             .input_ctx = input_ctx,
+            .drm_monitor = drm_monitor,
             .kbd = kbd,
             .greeter_mode = greeter_mode,
             .session_mode = session_mode,
@@ -996,6 +1028,10 @@ const DrmApp = struct {
             self.pam_pipe_fd = -1;
         }
         self.logind.deinit();
+        if (self.drm_monitor) |*mon| {
+            mon.deinit();
+            self.drm_monitor = null;
+        }
         if (self.session_ready) {
             self.teardownSession();
             self.session.deinit();
@@ -1025,6 +1061,9 @@ const DrmApp = struct {
         self.image_cache.deinit(self.gpa);
         self.cpu_image_cache.deinit(self.gpa);
         self.cpu_image_refs.deinit(self.gpa);
+        self.prev_cells.deinit(self.gpa);
+        self.prev_selected.deinit(self.gpa);
+        self.prev_overlay_hash.deinit(self.gpa);
         if (self.cpu_frame_ready) {
             self.cpu_frame.deinit(self.gpa);
             self.cpu_frame_ready = false;
@@ -1092,6 +1131,8 @@ const DrmApp = struct {
     fn teardownSession(self: *DrmApp) void {
         self.active = false;
         self.gpu_present_failures = 0;
+        self.hw_cursor_disabled = false;
+        self.damage_valid = false;
         if (self.input_ctx) |*ctx| {
             ctx.pause();
             // Key releases that happen while the VT is away are not
@@ -1159,6 +1200,8 @@ const DrmApp = struct {
         self.blink_on = true;
         self.blink_next_ms = nowMs() + blink_period_ms;
         self.syncPointerMode();
+        self.hw_cursor_disabled = false;
+        self.damage_valid = false;
         if (self.input_ctx) |*ctx| {
             ctx.unpause() catch |err| log("libinput unpause failed: {s}", .{@errorName(err)});
             // libinput_resume() queues device-added events internally; pump
@@ -1315,9 +1358,21 @@ const DrmApp = struct {
             g.deinit();
             self.gpu = null;
         }
+        if (self.presenter.hasPending()) {
+            if (self.out.flipPending()) self.out.waitFlip(100) catch {};
+            if (self.out.flipPending()) {
+                self.out.cancelFlip();
+                self.presenter.abortPending(&self.out);
+            } else {
+                self.presenter.completeFlip(&self.out);
+            }
+        } else if (self.out.flipPending()) {
+            self.out.cancelFlip();
+        }
         self.presenter.deinit();
         self.gpu_active = false;
         self.gpu_present_failures = 0;
+        self.damage_valid = false;
         self.out.ensureDumbBuffers() catch |err| {
             log("CPU fallback dumb buffers unavailable: {s}", .{@errorName(err)});
         };
@@ -1338,6 +1393,7 @@ const DrmApp = struct {
         const rows: u16 = @intFromFloat(std.math.clamp(@floor(@as(f32, @floatFromInt(self.output_h)) / ch), 1.0, 1000.0));
 
         if (cols != self.cols or rows != self.rows or cw_px != self.cell_w_px or ch_px != self.cell_h_px) {
+            self.damage_valid = false;
             self.term.resize(cols, rows, cw_px, ch_px) catch |err| {
                 log("terminal resize failed: {s}", .{@errorName(err)});
                 return err;
@@ -1371,6 +1427,7 @@ const DrmApp = struct {
     // -----------------------------------------------------------------------
 
     fn applyThemeState(self: *DrmApp) !void {
+        self.damage_valid = false;
         self.rtheme = app_mod.renderTheme(&self.core_theme);
         self.vt_palette = app_mod.vtPalette(&self.core_theme);
         try app_mod.applyTerminalTheme(&self.term, &self.core_theme, &self.vt_palette, self.appearance);
@@ -1379,6 +1436,7 @@ const DrmApp = struct {
     }
 
     fn reloadFont(self: *DrmApp) !void {
+        self.damage_valid = false;
         var new_font = try app_mod.loadConfiguredFont(self.gpa, self.cli, &self.cfg, self.font_size_override, self.output_ppi);
         errdefer new_font.deinit();
         self.font.deinit();
@@ -1525,14 +1583,23 @@ const DrmApp = struct {
             if (self.seat_retry_ms <= now) return now;
             next = earlierDeadline(next, self.seat_retry_ms);
         }
+        if (self.output_recheck_ms != 0) {
+            if (self.output_recheck_ms <= now) return now;
+            next = earlierDeadline(next, self.output_recheck_ms);
+        }
         if (self.pty_eof and !self.child_exited) next = earlierDeadline(next, now +| 50);
         if (self.repeat_key) |r| next = earlierDeadline(next, r.next_ms);
+        if (self.out_ready and self.out.flipPending()) {
+            if (self.out.flipDeadlineMs()) |deadline| next = earlierDeadline(next, deadline);
+        }
         if (self.dirty and self.active and !self.dpms_off and !self.sleeping) {
             // A frame queued by startup, PTY output, input or a VT switch must
-            // be drawn before sleeping; otherwise the initial login screen (or
-            // the last key echo) could stay unpainted until the next event.
-            if (self.render_retry_ms <= now) return now;
-            next = earlierDeadline(next, self.render_retry_ms);
+            // be drawn before sleeping (unless a page flip is still in flight;
+            // that flip's event/timeout will wake us).
+            if (!self.out_ready or !self.out.flipPending()) {
+                if (self.render_retry_ms <= now) return now;
+                next = earlierDeadline(next, self.render_retry_ms);
+            }
         }
         if (self.active and self.pointer.autoScroll() != null and self.autoscroll_next_ms != 0) {
             next = earlierDeadline(next, self.autoscroll_next_ms);
@@ -1557,6 +1624,203 @@ const DrmApp = struct {
             next = earlierDeadline(next, self.inhibit_retry_ms);
         }
         return next;
+    }
+
+    fn hardwareCursorEnabled(self: *const DrmApp) bool {
+        return self.out_ready and !self.hw_cursor_disabled and self.out.hasHardwareCursor();
+    }
+
+    fn syncHardwareCursor(self: *DrmApp) void {
+        if (!self.active or !self.out_ready or self.hw_cursor_disabled) return;
+        if (!self.out.hasHardwareCursor()) return;
+        const show = !self.locked and !self.dpms_off and !self.sleeping and self.pointer.cursor.visible;
+        if (!self.out.setCursor(self.pointer.position.x, self.pointer.position.y, show) or
+            !self.out.hasHardwareCursor())
+        {
+            self.hw_cursor_disabled = true;
+            self.dirty = true;
+            log("hardware cursor unavailable; using software pointer", .{});
+        }
+    }
+
+    fn cursorEqual(a: ?grid.Cursor, b: ?grid.Cursor) bool {
+        const ca = a orelse return b == null;
+        const cb = b orelse return false;
+        return ca.row == cb.row and ca.col == cb.col and ca.style == cb.style and
+            ca.visible == cb.visible and std.meta.eql(ca.color, cb.color);
+    }
+
+    fn overlayHash(overlay: ?[]const ?[]const u8, idx: usize) u64 {
+        const list = overlay orelse return 0;
+        if (idx >= list.len) return 0;
+        const text = list[idx] orelse return 0;
+        var h: u64 = 0xcbf29ce484222325;
+        for (text) |byte| {
+            h ^= byte;
+            h *%= 0x100000001b3;
+        }
+        return if (h == 0) 1 else h;
+    }
+
+    fn fullDamage(self: *DrmApp) ?[]const output.DamageRect {
+        if (!self.out_ready or !self.out.hasDamageClips()) return null;
+        self.damage_rect = .{
+            .x1 = 0,
+            .y1 = 0,
+            .x2 = @intCast(self.output_w),
+            .y2 = @intCast(self.output_h),
+        };
+        return @as([*]const output.DamageRect, @ptrCast(&self.damage_rect))[0..1];
+    }
+
+    /// Compare the new frame with the last presented frame and return a
+    /// one-rect damage list for FB_DAMAGE_CLIPS. Conservative: full-screen
+    /// when the previous frame is unavailable, layout/theme/font changed, or
+    /// the software pointer is visible. Also records the new frame state.
+    fn computeDamage(
+        self: *DrmApp,
+        view: *const grid.Snapshot,
+        cursor: ?grid.Cursor,
+        software_pointer: bool,
+    ) ?[]const output.DamageRect {
+        if (!self.out_ready or !self.out.hasDamageClips()) return null;
+        const cols = view.cols;
+        const rows = view.rows;
+        const total: usize = @as(usize, cols) * @as(usize, rows);
+        if (cols == 0 or rows == 0 or view.cells.len < total) return self.fullDamage();
+
+        const full = !self.damage_valid or software_pointer or
+            self.prev_cols != cols or self.prev_rows != rows or
+            self.prev_reverse_video != view.reverse_video or
+            !cursorEqual(self.prev_cursor, cursor);
+        var min_c: u32 = cols;
+        var min_r: u32 = rows;
+        var max_c: u32 = 0;
+        var max_r: u32 = 0;
+        var marked = false;
+
+        const markCell = struct {
+            fn f(mc: *u32, mr: *u32, xc: *u32, xr: *u32, marked_: *bool, col: u32, row: u32) void {
+                marked_.* = true;
+                mc.* = @min(mc.*, col);
+                mr.* = @min(mr.*, row);
+                xc.* = @max(xc.*, col + 1);
+                xr.* = @max(xr.*, row + 1);
+            }
+        }.f;
+
+        if (!full) {
+            const prev_cells = self.prev_cells.items;
+            const prev_sel = self.prev_selected.items;
+            const prev_hashes = self.prev_overlay_hash.items;
+            for (0..rows) |y| {
+                for (0..cols) |x| {
+                    const idx = y * @as(usize, cols) + x;
+                    const cur = view.cells[idx];
+                    const cur_sel = if (view.selected) |sel| (idx < sel.len and sel[idx]) else false;
+                    const cur_hash = overlayHash(view.graphemes, idx);
+                    const changed = !std.meta.eql(cur, prev_cells[idx]) or
+                        cur_sel != (idx < prev_sel.len and prev_sel[idx]) or
+                        cur_hash != (if (idx < prev_hashes.len) prev_hashes[idx] else 0);
+                    if (changed) markCell(&min_c, &min_r, &max_c, &max_r, &marked, @intCast(x), @intCast(y));
+                }
+            }
+            if (cursor) |cur| {
+                if (cur.row < rows and cur.col < cols) {
+                    markCell(&min_c, &min_r, &max_c, &max_r, &marked, cur.col, cur.row);
+                }
+            }
+            if (self.prev_cursor) |old| {
+                if (old.row < rows and old.col < cols) {
+                    markCell(&min_c, &min_r, &max_c, &max_r, &marked, old.col, old.row);
+                }
+            }
+        }
+
+        // Snapshot the newly rendered frame for the next comparison.
+        const alloc = self.gpa;
+        self.prev_cells.resize(alloc, total) catch {
+            self.damage_valid = false;
+            return self.fullDamage();
+        };
+        self.prev_selected.resize(alloc, total) catch {
+            self.damage_valid = false;
+            return self.fullDamage();
+        };
+        self.prev_overlay_hash.resize(alloc, total) catch {
+            self.damage_valid = false;
+            return self.fullDamage();
+        };
+        @memcpy(self.prev_cells.items, view.cells[0..total]);
+        for (0..total) |i| {
+            self.prev_selected.items[i] = if (view.selected) |sel| (i < sel.len and sel[i]) else false;
+            self.prev_overlay_hash.items[i] = overlayHash(view.graphemes, i);
+        }
+        self.prev_cols = @intCast(cols);
+        self.prev_rows = @intCast(rows);
+        self.prev_reverse_video = view.reverse_video;
+        self.prev_cursor = cursor;
+        self.damage_valid = true;
+
+        if (full or !marked) return self.fullDamage();
+
+        const cw: u64 = self.cell_w_px;
+        const ch: u64 = self.cell_h_px;
+        const x1: u64 = @min(@as(u64, self.output_w), @as(u64, min_c) * cw);
+        const y1: u64 = @min(@as(u64, self.output_h), @as(u64, min_r) * ch);
+        const x2: u64 = @min(@as(u64, self.output_w), @as(u64, max_c) * cw);
+        const y2: u64 = @min(@as(u64, self.output_h), @as(u64, max_r) * ch);
+        if (x2 <= x1 or y2 <= y1) return self.fullDamage();
+        self.damage_rect = .{
+            .x1 = @intCast(x1),
+            .y1 = @intCast(y1),
+            .x2 = @intCast(x2),
+            .y2 = @intCast(y2),
+        };
+        return @as([*]const output.DamageRect, @ptrCast(&self.damage_rect))[0..1];
+    }
+
+    fn handleFlipComplete(self: *DrmApp) void {
+        const had_gpu = self.presenter.hasPending();
+        if (had_gpu) self.presenter.completeFlip(&self.out);
+        if (had_gpu and self.out.fb_count > 0) self.out.releaseDumbBuffers();
+        self.notifyReady();
+    }
+
+    fn handleFlipTimeout(self: *DrmApp) void {
+        log("DRM page flip timed out", .{});
+        const had_gpu = self.presenter.hasPending();
+        self.out.cancelFlip();
+        if (had_gpu) self.presenter.abortPending(&self.out);
+        if (had_gpu) {
+            self.gpu_present_failures += 1;
+            if (self.gpu_present_failures >= 2) {
+                log("GPU present failed repeatedly (FlipTimeout); switching to CPU renderer", .{});
+                self.fallbackToCpu();
+            } else {
+                self.renderFailed("present failed", error.FlipTimeout);
+            }
+        } else {
+            self.renderFailed("present failed", error.FlipTimeout);
+        }
+    }
+
+    fn handleFlipError(self: *DrmApp, err: anyerror) void {
+        const had_gpu = self.presenter.hasPending();
+        if (had_gpu) {
+            self.out.cancelFlip();
+            self.presenter.abortPending(&self.out);
+            self.gpu_present_failures += 1;
+            if (self.gpu_present_failures >= 2) {
+                log("GPU present failed repeatedly ({s}); switching to CPU renderer", .{@errorName(err)});
+                self.fallbackToCpu();
+            } else {
+                self.renderFailed("present failed", err);
+            }
+        } else {
+            self.out.cancelFlip();
+            self.renderFailed("present failed", err);
+        }
     }
 
     fn pollTimeoutMs(self: *DrmApp, now: u64) i32 {
@@ -1587,6 +1851,8 @@ const DrmApp = struct {
             var ctl_idx: ?usize = null;
             var logind_idx: ?usize = null;
             var pam_idx: ?usize = null;
+            var drm_idx: ?usize = null;
+            var hotplug_idx: ?usize = null;
 
             if (!self.pty_eof) {
                 pty_idx = n;
@@ -1624,6 +1890,19 @@ const DrmApp = struct {
                 pam_idx = n;
                 fds[n] = .{ .fd = self.pam_pipe_fd, .events = posix.POLL.IN, .revents = 0 };
                 n += 1;
+            }
+            if (self.out_ready and self.out.flipPending()) {
+                drm_idx = n;
+                fds[n] = .{ .fd = self.out.fd, .events = posix.POLL.IN, .revents = 0 };
+                n += 1;
+            }
+            if (self.drm_monitor) |*mon| {
+                const hfd = mon.fd();
+                if (hfd >= 0) {
+                    hotplug_idx = n;
+                    fds[n] = .{ .fd = hfd, .events = posix.POLL.IN, .revents = 0 };
+                    n += 1;
+                }
             }
 
             const timeout_ms = self.pollTimeoutMs(nowMs());
@@ -1685,13 +1964,28 @@ const DrmApp = struct {
                 if (input_idx) |i| {
                     if (fds[i].revents != 0) self.pumpInput(now);
                 }
+                if (drm_idx) |i| {
+                    if (fds[i].revents != 0) {
+                        const done = self.out.drainFlipEvents() catch |err| blk: {
+                            self.handleFlipError(err);
+                            break :blk false;
+                        };
+                        if (done) self.handleFlipComplete();
+                    }
+                }
+                if (hotplug_idx) |i| {
+                    if (fds[i].revents != 0) self.handleHotplugEvents(now);
+                }
             }
             self.processVtPending();
 
             self.runTimers(nowMs());
+            self.syncHardwareCursor();
             self.flushLockedHint();
 
-            if (self.active and !self.dpms_off and !self.sleeping and self.dirty and nowMs() >= self.render_retry_ms) {
+            if (self.active and !self.dpms_off and !self.sleeping and self.dirty and
+                !(self.out_ready and self.out.flipPending()) and nowMs() >= self.render_retry_ms)
+            {
                 self.renderFrame() catch |err| self.renderFailed("render failed", err);
             }
         }
@@ -1706,7 +2000,73 @@ const DrmApp = struct {
         }
     }
 
+    fn handleHotplugEvents(self: *DrmApp, now: u64) void {
+        const mon = if (self.drm_monitor) |*m| m else return;
+        var relevant = false;
+        while (mon.next()) |ev| {
+            if (std.mem.eql(u8, ev.subsystem(), "drm")) {
+                relevant = true;
+                log("udev drm hotplug: {s} {s}", .{ @tagName(ev.action), ev.sysname() });
+            }
+        }
+        if (relevant) self.output_recheck_ms = now + 400;
+    }
+
+    fn modeSame(a: *const device_mod.Mode, b: *const device_mod.Mode) bool {
+        return a.hdisplay == b.hdisplay and a.vdisplay == b.vdisplay and
+            a.clock == b.clock and a.vrefresh == b.vrefresh and
+            a.htotal == b.htotal and a.vtotal == b.vtotal and a.flags == b.flags;
+    }
+
+    /// Re-probe the current DRM device after a hotplug event. Reconfigures the
+    /// output (and terminal geometry) only when connector/mode/crtc changed;
+    /// tears down the output when nothing is connected and waits for the next
+    /// hotplug event.
+    fn reconfigureOutput(self: *DrmApp) void {
+        if (!self.session_ready or !self.session.isActive()) return;
+        if (!self.out_ready) {
+            if (!self.active) self.enableSession();
+            return;
+        }
+        const fd = self.device.fd;
+        if (fd < 0) return;
+        const cur = self.out.target;
+        const desired = device_mod.selectTarget(fd, .{ .connector_id = cur.connector_id }) catch blk: {
+            break :blk device_mod.selectTarget(fd, .{}) catch |err| {
+                log("DRM hotplug: no usable output ({s}); releasing output", .{@errorName(err)});
+                self.disableSession();
+                return;
+            };
+        };
+        if (desired.connector_id == cur.connector_id and
+            desired.crtc_id == cur.crtc_id and
+            desired.plane_id == cur.plane_id and
+            modeSame(&desired.mode, &self.out.mode))
+        {
+            return;
+        }
+        log("DRM hotplug: reconfiguring output {s}-{d} {d}x{d} -> {s}-{d} {d}x{d}", .{
+            cur.connectorTypeLabel(),
+            cur.connector_type_id,
+            self.out.width,
+            self.out.height,
+            desired.connectorTypeLabel(),
+            desired.connector_type_id,
+            desired.mode.hdisplay,
+            desired.mode.vdisplay,
+        });
+        self.teardownSession();
+        self.enableSession();
+    }
+
     fn runTimers(self: *DrmApp, now: u64) void {
+        if (self.out_ready and self.out.flipPending() and self.out.flipTimedOut()) {
+            self.handleFlipTimeout();
+        }
+        if (self.output_recheck_ms != 0 and now >= self.output_recheck_ms) {
+            self.output_recheck_ms = 0;
+            self.reconfigureOutput();
+        }
         // Retry a failed seat enable (transient DRM master or device race).
         if (!self.active and self.seat_retry_ms != 0 and now >= self.seat_retry_ms and self.session.isActive()) {
             self.enableSession();
@@ -1781,11 +2141,13 @@ const DrmApp = struct {
         }
 
         // Pointer cursor hide-while-typing timer.
-        if (self.pointer.tick(now)) self.dirty = true;
+        var cursor_changed = false;
+        if (self.pointer.tick(now)) cursor_changed = true;
         if (self.shown_pointer_cursor != self.pointer.cursor.visible) {
             self.shown_pointer_cursor = self.pointer.cursor.visible;
-            self.dirty = true;
+            cursor_changed = true;
         }
+        if (cursor_changed and !self.hardwareCursorEnabled()) self.dirty = true;
 
         // Selection auto-scroll while dragging near the viewport edge.
         if (self.active and self.pointer.autoScroll() != null) {
@@ -2079,6 +2441,7 @@ const DrmApp = struct {
             self.dirty = false;
             return;
         }
+        if (self.out_ready and self.out.flipPending()) return;
         _ = self.term.updateRenderState() catch |err| {
             self.renderFailed("updateRenderState failed", err);
             return;
@@ -2112,6 +2475,10 @@ const DrmApp = struct {
         };
         self.stats.frames += 1;
 
+        const hw_cursor = self.hardwareCursorEnabled();
+        const software_pointer = !self.locked and self.pointer.cursor.visible and !hw_cursor;
+        const damage = self.computeDamage(view_snapshot, opts.cursor, software_pointer);
+
         if (self.gpu_active) {
             if (self.gpu) |*gpu| {
                 render_list_mod.build(&self.render_list, view_snapshot, &self.font, &self.atlas, opts) catch |err| {
@@ -2120,7 +2487,7 @@ const DrmApp = struct {
                     self.renderFailed("render list build failed", err);
                     return;
                 };
-                if (!self.locked and self.pointer.cursor.visible) appendPointerQuads(&self.render_list, self.pointer.position);
+                if (software_pointer) appendPointerQuads(&self.render_list, self.pointer.position);
 
                 if (self.locked) {
                     self.image_list.clear();
@@ -2149,7 +2516,7 @@ const DrmApp = struct {
                     return;
                 };
                 self.stats.last_frame = gpu.stats;
-                self.presenter.present(&self.out) catch |err| {
+                self.presenter.presentStart(&self.out, damage) catch |err| {
                     self.gpu_present_failures += 1;
                     if (self.gpu_present_failures >= 2) {
                         log("GPU present failed repeatedly ({s}); switching to CPU renderer", .{@errorName(err)});
@@ -2161,14 +2528,13 @@ const DrmApp = struct {
                 };
                 self.gpu_present_failures = 0;
                 self.stats.gpu_frames += 1;
-                if (self.out.fb_count > 0) self.out.releaseDumbBuffers();
                 if (!self.malloc_trimmed) {
                     _ = malloc_trim(0);
                     self.malloc_trimmed = true;
                 }
-                self.notifyReady();
                 self.dirty = false;
                 self.render_retry_ms = 0;
+                if (!self.out.flipPending()) self.handleFlipComplete();
                 return;
             }
         }
@@ -2203,8 +2569,8 @@ const DrmApp = struct {
             self.renderFailed("CPU render failed", err);
             return;
         };
-        if (!self.locked and self.pointer.cursor.visible) drawPointerCpu(frame, self.pointer.position);
-        self.out.presentPixels(frame.pixels, frame.stride) catch |err| {
+        if (software_pointer) drawPointerCpu(frame, self.pointer.position);
+        self.out.presentPixelsStart(frame.pixels, frame.stride, damage) catch |err| {
             self.renderFailed("presentPixels failed", err);
             return;
         };
@@ -2213,9 +2579,9 @@ const DrmApp = struct {
             _ = malloc_trim(0);
             self.malloc_trimmed = true;
         }
-        self.notifyReady();
         self.dirty = false;
         self.render_retry_ms = 0;
+        if (!self.out.flipPending()) self.handleFlipComplete();
     }
 
     fn notifyReady(self: *DrmApp) void {
@@ -2723,7 +3089,7 @@ const DrmApp = struct {
             .motion => |m| {
                 const act = self.pointer.moveBy(@floatCast(m.dx), @floatCast(m.dy), self.pointer_mods, now_ms);
                 self.handlePointerAction(act);
-                self.dirty = true;
+                if (!self.hardwareCursorEnabled() or act != .none) self.dirty = true;
             },
             .motion_absolute => |m| {
                 if (self.output_w == 0 or self.output_h == 0) return;
@@ -2731,7 +3097,7 @@ const DrmApp = struct {
                 const max_y: f64 = @floatFromInt(self.output_h - 1);
                 const act = self.pointer.moveTo(@floatCast(m.x * max_x), @floatCast(m.y * max_y), self.pointer_mods, now_ms);
                 self.handlePointerAction(act);
-                self.dirty = true;
+                if (!self.hardwareCursorEnabled() or act != .none) self.dirty = true;
             },
             .button => |b| {
                 if (b.button) |btn| {

@@ -15,6 +15,7 @@ const std = @import("std");
 const c = @import("c");
 
 pub const xrgb8888: u32 = 0x34325258; // DRM_FORMAT_XRGB8888 ('XR24')
+pub const argb8888: u32 = 0x34325241; // DRM_FORMAT_ARGB8888 ('AR24')
 
 /// Minimal line-oriented sink that writes through libc `write(2)` (avoids
 /// std.fs/std.Io churn between Zig dev snapshots).
@@ -366,6 +367,15 @@ pub fn planeSupportsFormat(plane: *const c.drmModePlane, format: u32) bool {
 /// `want_format`. Requires DRM_CLIENT_CAP_UNIVERSAL_PLANES; returns null when
 /// no matching primary plane is reported.
 pub fn findPrimaryPlane(fd: c_int, crtc_index: usize, want_format: u32) ?u32 {
+    return findPlaneForCrtc(fd, crtc_index, .primary, want_format);
+}
+
+/// Find a cursor plane for CRTC index `crtc_index` supporting ARGB8888.
+pub fn findCursorPlane(fd: c_int, crtc_index: usize) ?u32 {
+    return findPlaneForCrtc(fd, crtc_index, .cursor, argb8888);
+}
+
+fn findPlaneForCrtc(fd: c_int, crtc_index: usize, want_kind: PlaneKind, want_format: u32) ?u32 {
     if (crtc_index >= 32) return null;
     const raw = c.drmModeGetPlaneResources(fd);
     const pres = opt(c.drmModePlaneRes, raw) orelse return null;
@@ -378,7 +388,7 @@ pub fn findPrimaryPlane(fd: c_int, crtc_index: usize, want_format: u32) ?u32 {
         defer c.drmModeFreePlane(plane);
         if ((plane.possible_crtcs & bit) == 0) continue;
         if (!planeSupportsFormat(plane, want_format)) continue;
-        if (planeKindFromProp(fd, pid) == .primary) return pid;
+        if (planeKindFromProp(fd, pid) == want_kind) return pid;
     }
     return null;
 }
@@ -416,6 +426,8 @@ pub const Target = struct {
     encoder_id: u32 = 0,
     /// Primary plane for this CRTC supporting XRGB8888; 0 if not found.
     plane_id: u32 = 0,
+    /// Cursor plane for this CRTC supporting ARGB8888; 0 if not found.
+    cursor_plane_id: u32 = 0,
     mode: Mode,
     /// Connector physical dimensions from EDID (0 when unavailable).
     mm_width: u32 = 0,
@@ -527,6 +539,7 @@ pub fn selectTarget(fd: c_int, opts: SelectOptions) !Target {
     const cidx = crtc_index.?;
     const crtc_id = crtc_ids[cidx];
     const plane_id = findPrimaryPlane(fd, cidx, xrgb8888) orelse 0;
+    const cursor_plane_id = findCursorPlane(fd, cidx) orelse 0;
     const gamma = try queryCrtcGamma(fd, crtc_id);
 
     return .{
@@ -537,6 +550,7 @@ pub fn selectTarget(fd: c_int, opts: SelectOptions) !Target {
         .crtc_index = cidx,
         .encoder_id = encoder_id,
         .plane_id = plane_id,
+        .cursor_plane_id = cursor_plane_id,
         .mode = mode,
         .mm_width = conn.mmWidth,
         .mm_height = conn.mmHeight,

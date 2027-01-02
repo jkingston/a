@@ -6,13 +6,19 @@
 //! * Falls back to legacy drmModeSetCrtc + drmModePageFlip when atomic is not
 //!   available or the atomic modeset is rejected.
 //! * Two XRGB8888 dumb buffers (drm_mode_create_dumb + mmap + drmModeAddFB)
-//!   are flipped with a page-flip event; `waitFlip` polls the DRM fd, reads
-//!   drm_event records and waits for DRM_EVENT_FLIP_COMPLETE.
+//!   are flipped with a page-flip event. `startFlip` submits asynchronously;
+//!   the app polls the DRM fd and calls `drainFlipEvents` (or uses the sync
+//!   `waitFlip`/`flipToFb` wrappers).
 //! * `deinit` restores the original CRTC state (or disables the CRTC if it was
 //!   off), destroys framebuffers/dumb buffers and the mode property blob.
 //! * The DRM fd is borrowed from the caller (usually session.DeviceHandle.fd);
 //!   `deinit` never closes it.
-//! * GBM/EGL buffers are presented through the same plane via `flipToFb`.
+//! * GBM/EGL buffers are presented through the same plane via `startFlip` /
+//!   `flipToFb`.
+//! * A legacy KMS cursor buffer (32x32 ARGB) is allocated when possible for
+//!   hardware cursor presentation; failure leaves the software cursor path.
+//! * Atomic modesets clear stale cursor/overlay planes before taking over, and
+//!   page flips can carry `FB_DAMAGE_CLIPS` rectangles.
 
 const std = @import("std");
 const c = @import("c");
@@ -48,6 +54,20 @@ pub const FrameBuffer = struct {
     height: u32 = 0,
 };
 
+/// Same layout as DRM `struct drm_mode_rect`: x1/y1 inclusive, x2/y2
+/// exclusive. Used for the primary plane `FB_DAMAGE_CLIPS` blob.
+pub const DamageRect = c.struct_drm_mode_rect;
+
+const CursorBuffer = struct {
+    handle: u32 = 0,
+    fb_id: u32 = 0,
+    pitch: u32 = 0,
+    size: u64 = 0,
+    map: ?[*]u8 = null,
+    width: u32 = 32,
+    height: u32 = 32,
+};
+
 const SavedCrtc = struct {
     fb_id: u32 = 0,
     x: u32 = 0,
@@ -69,6 +89,8 @@ const PlaneProps = struct {
     crtc_y: u32 = 0,
     crtc_w: u32 = 0,
     crtc_h: u32 = 0,
+    /// Optional FB_DAMAGE_CLIPS property (0 when unsupported).
+    damage_clips: u32 = 0,
 
     fn allPresent(self: PlaneProps) bool {
         const fields = [_]u32{
@@ -98,6 +120,8 @@ pub const Output = struct {
     conn_crtc_id_prop: u32 = 0,
     connector_dpms_prop: u32 = 0,
     plane_props: PlaneProps = .{},
+    cursor_plane_id: u32 = 0,
+    cursor_props: PlaneProps = .{},
     mode_blob_id: u32 = 0,
 
     gamma_caps: device.CrtcGamma = .{},
@@ -108,8 +132,15 @@ pub const Output = struct {
     modeset_done: bool = false,
     active: bool = false,
     flip_pending: bool = false,
+    flip_started_ms: i64 = 0,
     flip_timeout_ms: i32 = 1000,
     saved: SavedCrtc = .{},
+
+    cursor: CursorBuffer = .{},
+    cursor_loaded: bool = false,
+    cursor_failed: bool = false,
+    cursor_last_x: i32 = 0,
+    cursor_last_y: i32 = 0,
 
     pub fn init(self: *Output, allocator: std.mem.Allocator, fd: c_int, config: Config) !void {
         self.* = .{
@@ -165,9 +196,17 @@ pub const Output = struct {
                 .crtc_y = optPropId(fd, pid, obj_plane, "CRTC_Y"),
                 .crtc_w = optPropId(fd, pid, obj_plane, "CRTC_W"),
                 .crtc_h = optPropId(fd, pid, obj_plane, "CRTC_H"),
+                .damage_clips = optPropId(fd, pid, obj_plane, "FB_DAMAGE_CLIPS"),
             };
             self.plane_props = p;
             if (self.conn_crtc_id_prop == 0 or !p.allPresent()) atomic_ok = false;
+            if (atomic_ok and self.target.cursor_plane_id != 0) {
+                const cp = planePropsFor(fd, self.target.cursor_plane_id);
+                if (cp.allPresent()) {
+                    self.cursor_plane_id = self.target.cursor_plane_id;
+                    self.cursor_props = cp;
+                }
+            }
         }
         self.backend = if (atomic_ok) .atomic else .legacy;
 
@@ -205,11 +244,16 @@ pub const Output = struct {
 
         self.modeset_done = true;
         self.active = true;
+        self.createCursor();
     }
 
     /// Restore the CRTC and release framebuffers/dumb buffers/mode blob.
     /// Idempotent; never closes `fd`.
     pub fn deinit(self: *Output) void {
+        if (self.fd >= 0) {
+            _ = self.setCursor(0, 0, false);
+            self.destroyCursor();
+        }
         if (self.fd >= 0 and self.modeset_done) self.restore();
         if (self.fd >= 0) {
             var i: usize = 0;
@@ -231,10 +275,12 @@ pub const Output = struct {
     pub fn present(self: *Output, fill: pattern.Fill, color: u32) !void {
         if (!self.modeset_done or !self.active) return error.OutputInactive;
         if (self.fb_count < 2) return error.NotEnoughBuffers;
+        if (self.flip_pending) return error.FlipInFlight;
         const next: usize = 1 - self.front;
         self.draw(&self.fbs[next], fill, color);
-        try self.flipToFb(self.fbs[next].fb_id);
+        try self.startFlip(self.fbs[next].fb_id, null);
         self.front = next;
+        if (self.flip_pending) try self.waitFlip(self.flip_timeout_ms);
     }
 
     pub fn presentSolid(self: *Output, rgb: u32) !void {
@@ -274,10 +320,16 @@ pub const Output = struct {
     }
 
     /// Copy a top-left XRGB8888 pixel buffer into the back dumb buffer and
-    /// flip. CPU fallback used when EGL/GBM presentation is unavailable.
-    pub fn presentPixels(self: *Output, pixels: []const u32, pixel_stride: usize) !void {
+    /// submit the page flip without blocking the event loop.
+    pub fn presentPixelsStart(
+        self: *Output,
+        pixels: []const u32,
+        pixel_stride: usize,
+        damage: ?[]const DamageRect,
+    ) !void {
         if (!self.modeset_done or !self.active) return error.OutputInactive;
         if (self.fb_count < 2) return error.NotEnoughBuffers;
+        if (self.flip_pending) return error.FlipInFlight;
         if (pixels.len < pixel_stride * self.height) return error.FrameTooSmall;
         const next: usize = 1 - self.front;
         const fb = &self.fbs[next];
@@ -287,16 +339,23 @@ pub const Output = struct {
         for (0..self.height) |y| {
             @memcpy(dst[y * dst_stride ..][0..self.width], pixels[y * pixel_stride ..][0..self.width]);
         }
-        try self.flipToFb(fb.fb_id);
+        try self.startFlip(fb.fb_id, damage);
         self.front = next;
     }
 
-    /// Flip the CRTC/primary plane to an externally owned framebuffer (used by
-    /// the GBM/EGL path) and wait for completion.
-    pub fn flipToFb(self: *Output, fb_id: u32) !void {
+    /// Synchronous CPU present helper (probe tool / legacy callers).
+    pub fn presentPixels(self: *Output, pixels: []const u32, pixel_stride: usize) !void {
+        try self.presentPixelsStart(pixels, pixel_stride, null);
+        if (self.flip_pending) try self.waitFlip(self.flip_timeout_ms);
+    }
+
+    /// Submit a page flip for `fb_id`. Returns once the request is accepted;
+    /// completion is reported by a later DRM_EVENT_FLIP_COMPLETE on `fd`.
+    /// `damage` (optional) is attached as FB_DAMAGE_CLIPS in atomic mode.
+    pub fn startFlip(self: *Output, fb_id: u32, damage: ?[]const DamageRect) !void {
         if (!self.modeset_done or !self.active) return error.OutputInactive;
         if (fb_id == 0) return error.InvalidFramebuffer;
-        if (self.flip_pending) try self.waitFlip(self.flip_timeout_ms);
+        if (self.flip_pending) return error.FlipInFlight;
 
         switch (self.backend) {
             .atomic => {
@@ -305,28 +364,112 @@ pub const Output = struct {
                 if (c.drmModeAtomicAddProperty(req, self.target.plane_id, self.plane_props.fb_id, fb_id) < 0) {
                     return error.AtomicAddPropertyFailed;
                 }
+                var blob_id: u32 = 0;
+                if (damage) |rects| {
+                    if (rects.len > 0 and self.plane_props.damage_clips != 0) {
+                        if (c.drmModeCreatePropertyBlob(
+                            self.fd,
+                            @ptrCast(rects.ptr),
+                            rects.len * @sizeOf(DamageRect),
+                            &blob_id,
+                        ) == 0) {
+                            if (c.drmModeAtomicAddProperty(req, self.target.plane_id, self.plane_props.damage_clips, blob_id) < 0) {
+                                _ = c.drmModeDestroyPropertyBlob(self.fd, blob_id);
+                                return error.AtomicAddPropertyFailed;
+                            }
+                        }
+                    }
+                }
                 const flags: u32 = @intCast(c.DRM_MODE_ATOMIC_NONBLOCK | c.DRM_MODE_PAGE_FLIP_EVENT);
                 self.flip_pending = true;
-                if (c.drmModeAtomicCommit(self.fd, req, flags, null) != 0) {
+                self.flip_started_ms = monotonicMs();
+                const rc = c.drmModeAtomicCommit(self.fd, req, flags, null);
+                if (rc != 0) {
                     self.flip_pending = false;
-                    return error.AtomicFlipFailed;
+                    self.flip_started_ms = 0;
                 }
-                try self.waitFlip(self.flip_timeout_ms);
+                if (blob_id != 0) _ = c.drmModeDestroyPropertyBlob(self.fd, blob_id);
+                if (rc != 0) return error.AtomicFlipFailed;
+                return;
             },
             .legacy => {
                 const flags: u32 = @intCast(c.DRM_MODE_PAGE_FLIP_EVENT);
                 self.flip_pending = true;
+                self.flip_started_ms = monotonicMs();
                 const rc = c.drmModePageFlip(self.fd, self.target.crtc_id, fb_id, flags, null);
                 if (rc != 0) {
                     self.flip_pending = false;
+                    self.flip_started_ms = 0;
                     // Synchronous fallback (also handles drivers that reject
                     // page flips right after an initial modeset).
                     self.legacyModeset(fb_id) catch return error.LegacyFlipFailed;
-                    return;
                 }
-                try self.waitFlip(self.flip_timeout_ms);
+                return;
             },
         }
+    }
+
+    /// Synchronous flip helper for standalone tools/tests.
+    pub fn flipToFb(self: *Output, fb_id: u32) !void {
+        try self.startFlip(fb_id, null);
+        if (self.flip_pending) try self.waitFlip(self.flip_timeout_ms);
+    }
+
+    /// Submit and wait (used by probe/tests). App code should use startFlip and
+    /// process flip events from its own poll loop.
+    pub fn flipToFbSync(self: *Output, fb_id: u32) !void {
+        return self.flipToFb(fb_id);
+    }
+
+    pub fn flipPending(self: *const Output) bool {
+        return self.flip_pending;
+    }
+
+    /// Mark a pending flip cancelled after an error (caller has already
+    /// handled presentation resources).
+    pub fn cancelFlip(self: *Output) void {
+        self.flip_pending = false;
+        self.flip_started_ms = 0;
+    }
+
+    pub fn flipTimedOut(self: *const Output) bool {
+        if (!self.flip_pending) return false;
+        return monotonicMs() - self.flip_started_ms >= self.flip_timeout_ms;
+    }
+
+    pub fn flipDeadlineMs(self: *const Output) ?u64 {
+        if (!self.flip_pending) return null;
+        const deadline = self.flip_started_ms + self.flip_timeout_ms;
+        return if (deadline <= 0) 0 else @intCast(deadline);
+    }
+
+    /// Non-blocking: called when the DRM fd is readable. Reads available
+    /// drm_event records and returns true when this output's page flip
+    /// completed.
+    pub fn drainFlipEvents(self: *Output) !bool {
+        if (!self.flip_pending) return false;
+        var buf: [1024]u8 align(8) = undefined;
+        const n = c.read(self.fd, &buf, buf.len);
+        if (n < 0) {
+            if (errnoIs(c.EINTR) or errnoIs(c.EAGAIN)) return false;
+            self.flip_pending = false;
+            self.flip_started_ms = 0;
+            return error.ReadFailed;
+        }
+        const total: usize = @intCast(n);
+        var off: usize = 0;
+        var completed = false;
+        while (off + @sizeOf(c.struct_drm_event) <= total) {
+            const ev: *const c.struct_drm_event = @ptrCast(@alignCast(buf[off..].ptr));
+            if (ev.length < @sizeOf(c.struct_drm_event)) break;
+            if (ev.type == @as(u32, @intCast(c.DRM_EVENT_FLIP_COMPLETE))) completed = true;
+            off += ev.length;
+        }
+        if (completed) {
+            self.flip_pending = false;
+            self.flip_started_ms = 0;
+        }
+        return completed;
     }
 
     /// Wait for DRM_EVENT_FLIP_COMPLETE on the DRM fd. Must only be called
@@ -346,15 +489,18 @@ pub const Output = struct {
             if (rc < 0) {
                 if (errnoIs(c.EINTR)) continue;
                 self.flip_pending = false;
+                self.flip_started_ms = 0;
                 return error.PollFailed;
             }
             if (rc == 0) {
                 self.flip_pending = false;
+                self.flip_started_ms = 0;
                 return error.FlipTimeout;
             }
             const revents: c_int = pfd[0].revents;
             if ((revents & (c.POLLERR | c.POLLHUP | c.POLLNVAL)) != 0) {
                 self.flip_pending = false;
+                self.flip_started_ms = 0;
                 return error.DrmDeviceError;
             }
             if ((revents & c.POLLIN) == 0) continue;
@@ -363,6 +509,7 @@ pub const Output = struct {
             if (n < 0) {
                 if (errnoIs(c.EINTR) or errnoIs(c.EAGAIN)) continue;
                 self.flip_pending = false;
+                self.flip_started_ms = 0;
                 return error.ReadFailed;
             }
             const total: usize = @intCast(n);
@@ -372,11 +519,199 @@ pub const Output = struct {
                 if (ev.length < @sizeOf(c.struct_drm_event)) break;
                 if (ev.type == @as(u32, @intCast(c.DRM_EVENT_FLIP_COMPLETE))) {
                     self.flip_pending = false;
+                    self.flip_started_ms = 0;
                     return;
                 }
                 off += ev.length;
             }
         }
+    }
+
+    // --- hardware cursor ---------------------------------------------------
+
+    pub fn hasDamageClips(self: *const Output) bool {
+        return self.plane_props.damage_clips != 0;
+    }
+
+    pub fn hasHardwareCursor(self: *const Output) bool {
+        return self.cursor.handle != 0 and !self.cursor_failed;
+    }
+
+    /// Position the hardware cursor. `x`/`y` are the crosshair centre in
+    /// output pixels. Prefers an atomic cursor-plane commit (non-blocking,
+    /// no page-flip event needed); falls back to the legacy KMS cursor ioctl
+    /// and finally the software pointer.
+    pub fn setCursor(self: *Output, x: f32, y: f32, visible: bool) bool {
+        if (self.cursor.handle == 0 or self.cursor_failed) return false;
+        if (!self.modeset_done or !self.active) return false;
+        if (visible) {
+            if (!std.math.isFinite(x) or !std.math.isFinite(y) or x < 0 or y < 0) return true;
+            if (self.cursor.width > self.width or self.cursor.height > self.height) return true;
+        }
+        const ix: i32 = if (visible) @intFromFloat(@round(x)) else 0;
+        const iy: i32 = if (visible) @intFromFloat(@round(y)) else 0;
+        const px = ix - @as(i32, @intCast(self.cursor.width / 2));
+        const py = iy - @as(i32, @intCast(self.cursor.height / 2));
+        if (self.cursor_loaded == visible and (!visible or
+            (px == self.cursor_last_x and py == self.cursor_last_y))) return true;
+
+        const use_atomic = self.backend == .atomic and self.cursor_plane_id != 0 and
+            self.cursor_props.allPresent() and self.cursor.fb_id != 0;
+        if (use_atomic) {
+            const req = c.drmModeAtomicAlloc() orelse return false;
+            defer c.drmModeAtomicFree(req);
+            const p = self.cursor_props;
+            const pid = self.cursor_plane_id;
+            var ok = true;
+            if (visible) {
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.fb_id, self.cursor.fb_id) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_id, self.target.crtc_id) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.src_x, 0) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.src_y, 0) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.src_w, @as(u64, self.cursor.width) << 16) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.src_h, @as(u64, self.cursor.height) << 16) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_x, @as(u64, @bitCast(@as(i64, px)))) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_y, @as(u64, @bitCast(@as(i64, py)))) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_w, self.cursor.width) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_h, self.cursor.height) >= 0;
+            } else {
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.fb_id, 0) >= 0;
+                ok = ok and c.drmModeAtomicAddProperty(req, pid, p.crtc_id, 0) >= 0;
+            }
+            if (ok) {
+                const flags: u32 = @intCast(c.DRM_MODE_ATOMIC_NONBLOCK);
+                if (c.drmModeAtomicCommit(self.fd, req, flags, null) == 0) {
+                    self.cursor_loaded = visible;
+                    self.cursor_last_x = px;
+                    self.cursor_last_y = py;
+                    return true;
+                }
+            }
+            // fall through to legacy KMS cursor ioctls from a clean state
+            self.cursor_loaded = false;
+        }
+
+        if (!visible) {
+            if (self.cursor_loaded) {
+                if (c.drmModeSetCursor(self.fd, self.target.crtc_id, 0, 0, 0) != 0) {
+                    self.cursor_failed = true;
+                    self.cursor_loaded = false;
+                    return false;
+                }
+                self.cursor_loaded = false;
+            }
+            return true;
+        }
+        if (!self.cursor_loaded) {
+            if (c.drmModeSetCursor(
+                self.fd,
+                self.target.crtc_id,
+                self.cursor.handle,
+                self.cursor.width,
+                self.cursor.height,
+            ) != 0) {
+                self.cursor_failed = true;
+                return false;
+            }
+            self.cursor_loaded = true;
+            self.cursor_last_x = std.math.minInt(i32);
+            self.cursor_last_y = std.math.minInt(i32);
+        }
+        if (px != self.cursor_last_x or py != self.cursor_last_y) {
+            if (c.drmModeMoveCursor(self.fd, self.target.crtc_id, px, py) != 0) {
+                _ = c.drmModeSetCursor(self.fd, self.target.crtc_id, 0, 0, 0);
+                self.cursor_loaded = false;
+                self.cursor_failed = true;
+                return false;
+            }
+            self.cursor_last_x = px;
+            self.cursor_last_y = py;
+        }
+        return true;
+    }
+
+    fn createCursor(self: *Output) void {
+        var create = std.mem.zeroes(c.struct_drm_mode_create_dumb);
+        create.width = 32;
+        create.height = 32;
+        create.bpp = 32;
+        if (c.drmIoctl(self.fd, c.DRM_IOCTL_MODE_CREATE_DUMB, &create) != 0) return;
+        var map = std.mem.zeroes(c.struct_drm_mode_map_dumb);
+        map.handle = create.handle;
+        if (c.drmIoctl(self.fd, c.DRM_IOCTL_MODE_MAP_DUMB, &map) != 0) {
+            var destroy = c.struct_drm_mode_destroy_dumb{ .handle = create.handle };
+            _ = c.drmIoctl(self.fd, c.DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+            return;
+        }
+        const raw_ptr = c.mmap(
+            null,
+            @intCast(create.size),
+            c.PROT_READ | c.PROT_WRITE,
+            c.MAP_SHARED,
+            self.fd,
+            @intCast(map.offset),
+        );
+        if (raw_ptr == c.MAP_FAILED or raw_ptr == null) {
+            var destroy = c.struct_drm_mode_destroy_dumb{ .handle = create.handle };
+            _ = c.drmIoctl(self.fd, c.DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+            return;
+        }
+        var handles = [_]u32{ create.handle, 0, 0, 0 };
+        var pitches = [_]u32{ create.pitch, 0, 0, 0 };
+        var offsets = [_]u32{ 0, 0, 0, 0 };
+        var cursor_fb_id: u32 = 0;
+        if (c.drmModeAddFB2(
+            self.fd,
+            32,
+            32,
+            device.argb8888,
+            &handles,
+            &pitches,
+            &offsets,
+            &cursor_fb_id,
+            0,
+        ) != 0) cursor_fb_id = 0;
+        self.cursor = .{
+            .handle = create.handle,
+            .fb_id = cursor_fb_id,
+            .pitch = create.pitch,
+            .size = create.size,
+            .map = @ptrCast(raw_ptr),
+        };
+        self.cursor_failed = false;
+        self.cursor_loaded = false;
+        self.drawCursorPattern();
+    }
+
+    fn drawCursorPattern(self: *Output) void {
+        const map = self.cursor.map orelse return;
+        const ptr: [*]u32 = @ptrCast(@alignCast(map));
+        const stride: usize = self.cursor.pitch / 4;
+        const total: usize = stride * self.cursor.height;
+        @memset(ptr[0..total], 0);
+        // ARGB8888 (little-endian: 0xAARRGGBB).
+        const black: u32 = 0xFF000000;
+        const white: u32 = 0xFFFFFFFF;
+        const cx: u32 = 16;
+        const cy: u32 = 16;
+        fillCursorRect(ptr, stride, cx - 7, cy - 1, 15, 3, black);
+        fillCursorRect(ptr, stride, cx - 1, cy - 7, 3, 15, black);
+        fillCursorRect(ptr, stride, cx - 6, cy, 13, 1, white);
+        fillCursorRect(ptr, stride, cx, cy - 6, 1, 13, white);
+    }
+
+    fn destroyCursor(self: *Output) void {
+        if (self.cursor.handle != 0 and self.fd >= 0) {
+            if (self.cursor.fb_id != 0) _ = c.drmModeRmFB(self.fd, self.cursor.fb_id);
+            if (self.cursor.map) |m| {
+                _ = c.munmap(@ptrCast(m), @intCast(self.cursor.size));
+            }
+            var destroy = c.struct_drm_mode_destroy_dumb{ .handle = self.cursor.handle };
+            _ = c.drmIoctl(self.fd, c.DRM_IOCTL_MODE_DESTROY_DUMB, &destroy);
+        }
+        self.cursor = .{};
+        self.cursor_loaded = false;
+        self.cursor_failed = true;
     }
 
     // --- gamma -------------------------------------------------------------
@@ -463,6 +798,7 @@ pub const Output = struct {
         if (self.conn_crtc_id_prop == 0 or !self.plane_props.allPresent()) return false;
         const req = c.drmModeAtomicAlloc() orelse return false;
         defer c.drmModeAtomicFree(req);
+        self.addDisableOtherPlanes(req);
         if (c.drmModeAtomicAddProperty(req, self.target.connector_id, self.conn_crtc_id_prop, 0) < 0) return false;
         if (c.drmModeAtomicAddProperty(req, self.target.crtc_id, self.crtc_active_prop, 0) < 0) return false;
         if (c.drmModeAtomicAddProperty(req, self.target.crtc_id, self.crtc_mode_id_prop, 0) < 0) return false;
@@ -492,9 +828,32 @@ pub const Output = struct {
         try self.addProp(req, pid, p.crtc_h, self.height);
     }
 
+    fn addDisableOtherPlanes(self: *Output, req: c.drmModeAtomicReqPtr) void {
+        if (self.target.crtc_index >= 32) return;
+        const raw = c.drmModeGetPlaneResources(self.fd) orelse return;
+        defer c.drmModeFreePlaneResources(raw);
+        const planes = if (raw.*.planes == null) return else raw.*.planes[0..@intCast(raw.*.count_planes)];
+        const bit: u32 = @as(u32, 1) << @intCast(self.target.crtc_index);
+        for (planes) |pid| {
+            if (pid == self.target.plane_id) continue;
+            const plane = @as(?*c.drmModePlane, @ptrCast(c.drmModeGetPlane(self.fd, pid))) orelse continue;
+            defer c.drmModeFreePlane(plane);
+            if ((plane.*.possible_crtcs & bit) == 0) continue;
+            const kind = device.planeKindFromProp(self.fd, pid);
+            if (kind != .cursor and kind != .overlay) continue;
+            const crtc_prop = optPropId(self.fd, pid, obj_plane, "CRTC_ID");
+            const fb_prop = optPropId(self.fd, pid, obj_plane, "FB_ID");
+            if (crtc_prop != 0) _ = c.drmModeAtomicAddProperty(req, pid, crtc_prop, 0);
+            if (fb_prop != 0) _ = c.drmModeAtomicAddProperty(req, pid, fb_prop, 0);
+            const damage_prop = optPropId(self.fd, pid, obj_plane, "FB_DAMAGE_CLIPS");
+            if (damage_prop != 0) _ = c.drmModeAtomicAddProperty(req, pid, damage_prop, 0);
+        }
+    }
+
     fn atomicModeset(self: *Output) !void {
         const req = c.drmModeAtomicAlloc() orelse return error.OutOfMemory;
         defer c.drmModeAtomicFree(req);
+        self.addDisableOtherPlanes(req);
         try self.addProp(req, self.target.connector_id, self.conn_crtc_id_prop, self.target.crtc_id);
         try self.addProp(req, self.target.crtc_id, self.crtc_mode_id_prop, self.mode_blob_id);
         try self.addProp(req, self.target.crtc_id, self.crtc_active_prop, 1);
@@ -504,6 +863,8 @@ pub const Output = struct {
     }
 
     fn legacyModeset(self: *Output, fb_id: u32) !void {
+        // Clear any stale hardware cursor from a previous DRM master.
+        _ = c.drmModeSetCursor(self.fd, self.target.crtc_id, 0, 0, 0);
         const conns = [_]u32{self.target.connector_id};
         var mode = self.mode;
         if (c.drmModeSetCrtc(
@@ -593,6 +954,22 @@ fn optPropId(fd: c_int, obj: u32, obj_type: u32, prop_name: []const u8) u32 {
     return p.id;
 }
 
+fn planePropsFor(fd: c_int, pid: u32) PlaneProps {
+    return .{
+        .fb_id = optPropId(fd, pid, obj_plane, "FB_ID"),
+        .crtc_id = optPropId(fd, pid, obj_plane, "CRTC_ID"),
+        .src_x = optPropId(fd, pid, obj_plane, "SRC_X"),
+        .src_y = optPropId(fd, pid, obj_plane, "SRC_Y"),
+        .src_w = optPropId(fd, pid, obj_plane, "SRC_W"),
+        .src_h = optPropId(fd, pid, obj_plane, "SRC_H"),
+        .crtc_x = optPropId(fd, pid, obj_plane, "CRTC_X"),
+        .crtc_y = optPropId(fd, pid, obj_plane, "CRTC_Y"),
+        .crtc_w = optPropId(fd, pid, obj_plane, "CRTC_W"),
+        .crtc_h = optPropId(fd, pid, obj_plane, "CRTC_H"),
+        .damage_clips = optPropId(fd, pid, obj_plane, "FB_DAMAGE_CLIPS"),
+    };
+}
+
 fn errnoIs(e: c_int) bool {
     return std.c._errno().* == e;
 }
@@ -603,4 +980,16 @@ fn monotonicMs() i64 {
     const sec: i64 = @intCast(ts.tv_sec);
     const nsec: i64 = @intCast(ts.tv_nsec);
     return sec * 1000 + @divTrunc(nsec, 1_000_000);
+}
+
+fn fillCursorRect(ptr: [*]u32, stride: usize, x0: i32, y0: i32, w: u32, h: u32, color: u32) void {
+    var y = y0;
+    while (y < y0 + @as(i32, @intCast(h))) : (y += 1) {
+        if (y < 0 or y >= 32) continue;
+        var x = x0;
+        while (x < x0 + @as(i32, @intCast(w))) : (x += 1) {
+            if (x < 0 or x >= 32) continue;
+            ptr[@as(usize, @intCast(y)) * stride + @as(usize, @intCast(x))] = color;
+        }
+    }
 }

@@ -252,7 +252,19 @@ pub const Session = struct {
             .enable_seat = seatEnableCb,
             .disable_seat = seatDisableCb,
         };
-        const raw = c.libseat_open_seat(&self.listener, self);
+        // libseat may briefly fail with EBUSY/EBADF while a previous client
+        // is still being disabled (VT switch / restart). Retry like kmscon
+        // before falling back to the direct tty backend.
+        var attempts: usize = 0;
+        var raw: ?*c.struct_libseat = null;
+        while (attempts < 50) : (attempts += 1) {
+            raw = c.libseat_open_seat(&self.listener, self);
+            if (raw != null) break;
+            const err = std.c._errno().*;
+            if (err != @backingInt(std.posix.E.BUSY) and err != @backingInt(std.posix.E.BADF))
+                return error.SeatOpenFailed;
+            _ = c.usleep(100_000);
+        }
         if (raw == null) return error.SeatOpenFailed;
         self.seat = @ptrCast(raw);
         // If libseat invoked enable_seat synchronously, self.active is already
@@ -415,7 +427,21 @@ pub const Session = struct {
                 if (!self.active) return error.SeatInactive;
                 const s = self.seat orelse return error.SeatClosed;
                 var fd: c_int = -1;
-                const id = c.libseat_open_device(s, @ptrCast(&zbuf), &fd);
+                var id: c_int = -1;
+                var attempts: usize = 0;
+                while (attempts < 20) : (attempts += 1) {
+                    fd = -1;
+                    id = c.libseat_open_device(s, @ptrCast(&zbuf), &fd);
+                    if (id >= 0 and fd >= 0) break;
+                    const err = std.c._errno().*;
+                    if (err != @backingInt(std.posix.E.NODEV) and
+                        err != @backingInt(std.posix.E.ACCES) and
+                        err != @backingInt(std.posix.E.BUSY))
+                    {
+                        return error.OpenDeviceFailed;
+                    }
+                    _ = c.usleep(100_000);
+                }
                 if (id < 0 or fd < 0) return error.OpenDeviceFailed;
                 out.fd = fd;
                 out.device_id = id;

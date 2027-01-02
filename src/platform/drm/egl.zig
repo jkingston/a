@@ -75,6 +75,9 @@ pub const Presenter = struct {
     /// Front buffer currently on screen (GBM BO + DRM framebuffer id).
     current_bo: ?*c.struct_gbm_bo = null,
     current_fb_id: u32 = 0,
+    /// Buffer submitted by `presentStart` whose page flip is still in flight.
+    pending_bo: ?*c.struct_gbm_bo = null,
+    pending_fb_id: u32 = 0,
     /// How the GBM surface's buffer layout/modifier contract was established.
     surface_mode: modifier_mod.SurfaceMode = .implicit,
 
@@ -231,22 +234,19 @@ pub const Presenter = struct {
         }
     }
 
-    /// Swap the EGL window surface, wrap the new GBM front buffer in a DRM
-    /// framebuffer, flip `out` to it and wait for the flip to complete, then
-    /// release the previous framebuffer and BO. Does not render anything; the
-    /// caller renders into the default framebuffer between `beginFrame` and
-    /// `present` (or simply clears with GL).
-    pub fn present(self: *Presenter, out: *output.Output) !void {
+    /// Swap the EGL window surface and submit the new GBM front buffer as an
+    /// asynchronous page flip. The caller must call `completeFlip(out)` after
+    /// the matching DRM flip-complete event (or `abortPending(out)` on error).
+    pub fn presentStart(
+        self: *Presenter,
+        out: *output.Output,
+        damage: ?[]const output.DamageRect,
+    ) !void {
         if (self.display == null or self.egl_surface == null) return error.PresenterNotInitialized;
+        if (self.pending_fb_id != 0 or out.flipPending()) return error.FlipInFlight;
         if (c.eglSwapBuffers(self.display, self.egl_surface) == 0) {
             return error.EglSwapBuffersFailed;
         }
-        try self.presentFront(out);
-    }
-
-    /// Lock the freshly swapped GBM front buffer, wrap it in a DRM FB, flip
-    /// and release the previously displayed buffer after the flip completes.
-    fn presentFront(self: *Presenter, out: *output.Output) !void {
         const new_bo = c.gbm_surface_lock_front_buffer(self.gbm_surface) orelse {
             return error.GbmLockFrontBufferFailed;
         };
@@ -254,18 +254,59 @@ pub const Presenter = struct {
             c.gbm_surface_release_buffer(self.gbm_surface, new_bo);
             return err;
         };
-        // On flip failure, drop the new framebuffer and hand the BO back to
-        // GBM; the previously displayed front buffer stays current.
-        out.flipToFb(fb_id) catch |err| {
+        out.startFlip(fb_id, damage) catch |err| {
             _ = c.drmModeRmFB(out.fd, fb_id);
             c.gbm_surface_release_buffer(self.gbm_surface, new_bo);
             return err;
         };
+        self.pending_bo = new_bo;
+        self.pending_fb_id = fb_id;
+    }
+
+    /// Move the completed pending buffer to current and release the previous
+    /// front buffer. Safe to call when nothing is pending.
+    pub fn completeFlip(self: *Presenter, out: *output.Output) void {
+        if (self.pending_fb_id == 0) return;
         if (self.current_fb_id != 0) _ = c.drmModeRmFB(out.fd, self.current_fb_id);
-        if (self.current_bo) |old_bo| c.gbm_surface_release_buffer(self.gbm_surface, old_bo);
-        self.current_bo = new_bo;
-        self.current_fb_id = fb_id;
+        if (self.current_bo) |old_bo| {
+            if (self.gbm_surface != null) c.gbm_surface_release_buffer(self.gbm_surface, old_bo);
+        }
+        self.current_bo = self.pending_bo;
+        self.current_fb_id = self.pending_fb_id;
+        self.pending_bo = null;
+        self.pending_fb_id = 0;
         self.frames += 1;
+    }
+
+    /// Drop an in-flight buffer without making it current (after a flip
+    /// timeout or abort). The previous front buffer stays current.
+    pub fn abortPending(self: *Presenter, out: *output.Output) void {
+        if (self.pending_fb_id == 0) return;
+        _ = c.drmModeRmFB(out.fd, self.pending_fb_id);
+        if (self.pending_bo) |bo| {
+            if (self.gbm_surface != null) c.gbm_surface_release_buffer(self.gbm_surface, bo);
+        }
+        self.pending_bo = null;
+        self.pending_fb_id = 0;
+    }
+
+    pub fn hasPending(self: *const Presenter) bool {
+        return self.pending_fb_id != 0;
+    }
+
+    /// Synchronous convenience wrapper (probe tool / legacy callers): submit
+    /// a frame, wait for the page flip, then release the previous buffer.
+    pub fn present(self: *Presenter, out: *output.Output) !void {
+        if (self.display == null or self.egl_surface == null) return error.PresenterNotInitialized;
+        if (out.flipPending()) try out.waitFlip(out.flip_timeout_ms);
+        try self.presentStart(out, null);
+        if (out.flipPending()) {
+            out.waitFlip(out.flip_timeout_ms) catch |err| {
+                self.abortPending(out);
+                return err;
+            };
+        }
+        self.completeFlip(out);
     }
 
     /// Tear down GL-adjacent presenter state. Call `output.deinit()` first so
@@ -278,6 +319,14 @@ pub const Presenter = struct {
         if (self.drm_fd >= 0 and self.current_fb_id != 0) {
             _ = c.drmModeRmFB(self.drm_fd, self.current_fb_id);
             self.current_fb_id = 0;
+        }
+        if (self.gbm_surface != null and self.pending_bo != null) {
+            c.gbm_surface_release_buffer(self.gbm_surface, self.pending_bo);
+            self.pending_bo = null;
+        }
+        if (self.pending_fb_id != 0) {
+            if (self.drm_fd >= 0) _ = c.drmModeRmFB(self.drm_fd, self.pending_fb_id);
+            self.pending_fb_id = 0;
         }
         if (self.gbm_surface != null and self.current_bo != null) {
             c.gbm_surface_release_buffer(self.gbm_surface, self.current_bo);
