@@ -115,13 +115,42 @@ pub const Presenter = struct {
         self.gbm = gbm;
 
         const gbm_flags: u32 = @intCast(c.GBM_BO_USE_SCANOUT | c.GBM_BO_USE_RENDERING);
-        const surface = c.gbm_surface_create(
+        // Ask GBM for an explicitly linear, scanout-safe surface. Plain
+        // gbm_surface_create() lets Mesa 26.3 iris choose a 64K Ys-tiled
+        // layout that has no DRM modifier; gbm_bo_get_modifier() then returns
+        // garbage/DRM_FORMAT_MOD_INVALID and KMS scans the buffer with the
+        // wrong layout (black/corrupt output on Intel). DRM_FORMAT_MOD_LINEAR
+        // is 0 and supported by every KMS primary plane.
+        const linear_modifiers = [_]u64{0};
+        var surface = c.gbm_surface_create_with_modifiers2(
             self.gbm,
             width,
             height,
             @intCast(c.GBM_FORMAT_XRGB8888),
+            &linear_modifiers,
+            linear_modifiers.len,
             gbm_flags,
         );
+        if (surface == null) {
+            // Older drivers/GBM implementations without modifier surfaces:
+            // request linear tiling explicitly through the legacy API.
+            surface = c.gbm_surface_create(
+                self.gbm,
+                width,
+                height,
+                @intCast(c.GBM_FORMAT_XRGB8888),
+                gbm_flags | @as(u32, @intCast(c.GBM_BO_USE_LINEAR)),
+            );
+        }
+        if (surface == null) {
+            surface = c.gbm_surface_create(
+                self.gbm,
+                width,
+                height,
+                @intCast(c.GBM_FORMAT_XRGB8888),
+                gbm_flags,
+            );
+        }
         if (surface == null) return error.GbmSurfaceCreateFailed;
         self.gbm_surface = surface;
 
