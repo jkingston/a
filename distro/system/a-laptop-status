@@ -138,7 +138,7 @@ fast_tmux_status() {
 	fi
 
 	# --- power profile (platform profile, then TLP state; no tlp-stat) ----
-	local profile platform_profile_dir=${A_STATUS_PLATFORM_PROFILE_DIR:-/sys/class/platform-profile}
+	local profile='' platform_profile_dir=${A_STATUS_PLATFORM_PROFILE_DIR:-/sys/class/platform-profile}
 	local platform_profile=${A_STATUS_PLATFORM_PROFILE:-/sys/firmware/acpi/platform_profile}
 	local tlp_last_pwr=${A_STATUS_TLP_LAST_PWR:-/run/tlp/last_pwr}
 	local f val first multi=0 pcount=0

@@ -222,6 +222,15 @@ out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
 	--err '#ff7268' --info '#59b7ea')
 assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
 	"a-laptop-status --tmux wraps colored battery in control|1 and resets to range=right"
+# No platform profile, no TLP state and no override: profile must remain defined
+# (set -u) and the battery segment must still render.
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_PROFILE= \
+	A_STATUS_PLATFORM_PROFILE=/nonexistent \
+	A_STATUS_TLP_LAST_PWR="$TMP/status-no-last-pwr" "$SYS/a-laptop-status" --tmux \
+	--base '#93a1a1' --accent '#4fa8e0' --ok '#b6c94a' --warn '#e0b23a' \
+	--err '#ff7268' --info '#59b7ea')
+assert_eq "$out" '#[range=control|1]#[fg=#b6c94a]󰂁 78%#[fg=#93a1a1]#[range=right]' \
+	"a-laptop-status --tmux works with no profile source (profile initialized)"
 out=$(env -i "${status_env[@]}" A_STATUS_WIFI_SSID=Test A_STATUS_WIFI_SIGNAL=72 A_STATUS_PROFILE=power-saver \
 	"$SYS/a-laptop-status" --tmux --base '#93a1a1' --accent '#4fa8e0' \
 	--ok '#b6c94a' --warn '#e0b23a' --err '#ff7268' --info '#59b7ea')
