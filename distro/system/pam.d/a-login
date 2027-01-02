@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Console login gate password check (a --login). Session setup is still done
+# by /bin/login -f after this succeeds. Include system-auth for faillock,
+# account expiry and site policy without login(1)'s pam_nologin/pam_shells.
+auth       include      system-auth
+account    include      system-auth

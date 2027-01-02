@@ -35,6 +35,7 @@ shell_files=(
 	"$DISTRO_DIR"/system/a-laptop-status
 	"$DISTRO_DIR"/system/a-doctor
 	"$DISTRO_DIR"/system/a-passwd
+	"$DISTRO_DIR"/system/a-user
 	"$DISTRO_DIR"/packages/a-splash/a-splash-sync
 	"$DISTRO_DIR"/packages/*/*.install
 	"$DISTRO_DIR"/packages/a/shell/a.bash
@@ -69,6 +70,9 @@ required_integration_files=(
 	system/a-logind.sh
 	system/a-session-guard
 	system/a-passwd
+	system/a-user
+	system/pam.d/a-login
+	system/pam.d/a-lock
 	system/systemd-user-sessions.service.d/10-a-no-network.conf
 )
 for rel in "${required_integration_files[@]}"; do

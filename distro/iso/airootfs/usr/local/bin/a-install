@@ -1248,6 +1248,17 @@ configure_chroot() {
 	else
 		printf '%s:%s\n' "$USER_NAME" "$USER_PASSWORD" | arch-chroot "$TARGET" chpasswd
 	fi
+	if ((ENCRYPT)); then
+		if ((DRY_RUN)); then
+			printf '[dry-run] label LUKS slot 0 with a-user token for %s\n' "$USER_NAME" >&2
+		else
+			local user_uid
+			user_uid=$(arch-chroot "$TARGET" id -u "$USER_NAME")
+			printf '{"type":"a-user","keyslots":["0"],"uid":"%s"}\n' "$user_uid" |
+				cryptsetup token import -- "$ROOT_PART" ||
+				die "could not label LUKS slot 0 for $USER_NAME"
+		fi
+	fi
 	# Interactive non-login bash shells do not read /etc/profile.d; give the
 	# new user the same OSC 133/7 shell integration in ~/.bashrc.
 	chroot_run bash -c '

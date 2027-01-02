@@ -66,10 +66,15 @@ fn freeResponses(responses: [*c]c.struct_pam_response, count: usize) void {
     c.free(responses);
 }
 
-/// Authenticate `user` with `password` through PAM service `service`.
-/// Returns true only when authentication and account checks both succeed.
-pub fn authenticate(user: []const u8, password: []const u8) bool {
-    return authenticateService("login", user, password);
+/// Authenticate the login gate through the dedicated `a-login` PAM service.
+/// `/bin/login -f` still creates the real account session afterwards.
+pub fn authenticateLogin(user: []const u8, password: []const u8) bool {
+    return authenticateService("a-login", user, password);
+}
+
+/// Authenticate the lock screen through the dedicated `a-lock` PAM service.
+pub fn authenticateLock(user: []const u8, password: []const u8) bool {
+    return authenticateService("a-lock", user, password);
 }
 
 pub fn authenticateService(service: [:0]const u8, user: []const u8, password: []const u8) bool {

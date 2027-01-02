@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Console lock-screen unlock (current session user only). Separate from
+# a-login so future factors can be enabled for one flow without the other.
+auth       include      system-auth
+account    include      system-auth

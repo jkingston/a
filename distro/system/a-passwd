@@ -14,8 +14,9 @@ usage() {
 	cat <<'EOF'
 Usage: sudo a-passwd [user]
 
-Changes the LUKS2 root passphrase and the user's login password. Run as root
-(via sudo); the user defaults to $SUDO_USER, or pass a username explicitly.
+Changes the target user's login password and, on an encrypted system, the
+LUKS2 root passphrase for their labelled a-user keyslot. Run as root (via
+sudo); the user defaults to $SUDO_USER, or pass a username explicitly.
 On an unencrypted system only the login password is changed.
 EOF
 }
@@ -47,6 +48,18 @@ if ! id -u -- "$target_user" >/dev/null 2>&1; then
 	exit 2
 fi
 
+token_slots() {
+	local device=$1 uid=$2
+	UID_=$uid perl -MJSON::PP -0777 -e '
+		my $d = decode_json(<>);
+		for my $t (values %{ $d->{tokens} // {} }) {
+			next unless ($t->{type} // "") eq "a-user";
+			next unless ($t->{uid} // "") eq $ENV{UID_};
+			print "$_\n" for @{ $t->{keyslots} // [] };
+		}
+	' < <(cryptsetup luksDump --dump-json-metadata "$device")
+}
+
 crypttab=/etc/crypttab
 if [[ -r $crypttab ]]; then
 	line=$(awk '!/^[[:space:]]*($|#)/ && $4 ~ /x-initrd\.attach/ {print $1, $2; exit}' "$crypttab" 2>/dev/null || true)
@@ -71,9 +84,20 @@ if [[ -n $line ]]; then
 		echo "$prog: cryptsetup is not installed; cannot change the disk passphrase" >&2
 		exit 1
 	fi
-	echo "Changing LUKS2 passphrase for $name ($device)."
-	echo "Use the SAME new passphrase for the login password in the next step."
-	cryptsetup luksChangeKey -- "$device"
+	uid=$(id -u -- "$target_user")
+	mapfile -t slots < <(token_slots "$device" "$uid")
+	if ((${#slots[@]})); then
+		echo "Changing LUKS2 passphrase for $name ($device), slot ${slots[*]}."
+		echo "Use the SAME new passphrase for the login password in the next step."
+		for slot in "${slots[@]}"; do
+			cryptsetup luksChangeKey --key-slot "$slot" -- "$device"
+		done
+	else
+		echo "Changing LUKS2 passphrase for $name ($device)."
+		echo "No a-user token for '$target_user'; changing the shared disk passphrase."
+		echo "Use the SAME new passphrase for the login password in the next step."
+		cryptsetup luksChangeKey -- "$device"
+	fi
 	echo
 fi
 

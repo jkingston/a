@@ -19,7 +19,7 @@ arch=('any')
 url="https://github.com/jkingston/a"
 # Custom SPDX ref until the project LICENSE exists.
 license=('LicenseRef-a')
-depends=('a' 'systemd' 'pacman' 'bash' 'sh')
+depends=('a' 'systemd' 'pacman' 'bash' 'sh' 'perl')
 optdepends=(
   'sudo: power-mode switching in a-laptop-status (sudo tlp)'
   'wireplumber: a-volume via wpctl (PipeWire)'
@@ -34,6 +34,7 @@ optdepends=(
 source=("a-base-${pkgver}.tar.gz")
 sha256sums=('SKIP')
 install=a-base.install
+backup=('etc/pam.d/a-login' 'etc/pam.d/a-lock')
 
 package() {
   cd "${srcdir}/a-base-${pkgver}" || return 1
@@ -48,12 +49,16 @@ package() {
     "${pkgdir}/usr/lib/modprobe.d/hid_apple.conf"
   install -Dm644 system/systemd-user-sessions.service.d/10-a-no-network.conf \
     "${pkgdir}/usr/lib/systemd/system/systemd-user-sessions.service.d/10-a-no-network.conf"
+  install -Dm644 system/pam.d/a-login \
+    "${pkgdir}/etc/pam.d/a-login"
+  install -Dm644 system/pam.d/a-lock \
+    "${pkgdir}/etc/pam.d/a-lock"
 
   # Shared logind SetBrightness helpers and CLI entrypoints.
   install -Dm644 system/a-logind.sh \
     "${pkgdir}/usr/lib/a/logind.sh"
   local bin
-  for bin in a-brightness a-led a-volume a-media a-laptop-status a-doctor a-passwd; do
+  for bin in a-brightness a-led a-volume a-media a-laptop-status a-doctor a-passwd a-user; do
     install -Dm755 "system/${bin}" "${pkgdir}/usr/bin/${bin}"
   done
 }

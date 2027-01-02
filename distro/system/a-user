@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# a-user: add or remove a human account and its per-UID LUKS2 key slot.
+#
+# Password-only login matches any human account. On an encrypted system each
+# person gets their own LUKS2 keyslot labelled with an `a-user` token carrying
+# their uid; `a-passwd USER` updates that user's slot and login password.
+
+set -euo pipefail
+
+prog=${0##*/}
+TOKEN=a-user
+
+usage() {
+	cat <<'USAGE'
+Usage: sudo a-user add NAME [--admin]
+       sudo a-user delete NAME [--delete-home]
+       sudo a-user list
+
+  add     create a login account with its own password (and, on an encrypted
+          system, its own LUKS2 key slot labelled with the account uid)
+  delete  remove the account and its labelled LUKS2 key slots
+  list    list human accounts (uid 1000..59999 with a login shell)
+
+The first account is created by a-install and is always the console owner.
+USAGE
+}
+
+die() {
+	echo "$prog: $*" >&2
+	exit 1
+}
+
+human_users() {
+	getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }'
+}
+
+password_owner() {
+	local pw=$1 name hash
+	while read -r name; do
+		hash=$(getent shadow "$name" | cut -d: -f2) || continue
+		[[ $hash == \$* ]] || continue
+		if printf '%s' "$pw" | HASH=$hash perl -e 'local $/; exit(crypt(<STDIN>, $ENV{HASH}) ne $ENV{HASH})'; then
+			printf '%s\n' "$name"
+		fi
+	done < <(human_users)
+}
+
+root_luks_device() {
+	local crypttab=/etc/crypttab line name device_spec
+	[[ -r $crypttab ]] || return 1
+	line=$(awk '!/^[[:space:]]*($|#)/ && $4 ~ /x-initrd\.attach/ {print $1, $2; exit}' "$crypttab" 2>/dev/null || true)
+	[[ -n $line ]] || return 1
+	read -r name device_spec <<<"$line"
+	case $device_spec in
+	UUID=*) printf '/dev/disk/by-uuid/%s\n' "${device_spec#UUID=}" ;;
+	PARTUUID=*) printf '/dev/disk/by-partuuid/%s\n' "${device_spec#PARTUUID=}" ;;
+	PARTLABEL=*) printf '/dev/disk/by-partlabel/%s\n' "${device_spec#PARTLABEL=}" ;;
+	LABEL=*) printf '/dev/disk/by-label/%s\n' "${device_spec#LABEL=}" ;;
+	*) printf '%s\n' "$device_spec" ;;
+	esac
+}
+
+token_slots() {
+	local device=$1 uid=$2
+	UID_=$uid perl -MJSON::PP -0777 -e '
+		my $d = decode_json(<>);
+		for my $t (values %{ $d->{tokens} // {} }) {
+			next unless ($t->{type} // "") eq "a-user";
+			next unless ($t->{uid} // "") eq $ENV{UID_};
+			print "$_\n" for @{ $t->{keyslots} // [] };
+		}
+	' < <(cryptsetup luksDump --dump-json-metadata "$device")
+}
+
+token_ids() {
+	local device=$1 uid=$2
+	UID_=$uid perl -MJSON::PP -0777 -e '
+		my $d = decode_json(<>);
+		for my $id (sort { $a <=> $b } keys %{ $d->{tokens} // {} }) {
+			my $t = $d->{tokens}{$id};
+			next unless ($t->{type} // "") eq "a-user";
+			next unless ($t->{uid} // "") eq $ENV{UID_};
+			print "$id\n";
+		}
+	' < <(cryptsetup luksDump --dump-json-metadata "$device")
+}
+
+free_slot() {
+	local device=$1
+	perl -MJSON::PP -0777 -e '
+		my $d = decode_json(<>);
+		my %used = map { $_ => 1 } keys %{ $d->{keyslots} // {} };
+		for my $slot (0 .. 31) {
+			if (!$used{$slot}) { print "$slot\n"; last }
+		}
+	' < <(cryptsetup luksDump --dump-json-metadata "$device")
+}
+
+label_slot() {
+	local device=$1 slot=$2 uid=$3
+	printf '{"type":"%s","keyslots":["%s"],"uid":"%s"}\n' "$TOKEN" "$slot" "$uid" |
+		cryptsetup token import "$device" >/dev/null
+}
+
+kill_slots() {
+	local device=$1 slot
+	shift
+	for slot in "$@"; do
+		[[ -n $slot ]] || continue
+		cryptsetup luksKillSlot -q "$device" "$slot" </dev/null >/dev/null 2>&1 || true
+	done
+}
+
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+	die "run as root (for example: sudo $prog add NAME)"
+fi
+
+cmd=${1:-}
+(($#)) && shift
+case $cmd in
+-h | --help | help)
+	usage
+	exit 0
+	;;
+list)
+	human_users
+	exit 0
+	;;
+add)
+	name=${1:-}
+	(($#)) && shift
+	admin=0
+	for arg in "$@"; do
+		case $arg in
+		--admin) admin=1 ;;
+		*) die "unknown option '$arg' (try --help)" ;;
+		esac
+	done
+	[[ -n $name ]] || die "add requires a username"
+	[[ $name =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username '$name'"
+	[[ $name != root ]] || die "refusing to create a user named 'root'"
+	! id -u -- "$name" >/dev/null 2>&1 || die "user '$name' already exists"
+	[[ ! -e /home/$name ]] || die "/home/$name already exists"
+
+	device=$(root_luks_device || true)
+	slot=""
+	old_disk_pass=""
+	if [[ -n $device ]]; then
+		[[ -b $device ]] || die "encrypted device '$device' not found"
+		command -v cryptsetup >/dev/null 2>&1 || die "cryptsetup is required for an encrypted root"
+		read -r -s -p "Current disk passphrase: " old_disk_pass || die "no disk passphrase given"
+		printf '\n' >&2
+		printf '%s' "$old_disk_pass" | cryptsetup open --test-passphrase --key-file - "$device" >/dev/null 2>&1 ||
+			die "current disk passphrase does not unlock $device"
+		slot=$(free_slot "$device")
+		[[ -n $slot ]] || die "the LUKS2 header has no free keyslot"
+	fi
+
+	local_p1=""
+	local_p2=""
+	read -r -s -p "Password for $name: " local_p1 || die "no password given"
+	printf '\n' >&2
+	read -r -s -p "Repeat password: " local_p2 || die "no password given"
+	printf '\n' >&2
+	[[ -n $local_p1 ]] || die "password must not be empty"
+	[[ $local_p1 == "$local_p2" ]] || die "passwords do not match"
+	[[ ${#local_p1} -le 511 ]] || die "password is too long (max 511 bytes)"
+	[[ $local_p1 != *$'\n'* && $local_p1 != *$'\r'* ]] || die "password must not contain newlines"
+	existing_owner=$(password_owner "$local_p1")
+	[[ -z $existing_owner ]] || die "that password is already used by '$existing_owner'; choose a different one"
+
+	groups="audio,video,input,render"
+	((admin)) && groups="wheel,$groups"
+	umask 022
+	useradd -m -G "$groups" -s /bin/bash "$name"
+	rollback_user() {
+		userdel -r "$name" >/dev/null 2>&1 || true
+	}
+	if ! printf '%s:%s\n' "$name" "$local_p1" | chpasswd; then
+		rollback_user
+		die "could not set the login password"
+	fi
+	uid=$(id -u "$name")
+	if [[ -n $device ]]; then
+		if ! printf '%s' "$old_disk_pass" | cryptsetup luksAddKey --pbkdf argon2id \
+			--new-key-slot "$slot" --key-file - "$device" <(printf '%s' "$local_p1") >/dev/null 2>&1; then
+			rollback_user
+			die "could not add the disk passphrase"
+		fi
+		if ! label_slot "$device" "$slot" "$uid"; then
+			kill_slots "$device" "$slot"
+			rollback_user
+			die "could not label the new disk keyslot"
+		fi
+	fi
+	if [[ -f /usr/share/a/shell/a.bash ]]; then
+		chroot_run_bashrc() {
+			local f="/home/$name/.bashrc"
+			[[ -f $f ]] || : >"$f"
+			if ! grep -qF /usr/share/a/shell/a.bash "$f"; then
+				printf '\n# a shell integration (OSC 133/7, title)\n[ -r /usr/share/a/shell/a.bash ] && . /usr/share/a/shell/a.bash\n' >>"$f"
+			fi
+			chown "$name" "$f"
+		}
+		chroot_run_bashrc
+	fi
+	unset local_p1 local_p2 old_disk_pass
+	echo "Created user $name (groups: $groups)."
+	if [[ -n $device ]]; then
+		echo "Added LUKS keyslot $slot labelled $TOKEN uid=$uid."
+	fi
+	;;
+delete)
+	name=${1:-}
+	(($#)) && shift
+	delete_home=0
+	for arg in "$@"; do
+		case $arg in
+		--delete-home) delete_home=1 ;;
+		*) die "unknown option '$arg' (try --help)" ;;
+		esac
+	done
+	[[ -n $name && $name != root ]] || die "delete requires a non-root username"
+	id -u -- "$name" >/dev/null 2>&1 || die "unknown user '$name'"
+	remaining=$(human_users | grep -vx -- "$name" || true)
+	[[ -n $remaining ]] || die "refusing to delete the last human account"
+
+	uid=$(id -u "$name")
+	device=$(root_luks_device || true)
+	if [[ -n $device && -b $device ]] && command -v cryptsetup >/dev/null 2>&1; then
+		mapfile -t slots < <(token_slots "$device" "$uid")
+		if ((${#slots[@]})); then
+			kill_slots "$device" "${slots[@]}"
+			while read -r token_id; do
+				[[ -n $token_id ]] || continue
+				cryptsetup token remove --token-id "$token_id" "$device" >/dev/null 2>&1 || true
+			done < <(token_ids "$device" "$uid")
+		fi
+	fi
+	if ((delete_home)); then
+		userdel -r "$name"
+	else
+		userdel "$name"
+	fi
+	echo "Deleted user $name."
+	;;
+*)
+	usage >&2
+	exit 2
+	;;
+esac

@@ -6,6 +6,7 @@
 #ifndef A_PLATFORM_LINUX_C_SYSTEM_H
 #define A_PLATFORM_LINUX_C_SYSTEM_H
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -17,6 +18,8 @@
 #include <time.h>
 #include <termios.h>
 #include <pwd.h>
+#include <shadow.h>
+#include <crypt.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/epoll.h>

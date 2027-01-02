@@ -57,6 +57,8 @@ const c_deps = @import("c_deps");
 const csys = @import("c_system");
 const pam_auth = @import("pam_auth.zig");
 const keyring_mod = @import("platform/linux/keyring.zig");
+const login_match_mod = @import("platform/linux/login_match.zig");
+const boot_guard = @import("platform/linux/boot_guard.zig");
 const notify_mod = @import("platform/linux/notify.zig");
 const logind_mod = @import("platform/linux/logind.zig");
 const issue_mod = @import("platform/linux/issue.zig");
@@ -141,16 +143,41 @@ fn installSignalHandlers() void {
 
 /// Credentials and password for one asynchronous PAM unlock attempt.
 const PamJob = struct {
-    user: [256]u8 = @splat(0),
+    user: [login_match_mod.max_user_len + 1]u8 = @splat(0),
     pass: [512]u8 = @splat(0),
+    /// Login gate: match the password against human accounts first, then PAM
+    /// verify the matched account via a-login. Lock screen: authenticate the
+    /// session owner via a-lock.
+    login_gate: bool = false,
+};
+
+const PamResult = struct {
+    ok: u8 = 0,
+    user_len: u8 = 0,
+    user: [login_match_mod.max_user_len + 1]u8 = @splat(0),
 };
 
 fn pamWorker(job: *PamJob, write_fd: c_int) void {
     const user_c = std.mem.sliceTo(&job.user, 0);
     const pass_c = std.mem.sliceTo(&job.pass, 0);
-    const ok = pam_auth.authenticate(user_c, pass_c);
-    const byte: [1]u8 = .{if (ok) 1 else 0};
-    _ = csys.write(write_fd, &byte, 1);
+    var result: PamResult = .{};
+    if (job.login_gate) {
+        const preferred: ?[]const u8 = if (user_c.len > 0) user_c else null;
+        if (login_match_mod.matchPassword(pass_c, preferred)) |matched| {
+            const name = matched.slice();
+            if (pam_auth.authenticateLogin(name, pass_c)) {
+                result.ok = 1;
+                result.user_len = @intCast(name.len);
+                @memcpy(result.user[0..name.len], name);
+            }
+        }
+    } else if (user_c.len > 0 and pam_auth.authenticateLock(user_c, pass_c)) {
+        result.ok = 1;
+        result.user_len = @intCast(user_c.len);
+        @memcpy(result.user[0..user_c.len], user_c);
+    }
+    _ = csys.write(write_fd, @ptrCast(&result), @sizeOf(PamResult));
+    secureZeroBytes(std.mem.asBytes(&result));
     secureZeroBytes(&job.user);
     secureZeroBytes(&job.pass);
     _ = csys.close(write_fd);
@@ -193,18 +220,29 @@ fn configuredLoginUser(environ: std.process.Environ) ?[]const u8 {
     return user;
 }
 
-/// Consume the LUKS passphrase cached by systemd-cryptsetup and verify it
-/// through the login PAM stack. Returns true only when it authenticates the
-/// configured console user; the cached key is invalidated either way.
-fn bootHandoffUser(user: []const u8) bool {
-    var pass = keyring_mod.readBootPassphrase() catch return false;
+/// Consume the LUKS passphrase cached by systemd-cryptsetup, match it to a
+/// human account's login password (preferring the installer owner), verify
+/// that account through PAM, and copy the matched username into `out`. The
+/// cached key is invalidated whether it matches or not.
+fn bootHandoffUser(io: Io, gpa: Allocator, preferred: ?[]const u8, out: *[login_match_mod.max_user_len + 1]u8) ?[]const u8 {
+    var pass = keyring_mod.readBootPassphrase() catch return null;
     defer pass.deinit();
-    if (!pam_auth.authenticate(user, pass.slice())) {
-        log("cached boot passphrase rejected for {s}; showing login prompt", .{user});
-        return false;
+    if (boot_guard.denyReason(io, gpa)) |reason| {
+        log("boot handoff skipped: {s}", .{reason});
+        return null;
     }
-    log("single-password boot login for {s}", .{user});
-    return true;
+    const matched = login_match_mod.matchPassword(pass.slice(), preferred) orelse {
+        log("cached boot passphrase did not match any login account", .{});
+        return null;
+    };
+    const name = matched.slice();
+    if (!pam_auth.authenticateLogin(name, pass.slice())) {
+        log("cached boot passphrase rejected for {s}; showing login prompt", .{name});
+        return null;
+    }
+    @memcpy(out[0..name.len], name);
+    log("single-password boot login for {s}", .{name});
+    return out[0..name.len];
 }
 
 const LoginSpawn = union(enum) {
@@ -936,16 +974,20 @@ const DrmApp = struct {
         const login_mode = cli.login;
         const login_user: ?[]const u8 = if (login_mode) configuredLoginUser(environ) else null;
         var login_gate_initial = false;
+        var boot_user_buf: [login_match_mod.max_user_len + 1]u8 = undefined;
         var owned_argv: ?[]const []const u8 = null;
         if (cli.command.len == 0 and !login_mode) owned_argv = try cfg.shellArgv(gpa, environ);
         defer if (owned_argv) |a| core.Config.freeShellArgv(gpa, a);
         var pty = if (login_mode) blk: {
-            if (login_user) |user| {
-                if (bootHandoffUser(user)) {
-                    break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .trusted = user });
-                }
+            if (bootHandoffUser(io, gpa, login_user, &boot_user_buf)) |matched| {
+                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .trusted = matched });
+            }
+            if (login_user != null or login_match_mod.hasCandidateUsers()) {
                 login_gate_initial = true;
-                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .prompt = user });
+                if (login_user) |user| {
+                    break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .prompt = user });
+                }
+                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .plain);
             }
             break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .plain);
         } else blk: {
@@ -1077,9 +1119,7 @@ const DrmApp = struct {
             } else {
                 app.removeControlPts();
             }
-            if (login_gate_initial) {
-                if (login_user) |user| app.beginLoginGate(user);
-            }
+            if (login_gate_initial) app.beginLoginGate(login_user);
             app.feedIssue();
         } else {
             const uid = std.c.getuid();
@@ -2144,8 +2184,8 @@ const DrmApp = struct {
         self.repeat_key = null;
         self.pointer_mods = .{};
         self.consumed_keys = @splat(false);
-        if (login_user) |user| {
-            self.beginLoginGate(user);
+        if (login_user != null or login_match_mod.hasCandidateUsers()) {
+            self.beginLoginGate(login_user);
         } else {
             self.feedIssue();
         }
@@ -2484,8 +2524,19 @@ const DrmApp = struct {
         self.wakeDisplay();
     }
 
+    /// Paint the lock/login gate before a display is turned back on. The
+    /// panel resumes on the last scanned-out buffer; without this the old tmux
+    /// frame can flash before the event loop draws the lock screen.
+    fn renderLockedFrameNow(self: *DrmApp) void {
+        if (!self.active or !self.locked) return;
+        self.renderFrame() catch |err| {
+            self.logThrottled("pre-wake lock render failed: {s}", .{@errorName(err)});
+        };
+    }
+
     fn wakeDisplay(self: *DrmApp) void {
         if (!self.dpms_off) return;
+        self.renderLockedFrameNow();
         if (!self.out.setDpms(true)) log("DPMS on failed", .{});
         self.dpms_off = false;
         self.dpms_blank_attempted = false;
@@ -2499,6 +2550,7 @@ const DrmApp = struct {
     fn blankDisplay(self: *DrmApp) void {
         if (self.dpms_off or !self.active or self.sleeping or self.dpms_blank_attempted) return;
         self.dpms_blank_attempted = true;
+        self.renderLockedFrameNow();
         if (self.out.setDpms(false)) {
             self.dpms_off = true;
             self.stats.dpms_cycles += 1;
@@ -2626,10 +2678,17 @@ const DrmApp = struct {
         secureZeroBytes(&self.lock_input);
     }
 
-    /// Show a's own minimal single-user login prompt. The hidden `/bin/login`
-    /// child behind it only becomes the session after PAM accepts the password.
-    fn beginLoginGate(self: *DrmApp, user: []const u8) void {
-        self.copyLockUserName(user);
+    /// Show a's own minimal password-only login gate. The hidden `/bin/login`
+    /// child behind it only becomes the session after PAM accepts a password;
+    /// `user` is the preferred installer owner (may be null for multi-user).
+    fn beginLoginGate(self: *DrmApp, user: ?[]const u8) void {
+        if (user) |u| {
+            self.copyLockUserName(u);
+        } else {
+            self.lock_user_len = 0;
+            self.lock_gid = 0;
+            self.lock_home_len = 0;
+        }
         self.session_uid = null;
         self.cancelPamCheck();
         self.login_gate = true;
@@ -2758,6 +2817,9 @@ const DrmApp = struct {
         if (sleeping) {
             log("system suspend: locking console", .{});
             if (self.canLock()) self.lockScreen();
+            // Ensure the framebuffer holds the lock screen before the DRM
+            // master is dropped, so resume cannot flash the last tmux frame.
+            self.renderLockedFrameNow();
             self.sleeping = true;
             // Drop DRM/EGL/input before the kernel suspends; resumed devices
             // are re-acquired and re-modeset from scratch. Closing the delay
@@ -2823,7 +2885,8 @@ const DrmApp = struct {
     /// input loop keeps running during slow PAM modules (faillock, LDAP, ...).
     fn startPamCheck(self: *DrmApp, now_ms: u64) void {
         if (self.lock_checking or self.pam_pipe_fd >= 0) return;
-        if (self.lock_len == 0 or self.lock_user_len == 0) return;
+        if (self.lock_len == 0) return;
+        if (!self.login_gate and self.lock_user_len == 0) return;
         var fds: [2]c_int = undefined;
         if (csys.pipe(&fds) != 0) {
             self.lock_error = true;
@@ -2841,7 +2904,10 @@ const DrmApp = struct {
             return;
         };
         const job: *PamJob = @ptrCast(@alignCast(job_raw));
-        @memcpy(job.user[0..self.lock_user_len], self.lock_user_buf[0..self.lock_user_len]);
+        job.login_gate = self.login_gate;
+        if (self.lock_user_len > 0) {
+            @memcpy(job.user[0..self.lock_user_len], self.lock_user_buf[0..self.lock_user_len]);
+        }
         @memcpy(job.pass[0..self.lock_len], self.lock_input[0..self.lock_len]);
         const thread = std.Thread.spawn(.{}, pamWorker, .{ job, fds[1] }) catch {
             secureZeroBytes(std.mem.asBytes(job));
@@ -2867,8 +2933,8 @@ const DrmApp = struct {
     fn finishPamCheck(self: *DrmApp, now_ms: u64, hup: bool) void {
         const fd = self.pam_pipe_fd;
         if (fd < 0) return;
-        var byte: [1]u8 = .{0};
-        const n = csys.read(fd, byte[0..].ptr, 1);
+        var res: PamResult = .{};
+        const n = csys.read(fd, @ptrCast(&res), @sizeOf(PamResult));
         if (n < 0) {
             const e = std.c._errno().*;
             if (!hup and (e == @backingInt(std.posix.E.AGAIN) or e == @backingInt(std.posix.E.INTR))) return;
@@ -2876,8 +2942,11 @@ const DrmApp = struct {
         _ = csys.close(fd);
         self.pam_pipe_fd = -1;
         self.lock_checking = false;
-        if (n == 1 and byte[0] == 1) {
+        if (n == @sizeOf(PamResult) and res.ok == 1) {
             if (self.login_gate) {
+                if (res.user_len > 0 and res.user_len <= self.lock_user_buf.len) {
+                    self.copyLockUserName(res.user[0..res.user_len]);
+                }
                 self.completeLoginGate();
             } else {
                 self.unlockScreen();
