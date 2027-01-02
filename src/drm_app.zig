@@ -3790,6 +3790,15 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         return err;
     };
     app.session_ready = true;
+    // The libseat logind backend runs its initial seat setup (including the
+    // first enable_seat callback) from libseat_dispatch(), not from
+    // libseat_open_seat(). Its event fd need not be readable yet, so waiting
+    // for poll() here would leave the seat disabled until an unrelated D-Bus
+    // message happens to arrive. Dispatch once synchronously before looping.
+    app.session.dispatch(0) catch |err| {
+        log("seat dispatch failed: {s}", .{@errorName(err)});
+        return err;
+    };
 
     try app.loop();
 }
