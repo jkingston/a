@@ -906,6 +906,7 @@ test "scrollback viewport: top/bottom/delta/row, scrollbar info, cursor visibili
     try testing.expect(try updateAndCapture(&term, &snap) != .none);
     try testing.expectEqualStrings("line 123", rowText(&snap, 0, &buf));
     try testing.expectEqualStrings("line 146", rowText(&snap, 23, &buf));
+    try testing.expect(!snap.cursor.in_viewport);
     bar = try term.scrollbarInfo();
     try testing.expectEqual(@as(u64, 123), bar.offset);
 
@@ -1132,6 +1133,17 @@ test "colours: defaults, palette, live theme update, OSC overrides" {
     try testing.expectEqual(vt.DefaultColors{}, term.defaultColors());
     try term.setPalette(null);
     try testing.expectEqual((try term.defaultPalette())[1], (try term.colorPalette())[1]);
+    _ = try updateAndCapture(&term, &snap);
+    try testing.expect(!snap.colors.cursor_explicit);
+    try testing.expectEqual(snap.colors.foreground, snap.colors.cursorColor());
+
+    // OSC 12 sets the cursor colour explicitly (used by tmux to blend the
+    // copy-mode cursor into the background while scrolling); OSC 112 resets it.
+    try term.feed("\x1b]12;#002b36\x07");
+    _ = try updateAndCapture(&term, &snap);
+    try testing.expect(snap.colors.cursor_explicit);
+    try testing.expectEqual(vt.rgb(0x00, 0x2b, 0x36), snap.colors.cursorColor());
+    try term.feed("\x1b]112\x07");
     _ = try updateAndCapture(&term, &snap);
     try testing.expect(!snap.colors.cursor_explicit);
     try testing.expectEqual(snap.colors.foreground, snap.colors.cursorColor());

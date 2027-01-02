@@ -870,11 +870,22 @@ const DrmApp = struct {
             });
         } else blk: {
             const argv: []const []const u8 = if (cli.command.len > 0) cli.command else owned_argv.?;
+            // A login shell spawned by the console service inherits cwd `/`
+            // from systemd (and `login` is what normally chdir()s to HOME).
+            // Start console/log-in shells in HOME so tmux and the shell match
+            // a normal getty login instead of opening in the root directory.
+            var shell_cwd: ?[]const u8 = null;
+            if (cli.command.len == 0 and cfg.shell.login) {
+                if (std.process.Environ.getPosix(environ, "HOME")) |home| {
+                    if (home.len > 0 and std.fs.path.isAbsolute(home)) shell_cwd = home;
+                }
+            }
             break :blk try pty_mod.spawn(gpa, environ, .{
                 .argv = argv,
                 .executable = if (cli.command.len == 0) cfg.shellCommand(environ) else null,
                 .cols = cols0,
                 .rows = rows0,
+                .cwd = shell_cwd,
                 .nonblocking = true,
                 .term = app_mod.term_name,
             });

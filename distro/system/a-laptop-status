@@ -2,11 +2,12 @@
 # a-laptop-status: compact one-line status for the tmux right side, plus
 # detail / picker views for clicks on those status segments.
 #
-# Shows a Wi-Fi icon whenever Wi-Fi hardware/interface is present (connected,
-# weak, disconnected or off), a battery icon + percentage (on laptops), and an
-# always-present power-mode icon (leaf = power-saver, speedometer =
-# performance, gauge = balanced/unknown). Hidden data disappears: desktops with
-# no battery and no Wi-Fi hardware omit those segments. Intended to be
+# Always shows a Wi-Fi icon (signal-strength bars when connected, outline when
+# a wireless interface is present but disconnected, wifi-off when disabled or
+# no wireless hardware is present), a battery icon + percentage (on laptops),
+# and an always-present power-mode icon (leaf = power-saver, speedometer =
+# performance, gauge = balanced/unknown). Hidden data disappears: desktops
+# with no battery omit only the battery segment. Intended to be
 # called from tmux status-right as `#(a-laptop-status --tmux ...)`;
 # a-appearance supplies the active theme's colors. Without --tmux the output is
 # plain UTF-8.
@@ -211,22 +212,33 @@ fast_tmux_status() {
 	# visually separated without a dot. Items are concatenated directly.
 	local reset seg out='' glyph bcolor=''
 	if [[ $base == default ]]; then reset='#[default]'; else reset="#[fg=$base]"; fi
-	if ((wifi_present)); then
-		if ((wifi_connected)); then
-			glyph='󰖩'
-			if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+	if ((wifi_connected)); then
+		glyph='󰖩'
+		bcolor=$accent
+		if [[ $wifi_signal =~ ^[0-9]+$ ]]; then
+			if ((wifi_signal >= 75)); then
+				glyph='󰤨'
+			elif ((wifi_signal >= 50)); then
+				glyph='󰤥'
+			elif ((wifi_signal >= 25)); then
+				glyph='󰤢'
+			elif ((wifi_signal > 0)); then
+				glyph='󰤟'
+			else
 				glyph='󰤯'
 			fi
-			bcolor=$accent
-		elif ((wifi_disabled)); then
-			glyph='󰖪'
-			bcolor=$base
-		else
-			glyph='󰤯'
-			bcolor=$accent
 		fi
-		out="#[range=control|0]#[fg=$bcolor] $glyph $reset#[range=right]"
+	elif ((wifi_disabled)); then
+		glyph='󰖪'
+		bcolor=$base
+	elif ((wifi_present)); then
+		glyph='󰤯'
+		bcolor=$accent
+	else
+		glyph='󰖪'
+		bcolor=$base
 	fi
+	out="#[range=control|0]#[fg=$bcolor] $glyph $reset#[range=right]"
 	if [[ -n $battery_cap ]]; then
 		if [[ $battery_status == Charging ]]; then
 			bcolor=$info
@@ -928,20 +940,32 @@ battery_glyph() {
 }
 
 wifi_segment() {
-	((wifi_present)) || return 0
 	local glyph color
 	if ((wifi_connected)); then
 		glyph='󰖩'
-		if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
-			glyph='󰤯'
-		fi
 		color=$ACCENT
+		if [[ $wifi_signal =~ ^[0-9]+$ ]]; then
+			if ((wifi_signal >= 75)); then
+				glyph='󰤨'
+			elif ((wifi_signal >= 50)); then
+				glyph='󰤥'
+			elif ((wifi_signal >= 25)); then
+				glyph='󰤢'
+			elif ((wifi_signal > 0)); then
+				glyph='󰤟'
+			else
+				glyph='󰤯'
+			fi
+		fi
 	elif ((wifi_disabled)); then
 		glyph='󰖪'
 		color=$BASE
-	else
+	elif ((wifi_present)); then
 		glyph='󰤯'
 		color=$ACCENT
+	else
+		glyph='󰖪'
+		color=$BASE
 	fi
 	style "$color" "$glyph" 0
 }

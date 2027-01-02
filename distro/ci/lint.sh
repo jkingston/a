@@ -447,6 +447,15 @@ if ! grep -qE '^bind(-key)? [GB]([[:space:]]|$)' "$DISTRO_DIR/packages/a/tmux.co
 else
 	fail "default tmux.conf should not add extra key bindings"
 fi
+if grep -q '^set -g @a_bg black$' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'pane-mode-changed.*cursor-colour' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'WheelUpPane.*set -pF cursor-colour' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -q 'WheelDownPane.*set -pF cursor-colour' "$DISTRO_DIR/packages/a/tmux.conf" &&
+	grep -qF "set -g @a_bg '{{bg}}'" "$DISTRO_DIR/themes/templates/tmux/a-theme.conf.tmpl"; then
+	pass "tmux hides the pinned copy-mode cursor while scrolling history"
+else
+	fail "tmux copy-mode cursor hiding or theme background hook missing"
+fi
 # OpenSSH plumbing: must be in a-install's plan, the ISO closure and a-meta.
 if grep -qE '^[[:space:]]*local -a required_pkgs=\(.*[[:space:]]openssh([[:space:]]|\))' \
 	"$ISO_DIR/airootfs/usr/local/bin/a-install"; then

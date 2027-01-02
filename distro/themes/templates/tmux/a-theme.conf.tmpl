@@ -8,6 +8,10 @@
 # explicitly disabled (pane-border-status off); panes are separated only by a
 # single coloured border line.
 
+# Terminal background, used by tmux.conf to blend the copy-mode cursor into
+# the background while scrolling history.
+set -g @a_bg '{{bg}}'
+
 # --- status bar -------------------------------------------------------------
 set -g status on
 set -g status-position bottom
