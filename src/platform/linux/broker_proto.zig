@@ -104,28 +104,57 @@ fn fillUnixAddr(addr: *c.struct_sockaddr_un, path: []const u8) ?usize {
     return @offsetOf(c.struct_sockaddr_un, "sun_path") + path.len + 1;
 }
 
-pub fn connectBroker() ?c_int {
+fn copyPathZ(path: []const u8, buf: *[108]u8) ?[*:0]const u8 {
+    if (path.len == 0 or path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    return @ptrCast(buf);
+}
+
+pub fn unlinkPath(path: []const u8) void {
+    var buf: [108]u8 = undefined;
+    const z = copyPathZ(path, &buf) orelse return;
+    _ = c.unlink(z);
+}
+
+pub fn connectPath(path: []const u8) ?c_int {
     const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
     if (fd < 0) return null;
     errdefer _ = c.close(fd);
     var addr: c.struct_sockaddr_un = undefined;
-    const len = fillUnixAddr(&addr, socket_path) orelse return null;
+    const len = fillUnixAddr(&addr, path) orelse return null;
     if (c.connect(fd, @ptrCast(&addr), @intCast(len)) != 0) return null;
     return fd;
+}
+
+pub fn listenPath(path: []const u8, uid: u32, gid: u32) ?c_int {
+    var pbuf: [108]u8 = undefined;
+    const zp = copyPathZ(path, &pbuf) orelse return null;
+    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
+    if (fd < 0) return null;
+    errdefer _ = c.close(fd);
+    _ = c.unlink(zp);
+    var addr: c.struct_sockaddr_un = undefined;
+    const len = fillUnixAddr(&addr, path) orelse return null;
+    if (c.bind(fd, @ptrCast(&addr), @intCast(len)) != 0) return null;
+    if (c.chmod(zp, 0o600) != 0) return null;
+    if (c.chown(zp, @intCast(uid), @intCast(gid)) != 0) return null;
+    if (c.listen(fd, 4) != 0) return null;
+    return fd;
+}
+
+pub fn sendReadyPath(path: []const u8) bool {
+    const fd = connectPath(path) orelse return false;
+    defer _ = c.close(fd);
+    return writeAll(fd, "R");
+}
+
+pub fn connectBroker() ?c_int {
+    return connectPath(socket_path);
 }
 
 pub fn listenBroker(uid: u32, gid: u32) ?c_int {
     _ = c.mkdir("/run/a", 0o755);
     _ = c.chmod("/run/a", 0o755);
-    const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM | c.SOCK_CLOEXEC, 0);
-    if (fd < 0) return null;
-    errdefer _ = c.close(fd);
-    _ = c.unlink(socket_path);
-    var addr: c.struct_sockaddr_un = undefined;
-    const len = fillUnixAddr(&addr, socket_path) orelse return null;
-    if (c.bind(fd, @ptrCast(&addr), @intCast(len)) != 0) return null;
-    if (c.chmod(socket_path, 0o600) != 0) return null;
-    if (c.chown(socket_path, @intCast(uid), @intCast(gid)) != 0) return null;
-    if (c.listen(fd, 4) != 0) return null;
-    return fd;
+    return listenPath(socket_path, uid, gid);
 }

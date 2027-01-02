@@ -123,6 +123,7 @@ def run(extra_env, expect_calls):
         'n=$(cat "$TMUX_CALL_COUNT" 2>/dev/null || echo 0)\n'
         'n=$((n + 1))\n'
         'printf "%s\\n" "$n" > "$TMUX_CALL_COUNT"\n'
+        'printf "[exited]\\n"\n'
         '[ "$n" -le 2 ] && exit 0\n'
         "exit 1\n"
     )
@@ -192,6 +193,8 @@ def run(extra_env, expect_calls):
         raise SystemExit(f"unexpected tmux arguments: {calls}")
     if expect_calls == 0 and b"still-here" not in out:
         raise SystemExit("guard test shell did not stay alive")
+    if expect_calls and b"\x1b[?25l\x1b[0m\x1b[H\x1b[2J\x1b[3J" not in out:
+        raise SystemExit(f"tmux loop did not clear exit notice: output={out[-300:]!r}")
 
 # Two rc=0 returns (detach/last-session close) then three rc=1 failures break
 # the loop: five calls total, proving the loop and the failure guard.

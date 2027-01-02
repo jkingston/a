@@ -24,8 +24,13 @@ if [ -t 0 ] && [ -t 1 ] &&
 	[ "${TERM-}" = xterm-ghostty ] &&
 	[ -z "${A_NO_TMUX-}" ] &&
 	command -v tmux >/dev/null 2>&1; then
+	# tmux prints its exit/detach notice (e.g. "[exited]") on the main screen
+	# when a client leaves, and the loop immediately starts another client. Wipe
+	# that output to the theme background before each iteration, keeping the
+	# underlying session blank through detaches and last-session exits.
 	__a_tmux_failures=0
 	while :; do
+		printf '\033[?25l\033[0m\033[H\033[2J\033[3J'
 		if tmux new-session -A; then
 			__a_tmux_failures=0
 		else

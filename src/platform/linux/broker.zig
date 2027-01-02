@@ -190,7 +190,86 @@ fn startGreeter(io: Io, gpa: Allocator, vt: []const u8) bool {
     return true;
 }
 
-fn startSession(io: Io, gpa: Allocator, vt: []const u8, user: []const u8) bool {
+fn waitSession(
+    child: *std.process.Child,
+    ready_fd_in: c_int,
+    ready_path: []const u8,
+    environ: std.process.Environ,
+    ready_sent: *bool,
+) bool {
+    var ready_fd = ready_fd_in;
+    defer {
+        if (ready_fd >= 0) _ = c.close(ready_fd);
+    }
+    var exited = false;
+    var status: c_int = 0;
+    while (!g_stop.load(.seq_cst)) {
+        if (ready_fd >= 0) {
+            var pfd: c.struct_pollfd = .{ .fd = ready_fd, .events = c.POLLIN, .revents = 0 };
+            const rc = c.poll(@ptrCast(&pfd), 1, 200);
+            if (rc > 0) {
+                if ((pfd.revents & c.POLLIN) != 0) {
+                    const cfd = c.accept(ready_fd, null, null);
+                    if (cfd >= 0) _ = c.close(cfd);
+                    _ = c.close(ready_fd);
+                    ready_fd = -1;
+                    proto.unlinkPath(ready_path);
+                    if (!ready_sent.*) {
+                        ready_sent.* = true;
+                        notify_mod.ready(environ);
+                        log("session first frame ready", .{});
+                    }
+                } else if ((pfd.revents & (c.POLLHUP | c.POLLERR)) != 0) {
+                    _ = c.close(ready_fd);
+                    ready_fd = -1;
+                    proto.unlinkPath(ready_path);
+                }
+            } else if (rc < 0 and std.c._errno().* != @backingInt(posix.E.INTR)) {
+                _ = c.close(ready_fd);
+                ready_fd = -1;
+                proto.unlinkPath(ready_path);
+            }
+        } else {
+            _ = c.usleep(200_000);
+        }
+        const pid = child.id orelse {
+            exited = true;
+            break;
+        };
+        const waited = c.waitpid(@intCast(pid), &status, c.WNOHANG);
+        if (waited == @as(c_int, @intCast(pid))) {
+            child.id = null;
+            exited = true;
+            break;
+        }
+        if (waited < 0 and std.c._errno().* != @backingInt(posix.E.INTR)) {
+            child.id = null;
+            exited = true;
+            break;
+        }
+    }
+    if (ready_fd >= 0) {
+        _ = c.close(ready_fd);
+        ready_fd = -1;
+        proto.unlinkPath(ready_path);
+    }
+    if (exited) {
+        const code: u32 = @intCast(@as(u32, @bitCast(status)) >> 8);
+        const sig: u32 = @intCast(@as(u32, @bitCast(status)) & 0x7f);
+        return sig == 0 and code == 0;
+    }
+    return false;
+}
+
+fn startSession(
+    io: Io,
+    gpa: Allocator,
+    environ: std.process.Environ,
+    vt: []const u8,
+    user: []const u8,
+    wait_ready: bool,
+    ready_sent: *bool,
+) bool {
     const info = lookupUser(user) orelse {
         log("unknown user {s}", .{user});
         return false;
@@ -211,7 +290,9 @@ fn startSession(io: Io, gpa: Allocator, vt: []const u8, user: []const u8) bool {
     const runtime_env = std.fmt.allocPrint(a, "--setenv=XDG_RUNTIME_DIR=/run/user/{d}", .{info.uid}) catch return false;
     const vtnr = std.fmt.allocPrint(a, "--setenv=XDG_VTNR={d}", .{vtNumber(vt)}) catch return false;
 
-    const argv = [_][]const u8{
+    var args: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer args.deinit(a);
+    args.appendSlice(a, &.{
         "/usr/bin/systemd-run",
         "--quiet",
         "--wait",
@@ -236,13 +317,61 @@ fn startSession(io: Io, gpa: Allocator, vt: []const u8, user: []const u8) bool {
         runtime_env,
         "--setenv=XDG_SEAT=seat0",
         vtnr,
+    }) catch return false;
+    // When the session is the first renderer (encrypted-boot single-password
+    // handoff), wait for its first presented frame before sending READY=1 to
+    // a@ so Plymouth keeps the splash up until the session owns the screen.
+    var ready_path: ?[]const u8 = null;
+    var ready_fd: c_int = -1;
+    if (wait_ready) {
+        const path = std.fmt.allocPrint(a, "/run/a/session-ready-{s}.sock", .{vt}) catch return false;
+        ready_path = path;
+        ready_fd = proto.listenPath(path, info.uid, info.gid) orelse blk: {
+            log("session ready socket {s} unavailable; notifying immediately", .{path});
+            break :blk -1;
+        };
+        if (ready_fd >= 0) {
+            const ready_env = std.fmt.allocPrint(a, "--setenv=A_SESSION_READY_SOCKET={s}", .{path}) catch {
+                _ = c.close(ready_fd);
+                proto.unlinkPath(path);
+                return false;
+            };
+            args.append(a, ready_env) catch {
+                _ = c.close(ready_fd);
+                proto.unlinkPath(path);
+                return false;
+            };
+        }
+    }
+    args.appendSlice(a, &.{
         "--",
         "/usr/bin/a",
         "--session",
         vt_arg,
+    }) catch {
+        if (ready_fd >= 0) _ = c.close(ready_fd);
+        if (ready_path) |p| proto.unlinkPath(p);
+        return false;
     };
     log("starting session for {s} on {s}", .{ user, vt });
-    const ok = runCommand(io, gpa, &argv, true);
+    var child = std.process.spawn(io, .{
+        .argv = args.items,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    }) catch |err| {
+        if (ready_fd >= 0) _ = c.close(ready_fd);
+        if (ready_path) |p| proto.unlinkPath(p);
+        log("failed to start session for {s}: {s}", .{ user, @errorName(err) });
+        return false;
+    };
+    if (wait_ready and ready_fd < 0) {
+        if (!ready_sent.*) {
+            ready_sent.* = true;
+            notify_mod.ready(environ);
+        }
+    }
+    const ok = waitSession(&child, ready_fd, ready_path orelse "", environ, ready_sent);
     if (!ok) log("session for {s} ended with failure", .{user});
     return ok;
 }
@@ -354,10 +483,6 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         if (pending_user) |u| {
             matched_user = u;
             pending_user = null;
-            if (!ready_sent) {
-                ready_sent = true;
-                notify_mod.ready(environ);
-            }
         } else {
             if (!startGreeter(io, gpa, vt)) {
                 _ = c.sleep(1);
@@ -378,7 +503,7 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         }
         if (matched_user) |user| {
             if (!g_stop.load(.seq_cst)) {
-                _ = startSession(io, gpa, vt, user);
+                _ = startSession(io, gpa, environ, vt, user, !ready_sent, &ready_sent);
                 log("session ended for {s}", .{user});
             }
         }

@@ -761,6 +761,10 @@ const DrmApp = struct {
     malloc_trimmed: bool = false,
     dirty: bool = true,
     render_retry_ms: u64 = 0,
+    /// When enabling the seat fails (for example a DRM master race while
+    /// Plymouth or the previous renderer is still releasing it), retry instead
+    /// of leaving the display black for the rest of the process lifetime.
+    seat_retry_ms: u64 = 0,
     held_dirty: bool = false,
     blink_on: bool = true,
     blink_next_ms: u64 = 0,
@@ -1058,11 +1062,13 @@ const DrmApp = struct {
 
     fn onEnable(ctx: ?*anyopaque) void {
         const self: *DrmApp = @ptrCast(@alignCast(ctx.?));
+        self.seat_retry_ms = 0;
         self.enableSession();
     }
 
     fn onDisable(ctx: ?*anyopaque) void {
         const self: *DrmApp = @ptrCast(@alignCast(ctx.?));
+        self.seat_retry_ms = 0;
         // Switching away from the VT locks an active login session.
         if (self.session_mode and self.cfg.console.lock_on_vt_switch and self.canLock()) self.lockScreen();
         self.disableSession();
@@ -1133,10 +1139,12 @@ const DrmApp = struct {
     fn enableSession(self: *DrmApp) void {
         if (self.active) return;
         self.enableSessionInner() catch |err| {
-            log("seat enable failed: {s}", .{@errorName(err)});
+            log("seat enable failed: {s}; retrying", .{@errorName(err)});
             self.teardownSession();
+            self.seat_retry_ms = nowMs() + 500;
             return;
         };
+        self.seat_retry_ms = 0;
         self.active = true;
         self.dpms_off = false;
         self.dpms_blank_attempted = false;
@@ -1506,6 +1514,10 @@ const DrmApp = struct {
     /// idle console stay fully asleep between events (no 20 Hz polling).
     fn nextWakeMs(self: *DrmApp, now: u64) ?u64 {
         var next: ?u64 = null;
+        if (!self.active and self.seat_retry_ms != 0) {
+            if (self.seat_retry_ms <= now) return now;
+            next = earlierDeadline(next, self.seat_retry_ms);
+        }
         if (self.pty_eof and !self.child_exited) next = earlierDeadline(next, now +| 50);
         if (self.repeat_key) |r| next = earlierDeadline(next, r.next_ms);
         if (self.dirty and self.active and !self.dpms_off and !self.sleeping) {
@@ -1688,6 +1700,10 @@ const DrmApp = struct {
     }
 
     fn runTimers(self: *DrmApp, now: u64) void {
+        // Retry a failed seat enable (transient DRM master or device race).
+        if (!self.active and self.seat_retry_ms != 0 and now >= self.seat_retry_ms and self.session.isActive()) {
+            self.enableSession();
+        }
         // Reconnect logind after a bus failure and keep a sleep delay
         // inhibitor armed while awake.
         if (!self.logind.isActive() and now >= self.logind_retry_ms) {
@@ -2195,6 +2211,14 @@ const DrmApp = struct {
                 self.notify_ready_sent = true;
             }
             return;
+        }
+        if (self.session_mode) {
+            if (std.process.Environ.getPosix(self.environ, "A_SESSION_READY_SOCKET")) |path| {
+                if (path.len > 0) {
+                    if (broker_proto.sendReadyPath(path)) self.notify_ready_sent = true;
+                    return;
+                }
+            }
         }
         self.notify_ready_sent = true;
         notify_mod.ready(self.environ);
