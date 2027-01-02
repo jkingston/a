@@ -765,6 +765,10 @@ const DrmApp = struct {
     /// Plymouth or the previous renderer is still releasing it), retry instead
     /// of leaving the display black for the rest of the process lifetime.
     seat_retry_ms: u64 = 0,
+    /// Consecutive GPU present failures; after a short retry window switch to
+    /// the CPU presenter so a scanout/modifier problem cannot leave the screen
+    /// black indefinitely.
+    gpu_present_failures: u32 = 0,
     held_dirty: bool = false,
     blink_on: bool = true,
     blink_next_ms: u64 = 0,
@@ -1087,6 +1091,7 @@ const DrmApp = struct {
     /// presenter (EGL/GBM), then the seat device. Idempotent.
     fn teardownSession(self: *DrmApp) void {
         self.active = false;
+        self.gpu_present_failures = 0;
         if (self.input_ctx) |*ctx| {
             ctx.pause();
             // Key releases that happen while the VT is away are not
@@ -1312,12 +1317,14 @@ const DrmApp = struct {
         }
         self.presenter.deinit();
         self.gpu_active = false;
+        self.gpu_present_failures = 0;
         self.out.ensureDumbBuffers() catch |err| {
             log("CPU fallback dumb buffers unavailable: {s}", .{@errorName(err)});
         };
         self.ensureCpuFrame() catch |err| log("CPU frame allocation failed: {s}", .{@errorName(err)});
         _ = mallopt(M_TRIM_THRESHOLD, 64 * 1024);
         _ = malloc_trim(0);
+        self.render_retry_ms = 0;
         self.dirty = true;
     }
 
@@ -2143,9 +2150,16 @@ const DrmApp = struct {
                 };
                 self.stats.last_frame = gpu.stats;
                 self.presenter.present(&self.out) catch |err| {
-                    self.renderFailed("present failed", err);
+                    self.gpu_present_failures += 1;
+                    if (self.gpu_present_failures >= 2) {
+                        log("GPU present failed repeatedly ({s}); switching to CPU renderer", .{@errorName(err)});
+                        self.fallbackToCpu();
+                    } else {
+                        self.renderFailed("present failed", err);
+                    }
                     return;
                 };
+                self.gpu_present_failures = 0;
                 self.stats.gpu_frames += 1;
                 if (self.out.fb_count > 0) self.out.releaseDumbBuffers();
                 if (!self.malloc_trimmed) {

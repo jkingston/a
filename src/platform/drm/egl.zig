@@ -40,6 +40,7 @@
 const std = @import("std");
 const c = @import("c");
 const output = @import("output.zig");
+const modifier_mod = @import("modifier.zig");
 
 fn logErr(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
@@ -74,6 +75,8 @@ pub const Presenter = struct {
     /// Front buffer currently on screen (GBM BO + DRM framebuffer id).
     current_bo: ?*c.struct_gbm_bo = null,
     current_fb_id: u32 = 0,
+    /// How the GBM surface's buffer layout/modifier contract was established.
+    surface_mode: modifier_mod.SurfaceMode = .implicit,
 
     version_buf: [128]u8 = undefined,
     version_len: usize = 0,
@@ -121,7 +124,8 @@ pub const Presenter = struct {
         // garbage/DRM_FORMAT_MOD_INVALID and KMS scans the buffer with the
         // wrong layout (black/corrupt output on Intel). DRM_FORMAT_MOD_LINEAR
         // is 0 and supported by every KMS primary plane.
-        const linear_modifiers = [_]u64{0};
+        const linear_modifiers = [_]u64{modifier_mod.linear};
+        var surface_mode: modifier_mod.SurfaceMode = .explicit_linear;
         var surface = c.gbm_surface_create_with_modifiers2(
             self.gbm,
             width,
@@ -134,6 +138,7 @@ pub const Presenter = struct {
         if (surface == null) {
             // Older drivers/GBM implementations without modifier surfaces:
             // request linear tiling explicitly through the legacy API.
+            surface_mode = .linear_flag;
             surface = c.gbm_surface_create(
                 self.gbm,
                 width,
@@ -143,6 +148,7 @@ pub const Presenter = struct {
             );
         }
         if (surface == null) {
+            surface_mode = .implicit;
             surface = c.gbm_surface_create(
                 self.gbm,
                 width,
@@ -153,6 +159,7 @@ pub const Presenter = struct {
         }
         if (surface == null) return error.GbmSurfaceCreateFailed;
         self.gbm_surface = surface;
+        self.surface_mode = surface_mode;
 
         // --- EGL display ---------------------------------------------------
         var display: c.EGLDisplay = c.eglGetPlatformDisplay(
@@ -243,7 +250,7 @@ pub const Presenter = struct {
         const new_bo = c.gbm_surface_lock_front_buffer(self.gbm_surface) orelse {
             return error.GbmLockFrontBufferFailed;
         };
-        const fb_id = addFb2FromBo(out.fd, new_bo) catch |err| {
+        const fb_id = addFb2FromBo(out.fd, new_bo, self.surface_mode) catch |err| {
             c.gbm_surface_release_buffer(self.gbm_surface, new_bo);
             return err;
         };
@@ -331,9 +338,12 @@ fn chooseConfig(display: c.EGLDisplay, es3: bool) ?c.EGLConfig {
     return config;
 }
 
-/// Wrap a GBM BO in a DRM framebuffer using AddFB2WithModifiers when the BO
-/// reports a real modifier (tiled/compressed), else plain AddFB2.
-pub fn addFb2FromBo(fd: c_int, bo: *c.struct_gbm_bo) !u32 {
+/// Wrap a GBM BO in a DRM framebuffer according to the surface's modifier
+/// contract. Linear/implicit layouts use plain AddFB2; a valid non-linear
+/// modifier uses AddFB2WithModifiers and is never silently downgraded to a
+/// plain framebuffer (which would make KMS scan tiled memory with the wrong
+/// layout).
+pub fn addFb2FromBo(fd: c_int, bo: *c.struct_gbm_bo, mode: modifier_mod.SurfaceMode) !u32 {
     var handles = [_]u32{ c.gbm_bo_get_handle(bo).u32, 0, 0, 0 };
     var pitches = [_]u32{ c.gbm_bo_get_stride(bo), 0, 0, 0 };
     var offsets = [_]u32{ c.gbm_bo_get_offset(bo, 0), 0, 0, 0 };
@@ -342,20 +352,19 @@ pub fn addFb2FromBo(fd: c_int, bo: *c.struct_gbm_bo) !u32 {
     const height = c.gbm_bo_get_height(bo);
     const format = c.gbm_bo_get_format(bo);
     const modifier = c.gbm_bo_get_modifier(bo);
-    // DRM_FORMAT_MOD_INVALID = (1ULL << 56) - 1 and DRM_FORMAT_MOD_LINEAR = 0;
-    // the kernel macros do not survive translate-c, so spell out the ABI values.
-    const invalid_mod: u64 = (@as(u64, 1) << 56) - 1;
-    const linear_mod: u64 = 0;
+
+    const action = modifier_mod.addFbAction(modifier, mode) catch |err| {
+        logErr(
+            "rejecting GBM buffer: {d}x{d} fmt=0x{x} modifier=0x{x} does not match {s} contract\n",
+            .{ width, height, format, modifier, @tagName(mode) },
+        );
+        return err;
+    };
 
     var fb_id: u32 = 0;
-    var rc: c_int = undefined;
-    if (modifier == invalid_mod or modifier == linear_mod) {
-        // Linear (or unspecified) layout: plain AddFB2. Passing
-        // DRM_MODE_FB_MODIFIERS to a driver that did not advertise IN_FORMATS
-        // (e.g. vkms, some simpledrm setups) is rejected with EINVAL.
-        rc = c.drmModeAddFB2(fd, width, height, format, &handles, &pitches, &offsets, &fb_id, 0);
-    } else {
-        rc = c.drmModeAddFB2WithModifiers(
+    const rc: c_int = switch (action) {
+        .plain => c.drmModeAddFB2(fd, width, height, format, &handles, &pitches, &offsets, &fb_id, 0),
+        .modifiers => c.drmModeAddFB2WithModifiers(
             fd,
             width,
             height,
@@ -366,16 +375,12 @@ pub fn addFb2FromBo(fd: c_int, bo: *c.struct_gbm_bo) !u32 {
             &modifier,
             &fb_id,
             @intCast(c.DRM_MODE_FB_MODIFIERS),
-        );
-        if (rc != 0) {
-            // Last-resort fallback for drivers that reject the modifiers flag.
-            rc = c.drmModeAddFB2(fd, width, height, format, &handles, &pitches, &offsets, &fb_id, 0);
-        }
-    }
+        ),
+    };
     if (rc != 0) {
         logErr(
-            "AddFB2 failed: {d}x{d} fmt=0x{x} handle={d} pitch={d} offset={d} modifier=0x{x} errno={d}\n",
-            .{ width, height, format, handles[0], pitches[0], offsets[0], modifier, std.c._errno().* },
+            "AddFB2 failed: {d}x{d} fmt=0x{x} handle={d} pitch={d} offset={d} modifier=0x{x} mode={s} errno={d}\n",
+            .{ width, height, format, handles[0], pitches[0], offsets[0], modifier, @tagName(mode), std.c._errno().* },
         );
         return error.AddFb2Failed;
     }
