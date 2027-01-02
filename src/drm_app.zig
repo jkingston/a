@@ -2935,7 +2935,10 @@ const DrmApp = struct {
     }
 
     fn lockCenterX(cols: u32, text: []const u8) u32 {
-        const w: u32 = @intCast(text.len);
+        var w: u32 = 0;
+        var view = std.unicode.Utf8View.init(text) catch return 0;
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| w += grid.codepointWidth(cp);
         return if (cols > w) (cols - w) / 2 else 0;
     }
 
@@ -2955,12 +2958,16 @@ const DrmApp = struct {
             const checking = "Checking password...";
             grid.putText(cells, cols, rows, lockCenterX(cols, checking), y + 2, checking, normal);
         } else {
-            const mask = "*+";
-            var bullets_buf: [256]u8 = undefined;
-            const n: usize = @min(self.lock_len, bullets_buf.len);
-            for (0..n) |i| bullets_buf[i] = mask[i % mask.len];
-            if (n > 0) {
-                grid.putText(cells, cols, rows, lockCenterX(cols, bullets_buf[0..n]), y + 2, bullets_buf[0..n], normal);
+            const mask = "●";
+            var bullets_buf: [512]u8 = undefined;
+            const n: usize = @min(self.lock_len, bullets_buf.len / mask.len);
+            var blen: usize = 0;
+            for (0..n) |_| {
+                @memcpy(bullets_buf[blen..][0..mask.len], mask);
+                blen += mask.len;
+            }
+            if (blen > 0) {
+                grid.putText(cells, cols, rows, lockCenterX(cols, bullets_buf[0..blen]), y + 2, bullets_buf[0..blen], normal);
             }
             if (self.lock_error) {
                 const err = "Authentication failed. Try again.";
