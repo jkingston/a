@@ -183,57 +183,70 @@ fn validLoginUser(user: []const u8) bool {
     return true;
 }
 
-/// Resolve the single-password boot handoff: consume the LUKS passphrase
-/// cached by systemd-cryptsetup, verify it through the login PAM stack, and
-/// return the configured user when it authenticates. The cached key is
-/// invalidated whether authentication succeeds or fails.
-fn bootHandoffUser(environ: std.process.Environ) ?[]const u8 {
+fn configuredLoginUser(environ: std.process.Environ) ?[]const u8 {
     const raw = std.process.Environ.getPosix(environ, "A_LOGIN_USER") orelse return null;
     const user = std.mem.trim(u8, raw, " \t\r\n");
     if (!validLoginUser(user)) {
         log("ignoring invalid A_LOGIN_USER", .{});
         return null;
     }
-    var pass = keyring_mod.readBootPassphrase() catch {
-        log("single-password login unavailable for {s}: no cached boot passphrase", .{user});
-        return null;
-    };
-    defer pass.deinit();
-    if (!pam_auth.authenticate(user, pass.slice())) {
-        log("cached boot passphrase rejected for {s}; showing login prompt", .{user});
-        return null;
-    }
-    log("single-password boot login for {s}", .{user});
     return user;
 }
 
+/// Consume the LUKS passphrase cached by systemd-cryptsetup and verify it
+/// through the login PAM stack. Returns true only when it authenticates the
+/// configured console user; the cached key is invalidated either way.
+fn bootHandoffUser(user: []const u8) bool {
+    var pass = keyring_mod.readBootPassphrase() catch return false;
+    defer pass.deinit();
+    if (!pam_auth.authenticate(user, pass.slice())) {
+        log("cached boot passphrase rejected for {s}; showing login prompt", .{user});
+        return false;
+    }
+    log("single-password boot login for {s}", .{user});
+    return true;
+}
+
+const LoginSpawn = union(enum) {
+    /// /bin/login -p (no configured single user)
+    plain,
+    /// /bin/login -p USER: hidden behind a's own password gate, or a manual
+    /// username-prefilled fallback; login only prompts for the password.
+    prompt: []const u8,
+    /// /bin/login -p -f USER: PAM authentication already succeeded.
+    trusted: []const u8,
+};
+
 /// Spawn `/bin/login` on a fresh PTY with a clean session environment.
-/// `boot_handoff` is true only for the initial login spawn: if the boot
-/// passphrase authenticates `A_LOGIN_USER`, `/bin/login -f <user> -p` skips
-/// the duplicate password prompt. Respawns after logout always use plain
-/// `/bin/login -p`. XDG_SEAT/XDG_VTNR describe the console so pam_systemd
-/// registers the authenticated user's session correctly.
+/// XDG_SEAT/XDG_VTNR describe the console so pam_systemd registers the
+/// authenticated user's session correctly.
 fn spawnLoginPty(
     gpa: Allocator,
     environ: std.process.Environ,
     cols: u16,
     rows: u16,
     vt_name: []const u8,
-    boot_handoff: bool,
+    spawn: LoginSpawn,
 ) !pty_mod.Pty {
-    const handoff_user: ?[]const u8 = if (boot_handoff) bootHandoffUser(environ) else null;
-    var argv_buf: [4][]const u8 = undefined;
+    var argv_buf: [5][]const u8 = undefined;
     var argc: usize = 0;
     argv_buf[argc] = "/bin/login";
     argc += 1;
-    if (handoff_user) |user| {
-        argv_buf[argc] = "-f";
-        argc += 1;
-        argv_buf[argc] = user;
-        argc += 1;
-    }
     argv_buf[argc] = "-p";
     argc += 1;
+    switch (spawn) {
+        .plain => {},
+        .prompt => |user| {
+            argv_buf[argc] = user;
+            argc += 1;
+        },
+        .trusted => |user| {
+            argv_buf[argc] = "-f";
+            argc += 1;
+            argv_buf[argc] = user;
+            argc += 1;
+        },
+    }
     var vtnr_buf: [32]u8 = undefined;
     var vtnr: ?[]const u8 = null;
     if (std.mem.startsWith(u8, vt_name, "tty")) {
@@ -752,6 +765,9 @@ const DrmApp = struct {
     child_exited: bool = false,
     exit_status: ?pty_mod.ExitStatus = null,
     login_mode: bool = false,
+    /// True while a's own single-user password gate is shown before a
+    /// `--login` child is allowed to run as the configured user.
+    login_gate: bool = false,
     respawn_at_ms: u64 = 0,
     /// VT instance name (`tty1`, ...) when running on a named console.
     vt_name_buf: [32]u8 = undefined,
@@ -918,12 +934,21 @@ const DrmApp = struct {
         // root getty replacement service) spawn `/bin/login -p`; otherwise
         // run the configured shell (config.shell.command -> $SHELL -> /bin/sh).
         const login_mode = cli.login;
+        const login_user: ?[]const u8 = if (login_mode) configuredLoginUser(environ) else null;
+        var login_gate_initial = false;
         var owned_argv: ?[]const []const u8 = null;
         if (cli.command.len == 0 and !login_mode) owned_argv = try cfg.shellArgv(gpa, environ);
         defer if (owned_argv) |a| core.Config.freeShellArgv(gpa, a);
-        var pty = if (login_mode)
-            try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, true)
-        else blk: {
+        var pty = if (login_mode) blk: {
+            if (login_user) |user| {
+                if (bootHandoffUser(user)) {
+                    break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .trusted = user });
+                }
+                login_gate_initial = true;
+                break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .{ .prompt = user });
+            }
+            break :blk try spawnLoginPty(gpa, environ, cols0, rows0, vt_name.?, .plain);
+        } else blk: {
             const argv: []const []const u8 = if (cli.command.len > 0) cli.command else owned_argv.?;
             break :blk try pty_mod.spawn(gpa, environ, .{
                 .argv = argv,
@@ -1051,6 +1076,9 @@ const DrmApp = struct {
                 app.publishControlPts();
             } else {
                 app.removeControlPts();
+            }
+            if (login_gate_initial) {
+                if (login_user) |user| app.beginLoginGate(user);
             }
             app.feedIssue();
         } else {
@@ -2079,7 +2107,9 @@ const DrmApp = struct {
             self.respawn_at_ms = nowMs() + 1000;
             return;
         };
-        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), false) catch |err| {
+        const login_user: ?[]const u8 = configuredLoginUser(self.environ);
+        const spawn: LoginSpawn = if (login_user) |user| .{ .prompt = user } else .plain;
+        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), spawn) catch |err| {
             new_term.deinit();
             log("login respawn failed: {s}", .{@errorName(err)});
             self.respawn_at_ms = nowMs() + 1000;
@@ -2114,7 +2144,11 @@ const DrmApp = struct {
         self.repeat_key = null;
         self.pointer_mods = .{};
         self.consumed_keys = @splat(false);
-        self.feedIssue();
+        if (login_user) |user| {
+            self.beginLoginGate(user);
+        } else {
+            self.feedIssue();
+        }
         self.blink_on = true;
         self.blink_next_ms = nowMs() + blink_period_ms;
         self.last_activity_ms = nowMs();
@@ -2585,10 +2619,94 @@ const DrmApp = struct {
     fn clearLockState(self: *DrmApp) void {
         self.cancelPamCheck();
         self.locked = false;
+        self.login_gate = false;
         self.lock_checking = false;
         self.lock_len = 0;
         self.lock_error = false;
         secureZeroBytes(&self.lock_input);
+    }
+
+    /// Show a's own minimal single-user login prompt. The hidden `/bin/login`
+    /// child behind it only becomes the session after PAM accepts the password.
+    fn beginLoginGate(self: *DrmApp, user: []const u8) void {
+        self.copyLockUserName(user);
+        self.session_uid = null;
+        self.cancelPamCheck();
+        self.login_gate = true;
+        self.locked = true;
+        self.lock_checking = false;
+        self.lock_len = 0;
+        self.lock_error = false;
+        secureZeroBytes(&self.lock_input);
+        self.repeat_key = null;
+        self.last_activity_ms = nowMs();
+        self.dirty = true;
+    }
+
+    /// PAM accepted the gate password: replace the hidden login child with a
+    /// pre-authenticated `/bin/login -f USER -p` session on a fresh VT grid.
+    fn completeLoginGate(self: *DrmApp) void {
+        if (self.lock_user_len == 0) {
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        }
+        var new_term = vt.Terminal.init(self.gpa, app_mod.terminalOptions(
+            self.cols,
+            self.rows,
+            self.cell_w_px,
+            self.cell_h_px,
+            &self.cfg,
+            &self.core_theme,
+            self.appearance,
+            &self.vt_palette,
+        )) catch |err| {
+            log("login terminal init failed: {s}", .{@errorName(err)});
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        };
+        const new_pty = spawnLoginPty(self.gpa, self.environ, self.cols, self.rows, self.vtName(), .{
+            .trusted = self.lock_user_buf[0..self.lock_user_len],
+        }) catch |err| {
+            new_term.deinit();
+            log("login spawn failed: {s}", .{@errorName(err)});
+            self.lock_error = true;
+            self.dirty = true;
+            return;
+        };
+        var old_term = self.term;
+        var old_pty = self.pty;
+        self.term = new_term;
+        self.pty = new_pty;
+        self.publishControlPts();
+        old_pty.signal(posix.SIG.HUP);
+        old_term.deinit();
+        old_pty.deinit();
+        // Reap the hidden login waiting behind the gate so it cannot linger
+        // as a zombie for the lifetime of the console service.
+        _ = old_pty.wait() catch {};
+
+        self.login_gate = false;
+        self.locked = false;
+        self.lock_checking = false;
+        self.lock_len = 0;
+        self.lock_error = false;
+        secureZeroBytes(&self.lock_input);
+        self.login_started_ms = nowMs();
+        self.respawn_at_ms = 0;
+        self.respawn_delay_ms = 300;
+        self.pty_eof = false;
+        self.child_exited = false;
+        self.exit_status = null;
+        self.repeat_key = null;
+        self.pointer_mods = .{};
+        self.consumed_keys = @splat(false);
+        self.blink_on = true;
+        self.blink_next_ms = nowMs() + blink_period_ms;
+        self.last_activity_ms = nowMs();
+        self.dirty = true;
+        log("console login for {s}", .{self.lock_user_buf[0..self.lock_user_len]});
     }
 
     fn handleLogindEvent(self: *DrmApp, ev: logind_mod.Event) void {
@@ -2759,7 +2877,11 @@ const DrmApp = struct {
         self.pam_pipe_fd = -1;
         self.lock_checking = false;
         if (n == 1 and byte[0] == 1) {
-            self.unlockScreen();
+            if (self.login_gate) {
+                self.completeLoginGate();
+            } else {
+                self.unlockScreen();
+            }
         } else {
             self.lock_error = true;
             self.last_activity_ms = now_ms;
@@ -2833,9 +2955,10 @@ const DrmApp = struct {
             const checking = "Checking password...";
             grid.putText(cells, cols, rows, lockCenterX(cols, checking), y + 2, checking, normal);
         } else {
+            const mask = "*+";
             var bullets_buf: [256]u8 = undefined;
             const n: usize = @min(self.lock_len, bullets_buf.len);
-            @memset(bullets_buf[0..n], '*');
+            for (0..n) |i| bullets_buf[i] = mask[i % mask.len];
             if (n > 0) {
                 grid.putText(cells, cols, rows, lockCenterX(cols, bullets_buf[0..n]), y + 2, bullets_buf[0..n], normal);
             }

@@ -1127,14 +1127,14 @@ EOF
 # keeps the entered passphrase in root's user keyring for a --login.
 a-root UUID=$LUKS_UUID none x-initrd.attach,discard,password-cache=yes
 EOF
-		twrite /etc/a/session.conf 644 <<EOF
-# Written by a-install --encrypt: first-login single-password handoff user.
-# a --login consumes the cached boot passphrase once, validates it through the
-# login PAM stack and starts /bin/login -f for this user; fallback is the
-# normal login prompt.
+	fi
+	# Single-user console: a shows its own password prompt (or consumes the
+	# cached LUKS passphrase) and starts /bin/login -f for this user, so there
+	# is no username prompt and no second password prompt on encrypted boot.
+	twrite /etc/a/session.conf 644 <<EOF
+# Written by a-install: single-user console login target.
 A_LOGIN_USER=$USER_NAME
 EOF
-	fi
 }
 
 write_base_config() {

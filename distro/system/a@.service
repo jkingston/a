@@ -13,9 +13,10 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-# Getty replacement: runs as root to own the DRM output and VT, spawns
-# `/bin/login -p` on a PTY, and respawns it on logout. User shells are
-# authenticated by login(1)/PAM and never run as root.
+# Getty replacement: runs as root to own the DRM output and VT. With
+# A_LOGIN_USER from /etc/a/session.conf, a shows a single-user password gate
+# (or consumes the cached LUKS passphrase) and starts /bin/login -f on a PTY;
+# user shells never run as root.
 TTYPath=/dev/%I
 TTYReset=yes
 TTYVHangup=yes

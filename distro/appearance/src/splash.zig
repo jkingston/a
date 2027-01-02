@@ -23,6 +23,10 @@ pub const styles = [_][]const u8{ "prompt", "bootlog", "banner", "minimal" };
 pub const default_theme = "a";
 pub const default_source_id = "solarized-dark";
 pub const default_style = "prompt";
+/// Repeated glyph sequence for typed password characters. ASCII-only so it
+/// survives the initramfs font subset; alternating star/spark reads as a
+/// password mask without looking like bare hashes.
+pub const password_mask = "*+";
 
 const SplashError = error{ MissingColor, OutOfMemory, WriteFailed };
 
@@ -206,8 +210,15 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
     // Password dialog: prompt + `*` bullets.
     try writeTextImage(w, "dialog_img", " ", fg, p.font_dialog, "center");
     try w.writeAll("dialog_sprite = Sprite(dialog_img);\ndialog_sprite.SetOpacity(0);\n");
-    try writeTextImage(w, "bullet_img", "*", accent, p.font_dialog, "left");
-    try w.writeAll("for (index = 0; index < 64; index = index + 1)\n  {\n    bullet_sprite[index] = Sprite(bullet_img);\n    bullet_sprite[index].SetOpacity(0);\n  }\n");
+    for (0..64) |i| {
+        var name_buf: [32]u8 = undefined;
+        const glyph = password_mask[i % password_mask.len ..][0..1];
+        const name = try std.fmt.bufPrint(&name_buf, "bullet_img_{d}", .{i});
+        try writeTextImage(w, name, glyph, accent, p.font_dialog, "left");
+    }
+    for (0..64) |i| {
+        try w.print("bullet_sprite[{d}] = Sprite(bullet_img_{d});\nbullet_sprite[{d}].SetOpacity(0);\n", .{ i, i, i });
+    }
     if (std.mem.eql(u8, p.kind, "bootlog")) {
         try w.writeAll("line_h = 0;\n");
     }
@@ -260,6 +271,13 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
         \\        main_sprite.SetOpacity(0);
         \\        cursor_sprite.SetOpacity(0);
         \\        sub_sprite.SetOpacity(0);
+        \\        open_sprite.SetOpacity(0);
+        \\        close_sprite.SetOpacity(0);
+        \\        for (index = 0; index < global.segments; index = index + 1)
+        \\          {
+        \\            seg_on[index].SetOpacity(0);
+        \\            seg_off[index].SetOpacity(0);
+        \\          }
         \\        if (global.kind == "bootlog")
         \\          {
         \\            header_sprite.SetOpacity(0);
@@ -273,7 +291,7 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
         \\        dlg_w = dialog_img.GetWidth();
         \\        dlg_y = h * 0.43 - dialog_img.GetHeight() / 2;
         \\        dialog_sprite.SetPosition(cx - dlg_w / 2, dlg_y, 20);
-        \\        bul_w = bullet_img.GetWidth();
+        \\        bul_w = bullet_img_0.GetWidth();
         \\        bul_total = global.bullet_count * (bul_w + 4);
         \\        y = dlg_y + dialog_img.GetHeight() + 12;
         \\        for (index = 0; index < global.bullet_count; index = index + 1)
@@ -284,6 +302,8 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
         \\    else
         \\      {
         \\        dialog_sprite.SetOpacity(0);
+        \\        open_sprite.SetOpacity(1);
+        \\        close_sprite.SetOpacity(1);
         \\        if (global.kind == "bootlog")
         \\          {
         \\            sub_sprite.SetOpacity(0);
@@ -352,18 +372,21 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
         \\    blink = (Math.Cos(global.angle) + 1) / 2;
         \\    if (global.status == "normal")
         \\      cursor_sprite.SetOpacity(0.35 + blink * 0.65);
-        \\    lit = Math.Int(global.progress * global.segments + 0.999);
-        \\    for (index = 0; index < global.segments; index = index + 1)
+        \\    if (global.status != "password")
         \\      {
-        \\        if (index < lit)
+        \\        lit = Math.Int(global.progress * global.segments + 0.999);
+        \\        for (index = 0; index < global.segments; index = index + 1)
         \\          {
-        \\            seg_on[index].SetOpacity(1);
-        \\            seg_off[index].SetOpacity(0);
-        \\          }
-        \\        else
-        \\          {
-        \\            seg_on[index].SetOpacity(0);
-        \\            seg_off[index].SetOpacity(1);
+        \\            if (index < lit)
+        \\              {
+        \\                seg_on[index].SetOpacity(1);
+        \\                seg_off[index].SetOpacity(0);
+        \\              }
+        \\            else
+        \\              {
+        \\                seg_on[index].SetOpacity(0);
+        \\                seg_off[index].SetOpacity(1);
+        \\              }
         \\          }
         \\      }
         \\    layout();

@@ -280,7 +280,7 @@ if [[ -r /etc/crypttab ]] && grep -qE '^[[:space:]]*[^#].*x-initrd\.attach' /etc
 		fail "LUKS root in /etc/crypttab but mkinitcpio hooks lack sd-encrypt"
 	fi
 	if [[ -s /etc/a/session.conf ]] && grep -q '^A_LOGIN_USER=' /etc/a/session.conf; then
-		ok "single-password login user configured (/etc/a/session.conf)"
+		ok "single-user login configured (/etc/a/session.conf)"
 	else
 		warn "encrypted root but /etc/a/session.conf has no A_LOGIN_USER (login will ask twice)"
 	fi
