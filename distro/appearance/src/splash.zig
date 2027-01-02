@@ -203,10 +203,12 @@ fn renderScript(a: std.mem.Allocator, th: *const theme_mod.Theme, style: []const
         \\
     );
 
-    // Password dialog: prompt + filled-circle bullets.
+    // Password dialog: prompt + filled-circle bullets rendered from a small
+    // generated PNG (initramfs Plymouth fonts are not guaranteed to carry
+    // U+25CF, and missing glyphs turn into tofu boxes).
     try writeTextImage(w, "dialog_img", " ", fg, p.font_dialog, "center");
     try w.writeAll("dialog_sprite = Sprite(dialog_img);\ndialog_sprite.SetOpacity(0);\n");
-    try writeTextImage(w, "bullet_img", "●", accent, p.font_dialog, "left");
+    try w.writeAll("bullet_img = Image(\"bullet.png\");\n");
     try w.writeAll("for (index = 0; index < 64; index = index + 1)\n  {\n    bullet_sprite[index] = Sprite(bullet_img);\n    bullet_sprite[index].SetOpacity(0);\n  }\n");
     if (std.mem.eql(u8, p.kind, "bootlog")) {
         try w.writeAll("line_h = 0;\n");
@@ -469,6 +471,121 @@ fn renderPlymouthFile(
     , .{ th.meta.name, style, th.meta.name, style, name, name });
 }
 
+fn crc32(data: []const u8) u32 {
+    var crc: u32 = 0xffffffff;
+    for (data) |b| {
+        crc ^= b;
+        var i: usize = 0;
+        while (i < 8) : (i += 1) {
+            crc = if ((crc & 1) != 0) (crc >> 1) ^ 0xedb88320 else crc >> 1;
+        }
+    }
+    return ~crc;
+}
+
+fn adler32(data: []const u8) u32 {
+    var a: u32 = 1;
+    var b: u32 = 0;
+    for (data) |byte| {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+    }
+    return (b << 16) | a;
+}
+
+fn appendU32Be(out: *std.ArrayList(u8), alloc: std.mem.Allocator, v: u32) !void {
+    try out.append(alloc, @intCast((v >> 24) & 0xff));
+    try out.append(alloc, @intCast((v >> 16) & 0xff));
+    try out.append(alloc, @intCast((v >> 8) & 0xff));
+    try out.append(alloc, @intCast(v & 0xff));
+}
+
+fn appendChunk(out: *std.ArrayList(u8), alloc: std.mem.Allocator, tag: *const [4]u8, data: []const u8) !void {
+    try appendU32Be(out, alloc, @intCast(data.len));
+    try out.appendSlice(alloc, tag);
+    try out.appendSlice(alloc, data);
+    var crc: u32 = 0xffffffff;
+    for (tag) |b| {
+        crc ^= b;
+        var i: usize = 0;
+        while (i < 8) : (i += 1) crc = if ((crc & 1) != 0) (crc >> 1) ^ 0xedb88320 else crc >> 1;
+    }
+    for (data) |b| {
+        crc ^= b;
+        var i: usize = 0;
+        while (i < 8) : (i += 1) crc = if ((crc & 1) != 0) (crc >> 1) ^ 0xedb88320 else crc >> 1;
+    }
+    try appendU32Be(out, alloc, ~crc);
+}
+
+fn bulletDiameter(style: []const u8) u32 {
+    const p = styleConfig(style);
+    var it = std.mem.tokenizeScalar(u8, p.font_dialog, ' ');
+    var last: []const u8 = "22";
+    while (it.next()) |tok| last = tok;
+    const size = std.fmt.parseInt(u32, last, 10) catch 22;
+    return @max(8, @min(32, size * 55 / 100));
+}
+
+/// Generate an anti-aliased filled circle as a compact RGBA PNG (stored zlib
+/// block). The accent color matches the rest of the theme exactly.
+fn renderBulletPng(a: std.mem.Allocator, rgb: color.Rgb, diameter: u32) ![]u8 {
+    const d = diameter;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    var y: u32 = 0;
+    while (y < d) : (y += 1) {
+        try raw.append(a, 0); // PNG filter: none
+        var x: u32 = 0;
+        while (x < d) : (x += 1) {
+            const cx: f64 = @as(f64, @floatFromInt(x)) + 0.5 - @as(f64, @floatFromInt(d)) / 2.0;
+            const cy: f64 = @as(f64, @floatFromInt(y)) + 0.5 - @as(f64, @floatFromInt(d)) / 2.0;
+            const dist = @sqrt(cx * cx + cy * cy);
+            const radius = @as(f64, @floatFromInt(d)) / 2.0 - 0.5;
+            const cov = std.math.clamp(radius - dist + 0.5, 0.0, 1.0);
+            try raw.append(a, rgb.r);
+            try raw.append(a, rgb.g);
+            try raw.append(a, rgb.b);
+            try raw.append(a, @intFromFloat(@round(cov * 255.0)));
+        }
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, &[_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a });
+    var ihdr: [13]u8 = undefined;
+    ihdr[0] = 0;
+    ihdr[1] = 0;
+    ihdr[2] = 0;
+    ihdr[3] = @intCast(d);
+    ihdr[4] = 0;
+    ihdr[5] = 0;
+    ihdr[6] = 0;
+    ihdr[7] = @intCast(d);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    try appendChunk(&out, a, "IHDR", &ihdr);
+
+    var zdata: std.ArrayList(u8) = .empty;
+    defer zdata.deinit(a);
+    try zdata.appendSlice(a, &[_]u8{ 0x78, 0x01 });
+    const len: u16 = @intCast(raw.items.len);
+    try zdata.append(a, 0x01); // final stored block
+    try zdata.append(a, @intCast(len & 0xff));
+    try zdata.append(a, @intCast(len >> 8));
+    const nlen: u16 = ~len;
+    try zdata.append(a, @intCast(nlen & 0xff));
+    try zdata.append(a, @intCast(nlen >> 8));
+    try zdata.appendSlice(a, raw.items);
+    try appendU32Be(&zdata, a, adler32(raw.items));
+    try appendChunk(&out, a, "IDAT", zdata.items);
+    try appendChunk(&out, a, "IEND", &.{});
+    return out.toOwnedSlice(a);
+}
+
 fn writeTheme(
     a: std.mem.Allocator,
     io: Io,
@@ -485,15 +602,20 @@ fn writeTheme(
     defer a.free(ply_path);
     const script_path = try std.fs.path.join(a, &.{ theme_dir, "theme.script" });
     defer a.free(script_path);
+    const bullet_path = try std.fs.path.join(a, &.{ theme_dir, "bullet.png" });
+    defer a.free(bullet_path);
 
     const ply_src = try renderPlymouthFile(a, name, th, style);
     defer a.free(ply_src);
     const script_src = try renderScript(a, th, style);
     defer a.free(script_src);
+    const bullet_src = try renderBulletPng(a, try textColor(th, "accent"), bulletDiameter(style));
+    defer a.free(bullet_src);
 
     try fsutil.writeFileAtomic(io, ply_path, ply_src);
     try fsutil.writeFileAtomic(io, script_path, script_src);
-    return 2;
+    try fsutil.writeFileAtomic(io, bullet_path, bullet_src);
+    return 3;
 }
 
 pub fn renderAll(
@@ -535,14 +657,19 @@ pub fn renderAll(
         defer a.free(ply_path);
         const script_path = try std.fs.path.join(a, &.{ dir, "theme.script" });
         defer a.free(script_path);
+        const bullet_path = try std.fs.path.join(a, &.{ dir, "bullet.png" });
+        defer a.free(bullet_path);
         const ply_src = try renderPlymouthFile(a, default_theme, &entry.theme, default_style);
         defer a.free(ply_src);
         const script_src = try renderScript(a, &entry.theme, default_style);
         defer a.free(script_src);
+        const bullet_src = try renderBulletPng(a, try textColor(&entry.theme, "accent"), bulletDiameter(default_style));
+        defer a.free(bullet_src);
         try fsutil.writeFileAtomic(io, ply_path, ply_src);
         try fsutil.writeFileAtomic(io, script_path, script_src);
+        try fsutil.writeFileAtomic(io, bullet_path, bullet_src);
         result.themes += 1;
-        result.files += 2;
+        result.files += 3;
     }
 
     const idx_path = try std.fs.path.join(a, &.{ out_dir, "catalog.tsv" });
@@ -550,4 +677,14 @@ pub fn renderAll(
     try fsutil.writeFileAtomic(io, idx_path, index.items);
     result.files += 1;
     return result;
+}
+
+test "renderBulletPng produces a valid RGBA PNG header" {
+    const png = try renderBulletPng(std.testing.allocator, .{ .r = 79, .g = 168, .b = 224 }, 12);
+    defer std.testing.allocator.free(png);
+    try std.testing.expect(png.len > 100);
+    try std.testing.expect(std.mem.eql(u8, png[0..8], &[_]u8{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a }));
+    try std.testing.expectEqual(@as(u8, 12), png[19]); // IHDR width low byte
+    try std.testing.expectEqual(@as(u8, 12), png[23]); // IHDR height low byte
+    try std.testing.expectEqualStrings("IEND", png[png.len - 8 .. png.len - 4]);
 }
