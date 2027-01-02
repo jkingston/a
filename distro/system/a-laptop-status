@@ -2,10 +2,11 @@
 # a-laptop-status: compact one-line status for the tmux right side, plus
 # detail / picker views for clicks on those status segments.
 #
-# Shows a Wi-Fi icon (when connected), a battery icon + percentage (on
-# laptops), and an always-present power-mode icon (leaf = power-saver,
-# speedometer = performance, gauge = balanced/unknown). Hidden data disappears:
-# desktops have no battery and no Wi-Fi means no Wi-Fi icon. Intended to be
+# Shows a Wi-Fi icon whenever Wi-Fi hardware/interface is present (connected,
+# weak, disconnected or off), a battery icon + percentage (on laptops), and an
+# always-present power-mode icon (leaf = power-saver, speedometer =
+# performance, gauge = balanced/unknown). Hidden data disappears: desktops with
+# no battery and no Wi-Fi hardware omit those segments. Intended to be
 # called from tmux status-right as `#(a-laptop-status --tmux ...)`;
 # a-appearance supplies the active theme's colors. Without --tmux the output is
 # plain UTF-8.
@@ -106,16 +107,20 @@ fast_tmux_status() {
 	fi
 
 	# --- Wi-Fi (wireless interface sysfs + /proc/net/wireless; no scan) ---
-	local wifi_connected=0 wifi_signal=
+	local wifi_present=0 wifi_connected=0 wifi_disabled=0 wifi_signal=
+	local wifi_down=0 wifi_rfkill=0
 	local netdir=${A_STATUS_NET_DIR:-/sys/class/net}
 	local procw=${A_STATUS_PROC_WIRELESS:-/proc/net/wireless}
-	local iface state wire_if qual wire_name
+	local rfkill_dir=${A_STATUS_RFKILL_DIR:-/sys/class/rfkill}
+	local iface state wire_if qual wire_name rf rf_type rf_soft rf_hard
 	if [[ -n ${A_STATUS_WIFI_SSID:-} ]]; then
+		wifi_present=1
 		wifi_connected=1
 		wifi_signal=${A_STATUS_WIFI_SIGNAL:-}
 	else
 		for iface in "$netdir"/*; do
 			[[ -d $iface/wireless ]] || continue
+			wifi_present=1
 			state=
 			[[ -r $iface/operstate ]] && IFS= read -r state <"$iface/operstate" || state=
 			if [[ $state == up ]]; then
@@ -134,8 +139,26 @@ fast_tmux_status() {
 					done <"$procw"
 				fi
 				break
+			elif [[ $state == down || $state == notpresent ]]; then
+				wifi_down=1
 			fi
 		done
+		for rf in "$rfkill_dir"/rfkill*; do
+			[[ -d $rf ]] || continue
+			rf_type=
+			[[ -r $rf/type ]] && IFS= read -r rf_type <"$rf/type" || rf_type=
+			[[ $rf_type == wlan ]] || continue
+			wifi_present=1
+			rf_soft=0
+			rf_hard=0
+			[[ -r $rf/soft ]] && IFS= read -r rf_soft <"$rf/soft" || rf_soft=0
+			[[ -r $rf/hard ]] && IFS= read -r rf_hard <"$rf/hard" || rf_hard=0
+			if [[ $rf_soft == 1 || $rf_hard == 1 ]]; then wifi_rfkill=1; fi
+		done
+		if ((wifi_rfkill || (wifi_down && !wifi_connected))); then
+			wifi_disabled=1
+			wifi_connected=0
+		fi
 	fi
 
 	# --- power profile (platform profile, then TLP state; no tlp-stat) ----
@@ -188,12 +211,21 @@ fast_tmux_status() {
 	# visually separated without a dot. Items are concatenated directly.
 	local reset seg out='' glyph bcolor=''
 	if [[ $base == default ]]; then reset='#[default]'; else reset="#[fg=$base]"; fi
-	if ((wifi_connected)); then
-		glyph='󰖩'
-		if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+	if ((wifi_present)); then
+		if ((wifi_connected)); then
+			glyph='󰖩'
+			if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+				glyph='󰤯'
+			fi
+			bcolor=$accent
+		elif ((wifi_disabled)); then
+			glyph='󰖪'
+			bcolor=$base
+		else
 			glyph='󰤯'
+			bcolor=$accent
 		fi
-		out="#[range=control|0]#[fg=$accent] $glyph $reset#[range=right]"
+		out="#[range=control|0]#[fg=$bcolor] $glyph $reset#[range=right]"
 	fi
 	if [[ -n $battery_cap ]]; then
 		if [[ $battery_status == Charging ]]; then
@@ -284,7 +316,8 @@ Environment overrides:
   A_STATUS_SYSFS, A_STATUS_NMCLI, A_STATUS_PLATFORM_PROFILE_DIR,
   A_STATUS_PLATFORM_PROFILE, A_STATUS_POWERPROFILES,
   A_STATUS_BATTERY, A_STATUS_BATTERY_STATUS,
-  A_STATUS_WIFI_SSID, A_STATUS_WIFI_SIGNAL, A_STATUS_PROFILE.
+  A_STATUS_WIFI_SSID, A_STATUS_WIFI_SIGNAL, A_STATUS_RFKILL_DIR,
+  A_STATUS_PROFILE.
 EOF
 }
 
@@ -452,25 +485,68 @@ read_battery() {
 read_battery
 
 # --- Wi-Fi -----------------------------------------------------------------
+wifi_present=0
 wifi_connected=0
+wifi_disabled=0
 wifi_signal=
 read_wifi() {
+	local netdir=${A_STATUS_NET_DIR:-/sys/class/net}
+	local rfkill_dir=${A_STATUS_RFKILL_DIR:-/sys/class/rfkill}
+	local iface state rf rf_type rf_soft rf_hard
+	local wifi_down=0 wifi_rfkill=0
 	if [[ -n ${A_STATUS_WIFI_SSID:-} ]]; then
+		wifi_present=1
 		wifi_connected=1
 		wifi_signal=${A_STATUS_WIFI_SIGNAL:-}
 		return
 	fi
 	[[ -n ${A_STATUS_WIFI_SIGNAL:-} ]] && wifi_signal=$A_STATUS_WIFI_SIGNAL
+	for iface in "$netdir"/*; do
+		[[ -d $iface/wireless ]] || continue
+		wifi_present=1
+		state=
+		[[ -r $iface/operstate ]] && IFS= read -r state <"$iface/operstate" || state=
+		if [[ $state == up ]]; then
+			wifi_connected=1
+			break
+		elif [[ $state == down || $state == notpresent ]]; then
+			wifi_down=1
+		fi
+	done
+	for rf in "$rfkill_dir"/rfkill*; do
+		[[ -d $rf ]] || continue
+		rf_type=
+		[[ -r $rf/type ]] && IFS= read -r rf_type <"$rf/type" || rf_type=
+		[[ $rf_type == wlan ]] || continue
+		wifi_present=1
+		rf_soft=0
+		rf_hard=0
+		[[ -r $rf/soft ]] && IFS= read -r rf_soft <"$rf/soft" || rf_soft=0
+		[[ -r $rf/hard ]] && IFS= read -r rf_hard <"$rf/hard" || rf_hard=0
+		if [[ $rf_soft == 1 || $rf_hard == 1 ]]; then wifi_rfkill=1; fi
+	done
 	local nmcli_bin=$NMCLI
 	if [[ -z $nmcli_bin ]]; then
-		command -v nmcli >/dev/null 2>&1 || return 0
+		command -v nmcli >/dev/null 2>&1 || {
+			if ((wifi_rfkill || (wifi_down && !wifi_connected))); then
+				wifi_disabled=1
+				wifi_connected=0
+			fi
+			return 0
+		}
 		nmcli_bin=$(command -v nmcli)
 	fi
 	local line
 	line=$("$nmcli_bin" -t -f IN-USE,SIGNAL dev wifi --rescan no 2>/dev/null | awk -F: '$1 == "*" { print $2; exit }')
-	[[ -n $line ]] || return 0
-	wifi_connected=1
-	wifi_signal=$line
+	if [[ -n $line ]]; then
+		wifi_present=1
+		wifi_connected=1
+		wifi_signal=$line
+	fi
+	if ((wifi_rfkill || (wifi_down && !wifi_connected))); then
+		wifi_disabled=1
+		wifi_connected=0
+	fi
 }
 
 read_wifi
@@ -852,12 +928,22 @@ battery_glyph() {
 }
 
 wifi_segment() {
-	((wifi_connected)) || return 0
-	local glyph='󰖩'
-	if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+	((wifi_present)) || return 0
+	local glyph color
+	if ((wifi_connected)); then
+		glyph='󰖩'
+		if [[ $wifi_signal =~ ^[0-9]+$ ]] && ((wifi_signal < 35)); then
+			glyph='󰤯'
+		fi
+		color=$ACCENT
+	elif ((wifi_disabled)); then
+		glyph='󰖪'
+		color=$BASE
+	else
 		glyph='󰤯'
+		color=$ACCENT
 	fi
-	style "$ACCENT" "$glyph" 0
+	style "$color" "$glyph" 0
 }
 
 battery_segment() {

@@ -56,7 +56,7 @@
 //!
 //! [shell]
 //! command = ""                        # "" = $SHELL, then /bin/sh
-//! login = false                       # true = argv[0] is "-<basename>"
+//! login = true                        # true = argv[0] is "-<basename>"
 //!
 //! [console]                           # root login-service / getty replacement
 //! lock_timeout = 600                  # seconds idle before locking; 0 disables
@@ -232,8 +232,10 @@ pub const KeyboardConfig = struct {
 pub const ShellConfig = struct {
     /// Empty means: `$SHELL`, then `/bin/sh`.
     command: []const u8 = "",
-    /// Login shell convention: argv[0] is `-<basename>`.
-    login: bool = false,
+    /// Login shell convention: argv[0] is `-<basename>`. Default on so a
+    /// console session sources /etc/profile and the tmux loop hook; set false
+    /// for a non-login shell.
+    login: bool = true,
 };
 
 pub const ConsoleConfig = struct {
@@ -942,7 +944,7 @@ pub const default_text =
     \\
     \\[shell]
     \\command = ""                     # "" = $SHELL, then /bin/sh
-    \\login = false                    # true = argv[0] is "-<basename>"
+    \\login = true                     # true = argv[0] is "-<basename>"
     \\
     \\[console]
     \\lock_timeout = 600               # seconds idle before locking; 0 disables
@@ -1012,7 +1014,7 @@ test "default_text parses to the built-in defaults" {
     try testing.expect(from_text.pointer.disable_while_typing);
     try testing.expectEqual(@as(f32, 1.0), from_text.pointer.scroll_multiplier);
     try testing.expectEqualStrings("", from_text.shell.command);
-    try testing.expect(!from_text.shell.login);
+    try testing.expect(from_text.shell.login);
     try testing.expectEqual(@as(usize, 0), from_text.keybindings.count());
     try testing.expectEqualStrings("", from_text.keyboard.model);
     try testing.expectEqualStrings("", from_text.keyboard.layout);
@@ -1264,7 +1266,7 @@ test "shell resolution and argv" {
     const argv = try cfg.shellArgv(testing.allocator, env.environ());
     defer Config.freeShellArgv(testing.allocator, argv);
     try testing.expectEqual(@as(usize, 1), argv.len);
-    try testing.expectEqualStrings("/bin/zsh", argv[0]);
+    try testing.expectEqualStrings("-zsh", argv[0]);
 
     var env_no_shell = try TestEnv.init(&.{});
     defer env_no_shell.deinit();
@@ -1280,6 +1282,15 @@ test "shell resolution and argv" {
     const argv2 = try cfg2.shellArgv(testing.allocator, env.environ());
     defer Config.freeShellArgv(testing.allocator, argv2);
     try testing.expectEqualStrings("-fish", argv2[0]);
+
+    var cfg3 = try Config.parse(testing.allocator,
+        \\[shell]
+        \\login = false
+    );
+    defer cfg3.deinit();
+    const argv3 = try cfg3.shellArgv(testing.allocator, env.environ());
+    defer Config.freeShellArgv(testing.allocator, argv3);
+    try testing.expectEqualStrings("/bin/zsh", argv3[0]);
 }
 
 test "putKeybinding copies strings into the config arena" {

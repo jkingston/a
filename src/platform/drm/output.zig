@@ -359,38 +359,62 @@ pub const Output = struct {
 
         switch (self.backend) {
             .atomic => {
-                const req = c.drmModeAtomicAlloc() orelse return error.OutOfMemory;
-                defer c.drmModeAtomicFree(req);
-                if (c.drmModeAtomicAddProperty(req, self.target.plane_id, self.plane_props.fb_id, fb_id) < 0) {
-                    return error.AtomicAddPropertyFailed;
-                }
+                const damage_prop = self.plane_props.damage_clips;
                 var blob_id: u32 = 0;
                 if (damage) |rects| {
-                    if (rects.len > 0 and self.plane_props.damage_clips != 0) {
+                    if (rects.len > 0 and damage_prop != 0) {
                         if (c.drmModeCreatePropertyBlob(
                             self.fd,
                             @ptrCast(rects.ptr),
                             rects.len * @sizeOf(DamageRect),
                             &blob_id,
-                        ) == 0) {
-                            if (c.drmModeAtomicAddProperty(req, self.target.plane_id, self.plane_props.damage_clips, blob_id) < 0) {
-                                _ = c.drmModeDestroyPropertyBlob(self.fd, blob_id);
-                                return error.AtomicAddPropertyFailed;
-                            }
-                        }
+                        ) != 0) blob_id = 0;
                     }
                 }
+                defer if (blob_id != 0) {
+                    _ = c.drmModeDestroyPropertyBlob(self.fd, blob_id);
+                };
+
+                // Drivers may reject FB_DAMAGE_CLIPS (or a particular damage
+                // blob) even though the property is advertised. Retry once as
+                // a plain full-plane flip; persistent rejection disables
+                // partial-damage hints for this output.
                 const flags: u32 = @intCast(c.DRM_MODE_ATOMIC_NONBLOCK | c.DRM_MODE_PAGE_FLIP_EVENT);
-                self.flip_pending = true;
-                self.flip_started_ms = monotonicMs();
-                const rc = c.drmModeAtomicCommit(self.fd, req, flags, null);
-                if (rc != 0) {
+                var attempt: u8 = 0;
+                while (true) : (attempt += 1) {
+                    const req = c.drmModeAtomicAlloc() orelse return error.OutOfMemory;
+                    defer c.drmModeAtomicFree(req);
+                    var add_ok = c.drmModeAtomicAddProperty(
+                        req,
+                        self.target.plane_id,
+                        self.plane_props.fb_id,
+                        fb_id,
+                    ) >= 0;
+                    if (damage_prop != 0) {
+                        const value: u64 = if (attempt == 0) blob_id else 0;
+                        add_ok = add_ok and c.drmModeAtomicAddProperty(
+                            req,
+                            self.target.plane_id,
+                            damage_prop,
+                            value,
+                        ) >= 0;
+                    }
+                    if (!add_ok) {
+                        if (attempt == 0 and blob_id != 0) continue;
+                        return error.AtomicAddPropertyFailed;
+                    }
+                    self.flip_pending = true;
+                    self.flip_started_ms = monotonicMs();
+                    const rc = c.drmModeAtomicCommit(self.fd, req, flags, null);
+                    if (rc == 0) {
+                        if (attempt != 0) self.plane_props.damage_clips = 0;
+                        return;
+                    }
                     self.flip_pending = false;
                     self.flip_started_ms = 0;
+                    if (attempt == 0 and blob_id != 0) continue;
+                    return error.AtomicFlipFailed;
                 }
-                if (blob_id != 0) _ = c.drmModeDestroyPropertyBlob(self.fd, blob_id);
-                if (rc != 0) return error.AtomicFlipFailed;
-                return;
             },
             .legacy => {
                 const flags: u32 = @intCast(c.DRM_MODE_PAGE_FLIP_EVENT);

@@ -65,7 +65,7 @@ repeat_interval_ms = 33
 
 [shell]
 command = ""                     # "" = $SHELL, then /bin/sh
-login = false
+login = true
 
 [console]
 lock_timeout = 600               # seconds idle before locking; 0 disables

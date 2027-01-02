@@ -190,6 +190,7 @@ status_env=(
 	"A_STATUS_POWERPROFILES=/nonexistent"
 	"A_STATUS_NET_DIR=$TMP/status-net"
 	"A_STATUS_PROC_WIRELESS=$TMP/status-no-wireless"
+	"A_STATUS_RFKILL_DIR=$TMP/status-rfkill"
 	"A_STATUS_TLP_LAST_PWR=$TMP/status-no-last-pwr"
 	"A_STATUS_PROFILE=balanced"
 )
@@ -248,6 +249,14 @@ out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
 assert_eq "$out" '#[range=control|2]#[fg=green] 󰌪 #[default]#[range=right]' \
 	"a-laptop-status --tmux reads TLP state file without tlp-stat"
 
+# Full path also shows present-but-disconnected Wi-Fi from sysfs without nmcli.
+mkdir -p "$TMP/status-net/wlan0/wireless"
+printf 'dormant\n' >"$TMP/status-net/wlan0/operstate"
+out=$(env -i "${status_env[@]}" FAKE_NMCLI_OUT='' A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status")
+assert_eq "$out" "󰤯  󰊚" "a-laptop-status full path shows disconnected Wi-Fi from sysfs"
+rm -rf "$TMP/status-net/wlan0"
+
 # Fast tmux path: wireless sysfs + /proc/net/wireless, no nmcli scan.
 mkdir -p "$TMP/status-net/wlan0/wireless"
 printf 'up\n' >"$TMP/status-net/wlan0/operstate"
@@ -263,8 +272,29 @@ printf 'dormant\n' >"$TMP/status-net/wlan0/operstate"
 out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
 	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
 	"$SYS/a-laptop-status" --tmux)
-assert_eq "$out" '#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' "a-laptop-status --tmux hides disconnected Wi-Fi and keeps power gauge"
+assert_eq "$out" '#[range=control|0]#[fg=blue] 󰤯 #[default]#[range=right]#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' \
+	"a-laptop-status --tmux shows Wi-Fi outline when present but disconnected"
+printf 'down\n' >"$TMP/status-net/wlan0/operstate"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced A_STATUS_PROC_WIRELESS="$TMP/status-proc-wireless" \
+	"$SYS/a-laptop-status" --tmux)
+assert_eq "$out" '#[range=control|0]#[fg=default] 󰖪 #[default]#[range=right]#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' \
+	"a-laptop-status --tmux shows Wi-Fi off when interface is down"
 rm -rf "$TMP/status-net/wlan0"
+mkdir -p "$TMP/status-rfkill/rfkill0"
+printf 'wlan\n' >"$TMP/status-rfkill/rfkill0/type"
+printf '0\n' >"$TMP/status-rfkill/rfkill0/soft"
+printf '0\n' >"$TMP/status-rfkill/rfkill0/hard"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status" --tmux)
+assert_eq "$out" '#[range=control|0]#[fg=blue] 󰤯 #[default]#[range=right]#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' \
+	"a-laptop-status --tmux shows Wi-Fi when only an rfkill wlan device exists"
+printf '1\n' >"$TMP/status-rfkill/rfkill0/soft"
+out=$(env -i "${status_env[@]}" A_STATUS_SYSFS="$TMP/status-empty-sys" \
+	A_STATUS_PROFILE=balanced "$SYS/a-laptop-status" --tmux)
+assert_eq "$out" '#[range=control|0]#[fg=default] 󰖪 #[default]#[range=right]#[range=control|2]#[fg=default] 󰊚 #[default]#[range=right]' \
+	"a-laptop-status --tmux shows Wi-Fi off when rfkill blocks WLAN"
+rm -rf "$TMP/status-rfkill/rfkill0"
 
 # Detail views and power picker used by status click popups.
 mkdir -p "$TMP/status-detail-sys/BAT0" "$TMP/status-detail-sys/AC"

@@ -146,6 +146,12 @@ fn vtNumber(vt: []const u8) u16 {
     return std.fmt.parseInt(u16, vt[3..], 10) catch 1;
 }
 
+fn ensureGreeterHome(uid: u32, gid: u32) void {
+    _ = c.mkdir("/run/a-greeter", 0o700);
+    _ = c.chmod("/run/a-greeter", 0o700);
+    _ = c.chown("/run/a-greeter", @intCast(uid), @intCast(gid));
+}
+
 fn startGreeter(io: Io, gpa: Allocator, vt: []const u8) bool {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -174,6 +180,7 @@ fn startGreeter(io: Io, gpa: Allocator, vt: []const u8) bool {
         "--property=StandardError=journal",
         part_of,
         "--setenv=HOME=/run/a-greeter",
+        "--setenv=XDG_RUNTIME_DIR=/run/a-greeter",
         "--setenv=USER=a-greeter",
         "--setenv=LOGNAME=a-greeter",
         "--setenv=XDG_SEAT=seat0",
@@ -462,6 +469,7 @@ pub fn run(init: std.process.Init, cli: *const Cli) !void {
         log("system user a-greeter is missing (install a-base)", .{});
         return error.GreeterUserMissing;
     };
+    ensureGreeterHome(greeter.uid, greeter.gid);
     installSignals();
     const listen_fd = proto.listenBroker(greeter.uid, greeter.gid) orelse {
         log("could not listen on {s}", .{proto.socket_path});
